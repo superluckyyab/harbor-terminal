@@ -33,6 +33,11 @@ const explorerFilter = $('explorer-filter');
 const sessionList = $('session-list');
 const sessionFilter = $('session-filter');
 const filerBody = $('filer-body');
+const filerCrumbs = $('filer-crumbs');
+const filerUp = $('filer-up');
+const filerRefresh = $('filer-refresh');
+const tunnelsOverlay = $('tunnels-overlay');
+const tunnelList = $('tunnel-list');
 const outlineBody = $('outline-body');
 const outlineFilter = $('outline-filter');
 const senderInput = $('sender-input');
@@ -47,6 +52,7 @@ let splitSecondaryId = null;
 let splitEnabled = false;
 let bottomActiveId = null;
 let senderTargetId = null; // last terminal the user explicitly focused
+let localFiler = null;      // { rootName, crumbs, atRoot, entries, truncated } or null
 
 const BAUD_RATES = [110,300,600,1200,2400,4800,9600,14400,19200,38400,57600,115200,128000,230400,256000,460800,921600];
 const PROFILE_KEY = 'harbor.profiles';
@@ -63,7 +69,7 @@ const PROFILE_FIELDS_BY_PROTOCOL = {
   telnet: ['host','port'],
   serial: ['path','baudRate'],
 };
-const PROTO_SQ = { local:'sq-green', ssh:'sq-pink', sftp:'sq-pink', tcp:'sq-blue', telnet:'sq-blue', serial:'sq-yellow' };
+const PROTO_SQ = { local:'sq-green', ssh:'sq-pink', sftp:'sq-pink', tcp:'sq-blue', telnet:'sq-blue', serial:'sq-yellow', tunnel:'sq-pink' };
 
 function setStatus(message, isError = false) {
   statusEl.textContent = message;
@@ -179,6 +185,78 @@ function applyProtocolVisibility() {
   }
   plaintextWarning.hidden = !(proto === 'tcp' || proto === 'telnet');
   portInput.placeholder = proto === 'telnet' ? '23' : proto === 'tcp' ? 'required' : '22';
+}
+
+// ---------- tunnels dialog ----------
+
+let tunnelsOpener = null;
+function openTunnels(opener) {
+  tunnelsOpener = opener || document.activeElement;
+  tunnelsOverlay.hidden = false;
+  rebuildTunnelList();
+  $('tun-host').focus();
+}
+
+function closeTunnels() {
+  tunnelsOverlay.hidden = true;
+  if (tunnelsOpener && tunnelsOpener.focus) {
+    try { tunnelsOpener.focus(); } catch { /* gone */ }
+    tunnelsOpener = null;
+  }
+}
+
+function tunnelStateText(t) {
+  if (t.exited) return 'Exited';
+  if (!t.sessionReady) return 'Starting';
+  return 'SSH process running — check terminal output for auth/errors';
+}
+
+function rebuildTunnelList() {
+  tunnelList.innerHTML = '';
+  const tunnels = [...centerTabs.entries()].filter(
+    ([, t]) => t.kind === 'tunnel' && !t.disposed);
+  if (tunnels.length === 0) {
+    const li = document.createElement('li');
+    li.className = 'quiet';
+    li.textContent = 'No forwards';
+    tunnelList.appendChild(li);
+    return;
+  }
+  for (const [id, t] of tunnels) {
+    const li = document.createElement('li');
+    const label = document.createElement('span');
+    label.className = 'tunnel-label';
+    label.textContent = `${t.nameSpan.textContent} — ${tunnelStateText(t)}`;
+    const sel = document.createElement('button');
+    sel.type = 'button';
+    sel.className = 'pt-btn';
+    sel.textContent = 'Select';
+    sel.addEventListener('click', () => { selectTab(id); closeTunnels(); });
+    if (t.exited) {
+      // The ssh process is already dead; the row only needs dismissal, not
+      // a stop call that would fail against the gone process.
+      const dismiss = document.createElement('button');
+      dismiss.type = 'button';
+      dismiss.className = 'pt-btn';
+      dismiss.textContent = 'Dismiss';
+      dismiss.addEventListener('click', () => { disposeTab(id); rebuildTunnelList(); });
+      li.append(label, sel, dismiss);
+    } else {
+      const stop = document.createElement('button');
+      stop.type = 'button';
+      stop.className = 'pt-btn btn-danger';
+      stop.textContent = 'Stop';
+      stop.addEventListener('click', async () => {
+        try {
+          const ok = await window.harbor.close(id);
+          if (ok) { disposeTab(id); rebuildTunnelList(); }
+          else setStatus('Tunnel is already gone.', true);
+        } catch (err) { setStatus(`Stop failed: ${err.message}`, true); }
+      });
+      li.append(label, sel, stop);
+    }
+    tunnelList.appendChild(li);
+  }
 }
 
 let modalOpener = null;
@@ -305,19 +383,63 @@ function renderSessionDock() {
   }
 }
 
+// Local read-only filer plus the live SFTP command-line affordance.
 function rebuildFiler() {
   filerBody.innerHTML = '';
   const fq = $('filer-filter').value.trim().toLowerCase();
+
+  if (localFiler) {
+    filerCrumbs.hidden = false;
+    filerCrumbs.textContent = [localFiler.rootName, ...localFiler.crumbs].join(' › ');
+    filerUp.disabled = localFiler.atRoot;
+    filerRefresh.disabled = false;
+    const entries = fq
+      ? localFiler.entries.filter((e) => e.name.toLowerCase().includes(fq))
+      : localFiler.entries;
+    if (entries.length === 0) {
+      const span = document.createElement('span');
+      span.className = 'quiet';
+      span.textContent = fq ? 'No matches' : 'Empty folder';
+      filerBody.appendChild(span);
+    }
+    for (const e of entries) {
+      const div = document.createElement('div');
+      div.className = 'filer-entry';
+      if (e.kind === 'dir') {
+        const link = document.createElement('button');
+        link.type = 'button';
+        link.className = 'linklike';
+        link.textContent = `▸ ${e.name}`;
+        link.addEventListener('click', () => filerNavigate('enter', e.name));
+        div.appendChild(link);
+      } else {
+        const span = document.createElement('span');
+        span.className = 'filer-file';
+        // Files are read-only metadata — never opened, read, or launched.
+        span.textContent = `${e.name} (${e.kind})`;
+        div.appendChild(span);
+      }
+      filerBody.appendChild(div);
+    }
+    if (localFiler.truncated) {
+      const span = document.createElement('span');
+      span.className = 'quiet';
+      span.textContent = 'Listing truncated (first 500 entries).';
+      filerBody.appendChild(span);
+    }
+  } else {
+    filerCrumbs.hidden = true;
+    filerUp.disabled = true;
+    filerRefresh.disabled = true;
+    const span = document.createElement('span');
+    span.className = 'quiet';
+    span.textContent = 'No folder selected — Open to browse local files (read-only).';
+    filerBody.appendChild(span);
+  }
+
   const sftpTabs = [...centerTabs.values()].filter(
     (t) => t.kind === 'sftp' && !t.exited && !t.disposed
       && (!fq || t.nameSpan.textContent.toLowerCase().includes(fq)));
-  if (sftpTabs.length === 0) {
-    const span = document.createElement('span');
-    span.className = 'quiet';
-    span.textContent = 'No filer available';
-    filerBody.appendChild(span);
-    return;
-  }
   for (const t of sftpTabs) {
     const div = document.createElement('div');
     const link = document.createElement('a');
@@ -327,6 +449,35 @@ function rebuildFiler() {
     });
     div.appendChild(link);
     filerBody.appendChild(div);
+  }
+}
+
+async function filerNavigate(action, name) {
+  try {
+    const res = await window.harbor.filerNavigate(action, name);
+    localFiler = res;
+    rebuildFiler();
+  } catch (err) {
+    setStatus(`Filer: ${err.message}`, true);
+    if (String(err.message).includes('No folder selected')) {
+      localFiler = null;
+      rebuildFiler();
+    }
+  }
+}
+
+async function filerChoose() {
+  const btn = $('filer-open');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try {
+    const res = await window.harbor.filerChoose();
+    if (res.canceled) return; // picker cancelled: no state change
+    localFiler = res;
+    rebuildFiler();
+    setStatus(`Filer folder: ${res.rootName}`);
+  } catch (err) {
+    setStatus(`Filer: ${err.message}`, true);
   }
 }
 
@@ -401,7 +552,7 @@ const DEFAULT_PORTS = { ssh: '22', sftp: '22', telnet: '23' };
 
 function ctxLabel(request, fallback) {
   if (!request) return fallback;
-  if (request.type === 'local') return fallback;
+  if (request.type === 'local' || request.type === 'tunnel') return fallback;
   if (request.type === 'serial') {
     return request.baudRate ? `${request.path} @ ${request.baudRate}` : request.path;
   }
@@ -851,9 +1002,9 @@ const menuActions = {
   zoomOut: () => { const t = activeTerm(); if (t && t.term.options.fontSize > 6) { t.term.options.fontSize -= 1; try { t.fit.fit(); } catch {} } },
   zoomReset: () => { const t = activeTerm(); if (t) { t.term.options.fontSize = 13; try { t.fit.fit(); } catch {} } },
   refreshSerial: () => refreshDevices(),
-  tunnelsInfo: () => setStatus('Tunnels/port-forwarding are not available in Harbor Terminal.'),
+  tunnels: () => openTunnels(),
   modeInfo: () => setStatus('Display modes are not configurable in Harbor Terminal.'),
-  about: () => setStatus('Harbor Terminal 0.3.0 — independent tabbed terminal (local, SSH, SFTP, TCP, Telnet, serial).'),
+  about: () => setStatus('Harbor Terminal 0.4.0 — independent tabbed terminal (local, SSH, SFTP, TCP, Telnet, serial).'),
 };
 
 const MENUS = [
@@ -906,7 +1057,7 @@ const MENUS = [
   ['Tool', [
     ['Refresh Serial Devices', 'refreshSerial'],
     ['sep'],
-    ['Tunnels — not available', 'tunnelsInfo'],
+    ['Tunnels…', 'tunnels'],
   ]],
   ['Window', [
     ['New Local Tab', 'newLocalTab'],
@@ -1090,7 +1241,7 @@ searchInput.addEventListener('keydown', (e) => {
 reconnectBtn.addEventListener('click', () => { if (activeId !== null) reconnectTab(activeId); });
 
 // menubar tools
-$('btn-tunnels').addEventListener('click', () => menuActions.tunnelsInfo());
+$('btn-tunnels').addEventListener('click', (e) => openTunnels(e.currentTarget));
 $('btn-focus').addEventListener('click', () => menuActions.toggleFocus());
 
 // dock filters + bookmark + bottom hide
@@ -1098,6 +1249,9 @@ explorerFilter.addEventListener('input', rebuildExplorer);
 sessionFilter.addEventListener('input', renderSessionDock);
 outlineFilter.addEventListener('input', rebuildOutline);
 $('filer-filter').addEventListener('input', rebuildFiler);
+$('filer-open').addEventListener('click', filerChoose);
+$('filer-up').addEventListener('click', () => filerNavigate('up'));
+$('filer-refresh').addEventListener('click', () => filerNavigate('refresh'));
 $('btn-bookmark').addEventListener('click', () => menuActions.bookmark());
 $('btn-hide-bottom').addEventListener('click', () => menuActions.toggleBottom());
 $('explorer-gear').addEventListener('click', () => setStatus('Explorer lists open center sessions.'));
@@ -1165,15 +1319,36 @@ senderInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !senderSend.disabled) senderDoSend();
 });
 
+$('tunnels-close').addEventListener('click', closeTunnels);
+tunnelsOverlay.addEventListener('click', (e) => { if (e.target === tunnelsOverlay) closeTunnels(); });
+$('tunnel-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const host = $('tun-host').value.trim();
+  const localPort = $('tun-lport').value.trim();
+  const remoteHost = $('tun-rhost').value.trim();
+  const remotePort = $('tun-rport').value.trim();
+  if (!host) { setStatus('Tunnel requires an SSH server host.', true); return; }
+  if (!localPort || !remotePort) { setStatus('Tunnel requires local and target ports.', true); return; }
+  if (!remoteHost) { setStatus('Tunnel requires a server-side target host.', true); return; }
+  const request = { type: 'tunnel', host, localPort, remoteHost, remotePort };
+  const user = $('tun-user').value.trim();
+  if (user) request.user = user;
+  const port = $('tun-port').value.trim();
+  if (port) request.port = port;
+  closeTunnels();
+  createTab(request, `fwd ${localPort}→${remoteHost}:${remotePort}`, 'center');
+});
+
 // global keys
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    if (!tunnelsOverlay.hidden) { closeTunnels(); return; }
     if (!modalOverlay.hidden) { closeModal(); return; }
     if (openMenuEl) { closeMenus(); return; }
     if (!searchBar.hidden) { toggleSearch(false); return; }
   }
   if ((e.metaKey || e.ctrlKey) && (e.key === 'f' || e.key === 'F')) {
-    if (!modalOverlay.hidden) return; // don't steal focus from the dialog
+    if (!modalOverlay.hidden || !tunnelsOverlay.hidden) return; // don't steal focus from a dialog
     e.preventDefault();
     toggleSearch(true);
   }

@@ -19,4 +19,6 @@ contextBridge.exposeInMainWorld('harbor', {
   onData: (id, cb) => subscribe('session:data', id, cb),
   onExit: (id, cb) => subscribe('session:exit', id, cb),
   listSerialPorts: () => ipcRenderer.invoke('serial:list'),
+  filerChoose: () => ipcRenderer.invoke('filer:choose'),
+  filerNavigate: (action, name) => ipcRenderer.invoke('filer:navigate', action, name),
 });

@@ -278,3 +278,17 @@ body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
   .menu-label { padding: 0 6px; }
   .status-right .st:nth-child(-n+3) { display: none; }
 }
+
+/* local filer + tunnels */
+.filer-crumbs { padding: 2px 8px; font-size: 11px; border-bottom: 1px solid var(--border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.filer-entry a { cursor: default; color: var(--text); text-decoration: none; }
+.filer-entry a:hover { color: #fff; }
+.filer-file { color: var(--muted); }
+.tunnel-note { padding: 6px 12px; font-size: 11px; line-height: 1.5; border-bottom: 1px solid var(--border); }
+.tunnel-note code { font-size: 10px; }
+.tunnel-list-box { border-top: 1px solid var(--border); padding: 6px 12px; max-height: 160px; overflow-y: auto; }
+.pane-subhead { font-size: 10px; letter-spacing: 1px; margin-bottom: 4px; }
+.tunnel-label { flex: 1; font-size: 11px; }
+#tunnel-list li { display: flex; gap: 6px; align-items: center; padding: 2px 0; }
+.linklike { background: none; border: none; padding: 0; font: inherit; color: var(--text); cursor: default; text-align: left; }
+.linklike:hover, .linklike:focus-visible { color: #fff; outline: 1px solid var(--border); }

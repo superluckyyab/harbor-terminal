@@ -218,6 +218,42 @@ function resolveTelnet(options) {
   return { kind: 'telnet', host, port, label: `telnet://${host}:${port}`, plaintext: true };
 }
 
+// SSH local port forward: a PTY-backed `ssh -N -L` process so password, key
+// passphrase, and host-authenticity prompts appear in the terminal.
+//   ssh -F none -N -o ExitOnForwardFailure=yes -o GatewayPorts=no \
+//       -p <port> [-l <user>] -L 127.0.0.1:<localPort>:<rhost>:<rport> -- <host>
+// -F none bypasses user/system ssh_config (no extra forwards, binds, or
+// proxies leak in); the local bind is fixed to 127.0.0.1; remote target host
+// validation rejects option-shaped input; IPv6 literals are bracketed.
+function resolveTunnel(options, platform = process.platform) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new Error('Tunnel options are required');
+  }
+  const host = validateHost(options.host);
+  const user = validateUsername(options.user);
+  const port = validatePort(options.port);
+  const localPort = validateTcpPort(options.localPort);
+  const remoteHost = validateHost(options.remoteHost);
+  const remotePort = validateTcpPort(options.remotePort);
+  const executable = resolveOpenSshExecutable('ssh', platform);
+  const fwdHost = net.isIP(remoteHost) === 6 ? `[${remoteHost}]` : remoteHost;
+  const args = [
+    '-F', 'none',
+    '-N',
+    '-o', 'ExitOnForwardFailure=yes',
+    '-o', 'GatewayPorts=no',
+    '-p', String(port),
+  ];
+  if (user !== null) args.push('-l', user);
+  args.push('-L', `127.0.0.1:${localPort}:${fwdHost}:${remotePort}`, '--', host);
+  return {
+    kind: 'tunnel',
+    executable,
+    args,
+    label: `127.0.0.1:${localPort} → ${fwdHost}:${remotePort} via ${user ? `${user}@` : ''}${host}`,
+  };
+}
+
 // Serial descriptor; path must still be re-checked against live enumeration
 // by the caller before opening.
 function resolveSerial(options, platform = process.platform) {
@@ -247,6 +283,7 @@ function resolveSession(request, platform = process.platform) {
     case 'ssh': return resolveSsh(request, platform);
     case 'sftp': return resolveSftp(request, platform);
     case 'tcp': return resolveTcp(request);
+    case 'tunnel': return resolveTunnel(request, platform);
     case 'telnet': return resolveTelnet(request);
     case 'serial': return resolveSerial(request, platform);
     default: throw new Error(`Unknown session type: ${JSON.stringify(request.type)}`);
@@ -268,6 +305,7 @@ module.exports = {
   resolveSftp,
   resolveTcp,
   resolveTelnet,
+  resolveTunnel,
   resolveSerial,
   resolveOpenSshExecutable,
   validateHost,

@@ -1,15 +1,20 @@
 'use strict';
 
-const { app, BrowserWindow, Menu, ipcMain, session } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, session } = require('electron');
 const path = require('node:path');
 const pty = require('@lydell/node-pty');
 const { resolveSession, validateSerialPath, defaultEnv, defaultCwd } = require('./session-options.cjs');
 const { createSocketTransport, createSerialTransport } = require('./transport.cjs');
 const { SerialPort } = require('serialport');
+const filer = require('./local-filer.cjs');
 
 const MAX_SESSIONS = 16;
 const MAX_WRITE_BYTES = 64 * 1024;
 const sessions = new Map(); // id -> { pty, webContentsId }
+// Per-window local filer state: { root, rel, chain } where root is the
+// realpath of the user-chosen directory and chain serializes async work so
+// concurrent IPC can't race navigation. Never persisted anywhere.
+const filerStates = new Map(); // webContentsId -> state
 
 let mainWindow = null;
 
@@ -81,9 +86,11 @@ function createWindow() {
   const wcId = wc.id;
   wc.on('render-process-gone', () => {
     destroySessionsFor(wcId);
+    filerStates.delete(wcId);
   });
   wc.on('destroyed', () => {
     destroySessionsFor(wcId);
+    filerStates.delete(wcId);
   });
 
   mainWindow.on('closed', () => {
@@ -197,6 +204,78 @@ ipcMain.handle('serial:list', async (event) => {
       try { validateSerialPath(p); return true; } catch { return false; }
     })
     .map((p) => ({ path: p }));
+});
+
+// ---- local read-only filer (native chooser; no renderer-supplied paths) ----
+
+// Serialize all filer work for one window: the next step always observes the
+// state produced by the previous, and a destroyed window only sees a settled
+// no-op result.
+function filerRun(wcId, fn) {
+  const state = filerStates.get(wcId) || { root: null, rootName: '', rel: '', chain: Promise.resolve() };
+  filerStates.set(wcId, state);
+  const run = state.chain.then(() => fn(state));
+  state.chain = run.catch(() => {});
+  return run;
+}
+
+function filerListing(state) {
+  const crumbs = state.rel === '' ? [] : state.rel.split(/[\\/]/);
+  return filer.listDir(state.root, state.rel).then(({ entries, truncated }) => ({
+    rootName: state.rootName,
+    crumbs,
+    atRoot: state.rel === '',
+    entries,
+    truncated,
+  }));
+}
+
+ipcMain.handle('filer:choose', async (event) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  const res = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory'] });
+  if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+    return { canceled: true };
+  }
+  const chosen = res.filePaths[0];
+  if (!isOwnFrame(event)) throw new Error('Rejected sender'); // re-check after await
+  return filerRun(event.sender.id, async (state) => {
+    // Candidate state: commit only after a successful listing while this is
+    // still the live sender for the same window state.
+    const candidate = {
+      root: await filer.canonicalRoot(chosen), // throws if not a folder
+      rootName: path.basename(chosen) || chosen,
+      rel: '',
+    };
+    const listing = await filerListing(candidate);
+    if (!isOwnFrame(event)) throw new Error('Rejected sender');
+    Object.assign(state, candidate);
+    return { canceled: false, ...listing };
+  });
+});
+
+ipcMain.handle('filer:navigate', async (event, action, name) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  if (action === 'enter') filer.validateChildName(name); // sync throw before enqueue
+  else if (action !== 'up' && action !== 'refresh') {
+    throw new Error(`Unknown filer action: ${JSON.stringify(action)}`);
+  }
+  return filerRun(event.sender.id, async (state) => {
+    if (!state.root) throw new Error('No folder selected');
+    // Compute the next relative path locally; listDir's own resolveInside
+    // validates it (directory, confinement, no symlink). Commit rel only
+    // after the listing succeeds so a failed navigation leaves the visible
+    // folder and Up exactly where they were.
+    const candidate = { ...state };
+    if (action === 'enter') {
+      candidate.rel = state.rel === '' ? name : path.join(state.rel, name);
+    } else if (action === 'up') {
+      candidate.rel = filer.parentRel(state.rel);
+    } // refresh: rel unchanged
+    const listing = await filerListing(candidate);
+    if (!isOwnFrame(event)) throw new Error('Rejected sender');
+    state.rel = candidate.rel;
+    return listing;
+  });
 });
 
 ipcMain.handle('session:close', (event, id) => {

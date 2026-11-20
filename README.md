@@ -34,12 +34,17 @@ does not include features beyond those listed above.
 This is **not** a WindTerm clone and does not claim parity. Notable gaps:
 
 - SFTP is the interactive system `sftp` CLI, not a dual-pane GUI file
-  manager / drag-and-drop transfer view (the Filer dock only links to a
-  live SFTP command-line tab)
-- No SSH tunneling/port-forwarding UI (the Tunnels control reports this
-  honestly), no tab/remote session restore, no synchronized input
-- No SSH tunneling/port-forwarding, jump hosts, agent forwarding UI, or
-  key management — the system `ssh` config and agent apply
+  manager / drag-and-drop transfer view (the Filer dock browses local
+  folders read-only and links to live SFTP command-line tabs; there is no
+  remote file browser)
+- Tunnels are loopback-bound local forwards only: no remote (`-R`),
+  dynamic (`-D`), or non-localhost binds; `ssh_config` is bypassed so
+  user-defined forwards/proxies do not apply; no tunnel manager beyond
+  start/stop on its own terminal tab
+- No tab/remote session restore, no synchronized input
+- No remote (`-R`) or dynamic (`-D`) forwarding, jump hosts, ProxyJump
+  UI, agent-forwarding controls, or SSH key management — tunnels are
+  loopback local forwards only and bypass `ssh_config`
 - No tmux/screen integration, no session restore
 - No modem file-transfer protocols (X/Y/ZMODEM, Kermit)
 - No themes beyond the built-in dark palette, no font/ligature settings,

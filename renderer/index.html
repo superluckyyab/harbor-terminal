@@ -26,8 +26,13 @@
       <ul class="dock-list" id="explorer-list"></ul>
     </section>
     <section class="pane-box" id="filer-box">
-      <header class="pane-head"><span class="sq sq-blue"></span>Filer</header>
+      <header class="pane-head"><span class="sq sq-blue"></span>Filer<span class="pane-tools">
+        <button type="button" class="pt-btn" id="filer-up" title="Up" disabled>Up</button>
+        <button type="button" class="pt-btn" id="filer-refresh" title="Refresh" disabled>R</button>
+        <button type="button" class="pt-btn" id="filer-open" title="Choose folder">Open</button>
+      </span></header>
       <input class="filter" id="filer-filter" type="text" placeholder="Filter" aria-label="Filter filer">
+      <div class="filer-crumbs quiet" id="filer-crumbs" hidden></div>
       <div class="dock-body quiet" id="filer-body">No filer available</div>
     </section>
   </aside>
@@ -101,6 +106,43 @@
     <span class="st st-brand">Harbor Terminal</span>
   </span>
 </footer>
+<div id="tunnels-overlay" class="modal-overlay" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="tunnels-title">
+    <header class="modal-head"><span id="tunnels-title">Tunnels — SSH Local Forwarding</span><button type="button" id="tunnels-close" class="pt-btn" aria-label="Close">×</button></header>
+    <div class="tunnel-note quiet">Local forwards only: binds <strong>127.0.0.1</strong> on this machine. The SSH
+      process runs in a terminal tab so password/key/host-key prompts stay visible. User
+      <code>ssh_config</code> is bypassed (<code>-F none</code>); no remote/dynamic forwarding.</div>
+    <form id="tunnel-form" class="connect-form" autocomplete="off">
+      <label class="field"><span>SSH server</span>
+        <input id="tun-host" name="tunHost" type="text" placeholder="hostname, IPv4 or IPv6" spellcheck="false"></label>
+      <div class="field-row">
+        <label class="field"><span>User <em>(optional)</em></span>
+          <input id="tun-user" name="tunUser" type="text" placeholder="login name" spellcheck="false"></label>
+        <label class="field field-port"><span>SSH port</span>
+          <input id="tun-port" name="tunPort" type="text" inputmode="numeric" placeholder="22"></label>
+      </div>
+      <div class="field-row">
+        <label class="field"><span>Local bind</span>
+          <input id="tun-bind" type="text" value="127.0.0.1" disabled></label>
+        <label class="field field-port"><span>Local port</span>
+          <input id="tun-lport" name="tunLport" type="text" inputmode="numeric" placeholder="required"></label>
+      </div>
+      <div class="field-row">
+        <label class="field"><span>Target host <em>(server side)</em></span>
+          <input id="tun-rhost" name="tunRhost" type="text" placeholder="reachable from SSH server" spellcheck="false"></label>
+        <label class="field field-port"><span>Target port</span>
+          <input id="tun-rport" name="tunRport" type="text" inputmode="numeric" placeholder="required"></label>
+      </div>
+      <div class="modal-actions">
+        <button type="submit" id="btn-tun-start" class="btn btn-primary">Start Forward</button>
+      </div>
+    </form>
+    <div class="tunnel-list-box">
+      <div class="pane-subhead quiet">OPEN FORWARDS</div>
+      <ul class="dock-list" id="tunnel-list"></ul>
+    </div>
+  </div>
+</div>
 <div id="modal-overlay" class="modal-overlay" hidden>
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <header class="modal-head"><span id="modal-title">New Session</span><button type="button" id="modal-close" class="pt-btn" aria-label="Close">×</button></header>
