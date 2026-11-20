@@ -1,22 +1,46 @@
 # Harbor Terminal
 
-An independent, minimal tabbed terminal for **macOS** and **Windows** with:
+An independent, tabbed terminal for **macOS** and **Windows** with:
 
-- Multiple terminal tabs (create, switch, close)
+- Multiple terminal tabs (create, switch, close) plus a two-column split view
 - Local interactive shell (system default shell per platform)
 - Standard SSH via the operating system's own OpenSSH client
+- Interactive SFTP shell via the system's own `sftp` client (`ls`, `get`,
+  `put`, etc. — a command-line client, not a GUI file browser)
+- Raw TCP sockets and Telnet (with real RFC 854 negotiation: ECHO/SGA,
+  NAWS, TTYPE) — both plaintext protocols, warned about in the UI
+- Serial ports via `serialport` (8-N-1, standard baud rates, device list
+  with refresh)
+- Saved connection profiles (localStorage; hosts/ports/users/paths/baud
+  only — never passwords, keys, or commands)
+- In-terminal search (Ctrl/Cmd+F, previous/next)
 - Separate native packages per platform (ZIP artifacts)
 
 Harbor Terminal is an original implementation. It is **not** a fork,
 repackaging, or derivative of WindTerm or any other terminal project, and it
-does not include features beyond those listed above (no SFTP, file manager,
-session manager, snippets, or synchronization).
+does not include features beyond those listed above.
+
+### Compatibility gaps vs. WindTerm
+
+This is **not** a WindTerm clone and does not claim parity. Notable gaps:
+
+- SFTP is the interactive system `sftp` CLI, not a dual-pane GUI file
+  manager / drag-and-drop transfer view
+- No SSH tunneling/port-forwarding, jump hosts, agent forwarding UI, or
+  key management — the system `ssh` config and agent apply
+- No tmux/screen integration, no session restore
+- No modem file-transfer protocols (X/Y/ZMODEM, Kermit)
+- No themes beyond the built-in dark palette, no font/ligature settings,
+  no snippets, no synchronize-input, no SSH GUI config dialogs
+- Raw TCP/Telnet are byte terminals, not binary file-transfer tools
+- Serial is fixed 8-N-1 over standard baud rates; no flow control,
+  parity, or custom data-bit settings
 
 ## Security model
 
 - Renderer runs fully sandboxed (`contextIsolation`, `sandbox`, no Node
   integration); only a small typed IPC surface is exposed (session
-  create/write/resize/close plus data/exit subscriptions).
+  create/write/resize/close, serial device enumeration, plus data/exit subscriptions).
 - No new windows, no main-frame navigation, no permission requests, no remote
   URLs; all assets are packaged locally. CSP is `default-src 'none'` with
   scripts limited to `self`; `style-src` additionally allows `'unsafe-inline'`
@@ -26,11 +50,19 @@ session manager, snippets, or synchronization).
   names or IP literals only (flag injection, whitespace, shell metacharacters
   and IPv6 zone IDs rejected), usernames match
   `[A-Za-z0-9_][A-Za-z0-9_.-]*`, ports are decimal 1–65535.
-- SSH is spawned as `ssh -p <port> [-l <user>] -- <host>` — an argument array,
-  never a shell string — using the system client (`/usr/bin/ssh` on macOS,
-  `%SystemRoot%\System32\OpenSSH\ssh.exe` on Windows; a clear error is shown
-  when the Windows optional OpenSSH Client feature is not installed). No
-  credentials are stored and no host-key verification is overridden.
+- SSH is spawned as `ssh -p <port> [-l <user>] -- <host>` and SFTP as
+  `sftp -P <port> -- [user@]host` (IPv6 bracketed) — argument arrays,
+  never shell strings — using the system clients (`/usr/bin/ssh`,
+  `/usr/bin/sftp` on macOS; `%SystemRoot%\System32\OpenSSH\` on Windows;
+  a clear error is shown when the optional OpenSSH Client feature is not
+  installed). No credentials are stored and no host-key verification is
+  overridden.
+- TCP and Telnet use direct sockets with strict host/port validation and a
+  ~10s connect timeout; Telnet implements incremental RFC 854 parsing in
+  `telnet.cjs`. Both display a plaintext warning before connecting.
+- Serial device paths are strictly validated (`/dev/cu.*`, `/dev/tty.*`,
+  `COMn`) and must be present in live enumeration before opening; baud is
+  limited to standard rates at 8-N-1.
 - Local shell: `/bin/zsh` (fallback `/bin/sh`) on macOS; Windows PowerShell
   (fallback `cmd.exe`) on Windows.
 
@@ -40,15 +72,16 @@ Requires Node.js **24.22.3** (the version used in CI).
 
 ```sh
 npm ci
-npm test          # pure session-descriptor unit tests (node --test)
+npm test          # pure descriptor/telnet/transport unit tests (node --test)
 npm run bundle    # esbuild renderer bundle (bundle.js + bundle.css)
 npm run dist      # electron-builder ZIP for the current platform
 ```
 
 Output lands in `dist/`:
 
-- macOS: `dist/Harbor Terminal-<version>-arm64-mac.zip`
-- Windows: `dist/Harbor Terminal-<version>-win.zip` (built on Windows runners)
+- macOS: `dist/Harbor-Terminal-<version>-macos-arm64.zip`
+- Windows: `dist/Harbor-Terminal-<version>-windows-x64.zip` (built on
+  Windows runners; the zip target is supported by electron-builder)
 
 ## Signing
 
@@ -57,12 +90,29 @@ notarization. On macOS Apple Silicon, Electron applies ad-hoc signing which is
 sufficient to launch locally; unsigned builds will trigger Gatekeeper
 warnings (right-click → Open, or `xattr -dr com.apple.quarantine`).
 
-## CI
+## CI & releases
 
 `.github/workflows/build.yml` is `workflow_dispatch`-only (deliberate manual
-trigger). It runs `npm ci`, tests, bundling, and `electron-builder` on native
-runners (`windows-2025` x64, `macos-15` arm64) and uploads only the ZIP
-artifacts. No publishing, no secrets required.
+trigger, non-cancelling `harbor-release` concurrency group):
+
+1. **preflight** (ubuntu): refuses non-`main` refs and non-`x.y.z`
+   versions, exports the package version.
+2. **package** (windows-2025 x64, macos-15 arm64): `npm ci`, tests,
+   bundling, `electron-builder --publish never`, uploads only the exact
+   expected ZIP per platform.
+3. **release** (ubuntu, `contents: write` scoped to this job): downloads
+   both ZIPs, verifies `test -s` + `unzip -tq`, generates
+   `SHA256SUMS.txt`, refuses if `v<version>` tag already exists, and
+   creates the GitHub Release with both ZIPs and the sums file via
+   `gh release create` (draft-then-publish; nothing is clobbered or
+   deleted).
+
+To ship a release: bump `version` in `package.json` (and lockfile) to a new
+numeric `x.y.z`, push to `main`, then dispatch the workflow. If a release
+is left in draft state (e.g. runner cancellation between upload and
+publish), finish or discard it manually — the workflow never deletes or
+overwrites existing releases. No PATs or extra secrets are needed; only
+the default `GITHUB_TOKEN`.
 
 ## License
 

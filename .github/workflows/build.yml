@@ -3,19 +3,48 @@ name: build
 on:
   workflow_dispatch:
 
+concurrency:
+  group: harbor-release
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      # actions/checkout v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Validate release ref and package version
+        id: version
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "Refusing release from ref $GITHUB_REF (expected refs/heads/main)." >&2
+            exit 1
+          fi
+          VERSION="$(node -p "require('./package.json').version")"
+          if ! grep -Eq '^([0-9]+\.){2}[0-9]+$' <<< "$VERSION"; then
+            echo "Invalid version for release: $VERSION" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
   package:
+    needs: preflight
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-2025
-            artifact: harbor-terminal-windows-x64
+            platform: windows-x64
           - os: macos-15
-            artifact: harbor-terminal-macos-arm64
+            platform: macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
       # actions/checkout v6
@@ -29,9 +58,9 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run bundle
-      # electron-builder supports the "zip" target on Windows (x64) and macOS.
-      # CSC_IDENTITY_AUTO_DISCOVERY=false disables signing cert auto-discovery
-      # (unsigned/ad-hoc builds; no secrets needed).
+      # electron-builder "zip" target on Windows x64 and macOS arm64.
+      # --publish never: artifacts are uploaded here and released by the
+      # release job below, not implicitly.
       - name: package (zip)
         run: npx electron-builder --publish never
         env:
@@ -39,6 +68,57 @@ jobs:
       # actions/upload-artifact v7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ matrix.artifact }}
-          path: dist/*.zip
+          name: harbor-terminal-${{ matrix.platform }}
+          path: dist/Harbor-Terminal-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.zip
           if-no-files-found: error
+
+  release:
+    needs: [preflight, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # actions/download-artifact v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: harbor-terminal-windows-x64
+          path: staging
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: harbor-terminal-macos-arm64
+          path: staging
+      - name: Verify archives and build SHA256SUMS
+        working-directory: staging
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          WIN="Harbor-Terminal-$VERSION-windows-x64.zip"
+          MAC="Harbor-Terminal-$VERSION-macos-arm64.zip"
+          test -s "$WIN"
+          test -s "$MAC"
+          unzip -tq "$WIN"
+          unzip -tq "$MAC"
+          sha256sum "$WIN" "$MAC" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        working-directory: staging
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          matches=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$tag" <<< "$matches"; then
+            echo "Tag $tag already exists; bump package version to publish a new release." >&2
+            exit 1
+          fi
+          gh release create "$tag" \
+            "Harbor-Terminal-$VERSION-windows-x64.zip" \
+            "Harbor-Terminal-$VERSION-macos-arm64.zip" \
+            SHA256SUMS.txt \
+            --target "$GITHUB_SHA" \
+            --title "Harbor Terminal $VERSION" \
+            --generate-notes

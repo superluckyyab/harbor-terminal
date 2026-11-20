@@ -125,3 +125,71 @@ test('resolveSession returns descriptors without spawning', () => {
   const s = resolveSession({ type: 'ssh', host: 'example.com' }, 'darwin');
   assert.equal(s.kind, 'ssh');
 });
+
+const { resolveSftp, resolveTcp, resolveTelnet, resolveSerial } = require('../session-options.cjs');
+
+test('sftp argv: user and explicit port, IPv4', () => {
+  const d = resolveSftp({ host: '10.0.0.5', user: 'alice', port: '2222' }, 'darwin');
+  assert.equal(d.executable, '/usr/bin/sftp');
+  assert.deepEqual(d.args, ['-P', '2222', '--', 'alice@10.0.0.5']);
+});
+
+test('sftp argv: IPv6 host is bracketed for colon parsing', () => {
+  const d = resolveSftp({ host: 'fe80::1' }, 'darwin');
+  assert.deepEqual(d.args, ['-P', '22', '--', '[fe80::1]']);
+});
+
+test('sftp argv: plain hostname default port', () => {
+  const d = resolveSftp({ host: 'files.example.com' }, 'darwin');
+  assert.deepEqual(d.args, ['-P', '22', '--', 'files.example.com']);
+});
+
+test('sftp rejects injection hosts and bad user', () => {
+  assert.throws(() => resolveSftp({ host: '-oKex=x' }, 'darwin'));
+  assert.throws(() => resolveSftp({ host: 'ok.com', user: 'a;b' }, 'darwin'));
+});
+
+test('sftp Windows missing client produces clear error', () => {
+  try {
+    const d = resolveSftp({ host: 'h' }, 'win32');
+    assert.match(d.executable, /System32\\OpenSSH\\sftp\.exe$/i);
+  } catch (err) {
+    assert.match(err.message, /OpenSSH client not found/);
+  }
+});
+
+test('tcp descriptor requires a valid port', () => {
+  const d = resolveTcp({ host: '127.0.0.1', port: '4000' });
+  assert.deepEqual({ kind: d.kind, host: d.host, port: d.port }, { kind: 'tcp', host: '127.0.0.1', port: 4000 });
+  assert.equal(d.plaintext, true);
+  assert.throws(() => resolveTcp({ host: '127.0.0.1' }), /Port is required/);
+  assert.throws(() => resolveTcp({ host: '127.0.0.1', port: '0' }));
+});
+
+test('telnet descriptor defaults to 23', () => {
+  const d = resolveTelnet({ host: 'telehack.com' });
+  assert.equal(d.port, 23);
+  assert.equal(d.kind, 'telnet');
+  const d2 = resolveTelnet({ host: '::1', port: '2323' });
+  assert.equal(d2.port, 2323);
+});
+
+test('serial descriptor validates path and baud', () => {
+  const d = resolveSerial({ path: '/dev/cu.usbserial-AB1', baudRate: '115200' }, 'darwin');
+  assert.equal(d.baudRate, 115200);
+  assert.equal(d.dataBits, 8);
+  assert.equal(d.stopBits, 1);
+  assert.equal(d.parity, 'none');
+  for (const p of ['/dev/tty.usbmodem1', '/dev/cu.Bluetooth-Port']) {
+    assert.equal(resolveSerial({ path: p }, 'darwin').path, p);
+  }
+  for (const p of ['/dev/random', '/dev/cu', '/etc/passwd', 'COM1', '/dev/ttyS0', '']) {
+    assert.throws(() => resolveSerial({ path: p }, 'darwin'), undefined, p);
+  }
+  const w = resolveSerial({ path: 'COM3' }, 'win32');
+  assert.equal(w.path, 'COM3');
+  assert.throws(() => resolveSerial({ path: 'COM0' }, 'win32'));
+  assert.throws(() => resolveSerial({ path: '\\\\.\\COM1' }, 'win32'));
+  assert.equal(resolveSerial({ path: '/dev/cu.x' }, 'darwin').baudRate, 9600);
+  assert.throws(() => resolveSerial({ path: '/dev/cu.x', baudRate: '12345' }, 'darwin'));
+});

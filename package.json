@@ -1,6 +1,6 @@
 {
   "name": "harbor-terminal",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Independent tabbed local/SSH terminal for macOS and Windows. Not a fork or repackaging of any existing terminal project.",
   "main": "main.cjs",
@@ -13,14 +13,16 @@
     "dist": "npm run bundle && electron-builder"
   },
   "dependencies": {
-    "@lydell/node-pty": "1.1.0"
+    "@lydell/node-pty": "1.1.0",
+    "serialport": "13.0.0"
   },
   "devDependencies": {
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
     "electron": "45.4.1",
     "electron-builder": "26.18.0",
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "@xterm/addon-search": "0.16.0"
   },
   "build": {
     "appId": "dev.harborterminal.app",
@@ -28,12 +30,15 @@
     "npmRebuild": false,
     "asarUnpack": [
       "node_modules/@lydell/node-pty/**/*",
-      "node_modules/@lydell/node-pty-*/**/*"
+      "node_modules/@lydell/node-pty-*/**/*",
+      "node_modules/@serialport/bindings-cpp/**/*"
     ],
     "files": [
       "main.cjs",
       "preload.cjs",
       "session-options.cjs",
+      "transport.cjs",
+      "telnet.cjs",
       "renderer/**",
       "package.json"
     ],
@@ -47,7 +52,8 @@
         }
       ],
       "category": "public.app-category.utilities",
-      "identity": null
+      "identity": null,
+      "artifactName": "Harbor-Terminal-${version}-macos-arm64.${ext}"
     },
     "win": {
       "target": [
@@ -57,7 +63,8 @@
             "x64"
           ]
         }
-      ]
+      ],
+      "artifactName": "Harbor-Terminal-${version}-windows-x64.${ext}"
     }
   }
 }

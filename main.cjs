@@ -3,7 +3,9 @@
 const { app, BrowserWindow, Menu, ipcMain, session } = require('electron');
 const path = require('node:path');
 const pty = require('@lydell/node-pty');
-const { resolveSession, defaultEnv, defaultCwd } = require('./session-options.cjs');
+const { resolveSession, validateSerialPath, defaultEnv, defaultCwd } = require('./session-options.cjs');
+const { createSocketTransport, createSerialTransport } = require('./transport.cjs');
+const { SerialPort } = require('serialport');
 
 const MAX_SESSIONS = 16;
 const MAX_WRITE_BYTES = 64 * 1024;
@@ -93,7 +95,7 @@ function createWindow() {
 
 // ---- typed IPC surface (invoke handlers; no arbitrary spawn/query) ----
 
-ipcMain.handle('session:create', (event, id, request) => {
+ipcMain.handle('session:create', async (event, id, request) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   validateSessionId(id);
   if (sessions.size >= MAX_SESSIONS) {
@@ -102,13 +104,36 @@ ipcMain.handle('session:create', (event, id, request) => {
   if (sessions.has(id)) throw new Error('Session id already exists');
   const descriptor = resolveSession(request); // throws on invalid input
   const senderId = event.sender.id;
-  const child = pty.spawn(descriptor.executable, descriptor.args, {
-    name: 'xterm-256color',
-    cols: 80,
-    rows: 24,
-    cwd: defaultCwd(),
-    env: defaultEnv(),
-  });
+
+  let child;
+  if (descriptor.executable) {
+    // local / ssh / sftp: PTY-backed interactive process
+    child = pty.spawn(descriptor.executable, descriptor.args, {
+      name: 'xterm-256color',
+      cols: 80,
+      rows: 24,
+      cwd: defaultCwd(),
+      env: defaultEnv(),
+    });
+  } else if (descriptor.kind === 'tcp' || descriptor.kind === 'telnet') {
+    child = createSocketTransport(descriptor);
+  } else if (descriptor.kind === 'serial') {
+    // Re-check the device against live enumeration before opening; the
+    // async gap requires re-validating sender, cap, and id after await.
+    const ports = await SerialPort.list();
+    if (!isOwnFrame(event)) throw new Error('Rejected sender');
+    if (sessions.size >= MAX_SESSIONS) {
+      throw new Error(`Session limit reached (${MAX_SESSIONS})`);
+    }
+    if (sessions.has(id)) throw new Error('Session id already exists');
+    if (!ports.some((p) => p.path === descriptor.path)) {
+      throw new Error(`Serial device not present: ${descriptor.path}`);
+    }
+    child = createSerialTransport(descriptor);
+  } else {
+    throw new Error(`Unsupported session kind: ${descriptor.kind}`);
+  }
+
   const entry = { pty: child, webContentsId: senderId };
   sessions.set(id, entry);
 
@@ -161,6 +186,17 @@ ipcMain.handle('session:resize', (event, id, cols, rows) => {
     /* exited */
   }
   return true;
+});
+
+ipcMain.handle('serial:list', async (event) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  const ports = await SerialPort.list();
+  return ports
+    .map((p) => p.path)
+    .filter((p) => {
+      try { validateSerialPath(p); return true; } catch { return false; }
+    })
+    .map((p) => ({ path: p }));
 });
 
 ipcMain.handle('session:close', (event, id) => {

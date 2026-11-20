@@ -14,26 +14,77 @@
   <h1 class="app-title">Harbor Terminal</h1>
   <form id="connect-form" class="connect-form" autocomplete="off">
     <label class="field">
+      <span>Protocol</span>
+      <select id="protocol" name="protocol">
+        <option value="local">Local shell</option>
+        <option value="ssh">SSH</option>
+        <option value="sftp">SFTP</option>
+        <option value="tcp">Raw TCP</option>
+        <option value="telnet">Telnet</option>
+        <option value="serial">Serial</option>
+      </select>
+    </label>
+    <label class="field" data-for="host">
       <span>Host</span>
       <input id="host" name="host" type="text" placeholder="hostname, IPv4 or IPv6" spellcheck="false">
     </label>
-    <label class="field">
+    <label class="field" data-for="user">
       <span>User <em>(optional)</em></span>
       <input id="user" name="user" type="text" placeholder="login name" spellcheck="false">
     </label>
-    <label class="field field-port">
+    <label class="field field-port" data-for="port">
       <span>Port</span>
       <input id="port" name="port" type="text" inputmode="numeric" placeholder="22">
     </label>
+    <label class="field" data-for="device" hidden>
+      <span>Device</span>
+      <span class="device-row">
+        <select id="device" name="device"></select>
+        <button type="button" id="btn-refresh-devices" class="btn btn-small" aria-label="Refresh serial device list">⟳</button>
+      </span>
+    </label>
+    <label class="field" data-for="baud" hidden>
+      <span>Baud</span>
+      <select id="baud" name="baud"></select>
+    </label>
     <div class="actions">
-      <button type="submit" id="btn-ssh" class="btn btn-primary">SSH</button>
-      <button type="button" id="btn-local" class="btn">Local</button>
+      <button type="submit" id="btn-open" class="btn btn-primary">Open</button>
+    </div>
+  </form>
+  <form id="profile-form" class="profile-form" autocomplete="off">
+    <label class="field">
+      <span>Profiles</span>
+      <select id="profile-select" name="profile">
+        <option value="">— saved connections —</option>
+      </select>
+    </label>
+    <label class="field">
+      <span>Name</span>
+      <input id="profile-name" name="profileName" type="text" maxlength="64" placeholder="profile name">
+    </label>
+    <div class="actions">
+      <button type="button" id="btn-profile-load" class="btn btn-small">Load</button>
+      <button type="button" id="btn-profile-save" class="btn btn-small">Save</button>
+      <button type="button" id="btn-profile-delete" class="btn btn-small btn-danger">Delete</button>
     </div>
   </form>
 </header>
+<div id="plaintext-warning" class="plaintext-warning" hidden>
+  ⚠ TCP and Telnet sessions are <strong>unencrypted plaintext</strong> — credentials and data are visible on the network.
+</div>
 <nav class="tab-bar" aria-label="Terminal sessions">
   <ul id="tabs" class="tabs" role="tablist"></ul>
+  <div class="tab-tools">
+    <button type="button" id="btn-split" class="btn btn-small" aria-pressed="false" title="Split view">Split</button>
+    <button type="button" id="btn-search" class="btn btn-small" title="Search (Ctrl/Cmd+F)">Find</button>
+  </div>
 </nav>
+<div id="search-bar" class="search-bar" hidden>
+  <input id="search-input" type="text" placeholder="Search terminal" aria-label="Search terminal">
+  <button type="button" id="search-prev" class="btn btn-small">Prev</button>
+  <button type="button" id="search-next" class="btn btn-small">Next</button>
+  <button type="button" id="search-close" class="btn btn-small" aria-label="Close search">×</button>
+</div>
 <main id="terminal-area" class="terminal-area" role="region" aria-label="Terminal"></main>
 <div id="status" class="status-bar" role="status" aria-live="polite">Ready.</div>
 <script src="bundle.js"></script>
