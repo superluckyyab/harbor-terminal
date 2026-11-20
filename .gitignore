@@ -1,0 +1,8 @@
+node_modules/
+renderer/bundle.js
+renderer/bundle.css
+dist/
+release/
+*.dmg
+*.blockmap
+.DS_Store

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'none'; worker-src 'self'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harbor Terminal</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="bundle.css">
+</head>
+<body>
+<header class="app-header">
+  <h1 class="app-title">Harbor Terminal</h1>
+  <form id="connect-form" class="connect-form" autocomplete="off">
+    <label class="field">
+      <span>Host</span>
+      <input id="host" name="host" type="text" placeholder="hostname, IPv4 or IPv6" spellcheck="false">
+    </label>
+    <label class="field">
+      <span>User <em>(optional)</em></span>
+      <input id="user" name="user" type="text" placeholder="login name" spellcheck="false">
+    </label>
+    <label class="field field-port">
+      <span>Port</span>
+      <input id="port" name="port" type="text" inputmode="numeric" placeholder="22">
+    </label>
+    <div class="actions">
+      <button type="submit" id="btn-ssh" class="btn btn-primary">SSH</button>
+      <button type="button" id="btn-local" class="btn">Local</button>
+    </div>
+  </form>
+</header>
+<nav class="tab-bar" aria-label="Terminal sessions">
+  <ul id="tabs" class="tabs" role="tablist"></ul>
+</nav>
+<main id="terminal-area" class="terminal-area" role="region" aria-label="Terminal"></main>
+<div id="status" class="status-bar" role="status" aria-live="polite">Ready.</div>
+<script src="bundle.js"></script>
+</body>
+</html>
