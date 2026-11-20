@@ -2,6 +2,10 @@
 
 An independent, tabbed terminal for **macOS** and **Windows** with:
 
+- WindTerm-inspired workbench layout: menu bar (Session/Edit/Search/
+  Selection/Goto/View/Mode/Tool/Window/Help), Explorer + Filer and
+  Session + Outline side docks, Sender + Shell bottom dock, context row,
+  and a status strip
 - Multiple terminal tabs (create, switch, close) plus a two-column split view
 - Local interactive shell (system default shell per platform)
 - Standard SSH via the operating system's own OpenSSH client
@@ -14,6 +18,11 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
 - Saved connection profiles (localStorage; hosts/ports/users/paths/baud
   only — never passwords, keys, or commands)
 - In-terminal search (Ctrl/Cmd+F, previous/next)
+- Outline bookmarks: mark the active buffer line and jump back to it
+- Sender panel: sends explicit typed text to the active terminal (optional
+  Enter suffix), disabled with no live target
+- Focus Mode and per-dock View toggles
+- Disconnect banner with manual Enter/button reconnect per session
 - Separate native packages per platform (ZIP artifacts)
 
 Harbor Terminal is an original implementation. It is **not** a fork,
@@ -25,7 +34,10 @@ does not include features beyond those listed above.
 This is **not** a WindTerm clone and does not claim parity. Notable gaps:
 
 - SFTP is the interactive system `sftp` CLI, not a dual-pane GUI file
-  manager / drag-and-drop transfer view
+  manager / drag-and-drop transfer view (the Filer dock only links to a
+  live SFTP command-line tab)
+- No SSH tunneling/port-forwarding UI (the Tunnels control reports this
+  honestly), no tab/remote session restore, no synchronized input
 - No SSH tunneling/port-forwarding, jump hosts, agent forwarding UI, or
   key management — the system `ssh` config and agent apply
 - No tmux/screen integration, no session restore

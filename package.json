@@ -1,6 +1,6 @@
 {
   "name": "harbor-terminal",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Independent tabbed local/SSH terminal for macOS and Windows. Not a fork or repackaging of any existing terminal project.",
   "main": "main.cjs",

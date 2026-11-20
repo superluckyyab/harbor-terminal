@@ -10,83 +10,146 @@
 <link rel="stylesheet" href="bundle.css">
 </head>
 <body>
-<header class="app-header">
-  <h1 class="app-title">Harbor Terminal</h1>
-  <form id="connect-form" class="connect-form" autocomplete="off">
-    <label class="field">
-      <span>Protocol</span>
-      <select id="protocol" name="protocol">
-        <option value="local">Local shell</option>
-        <option value="ssh">SSH</option>
-        <option value="sftp">SFTP</option>
-        <option value="tcp">Raw TCP</option>
-        <option value="telnet">Telnet</option>
-        <option value="serial">Serial</option>
-      </select>
-    </label>
-    <label class="field" data-for="host">
-      <span>Host</span>
-      <input id="host" name="host" type="text" placeholder="hostname, IPv4 or IPv6" spellcheck="false">
-    </label>
-    <label class="field" data-for="user">
-      <span>User <em>(optional)</em></span>
-      <input id="user" name="user" type="text" placeholder="login name" spellcheck="false">
-    </label>
-    <label class="field field-port" data-for="port">
-      <span>Port</span>
-      <input id="port" name="port" type="text" inputmode="numeric" placeholder="22">
-    </label>
-    <label class="field" data-for="device" hidden>
-      <span>Device</span>
-      <span class="device-row">
-        <select id="device" name="device"></select>
-        <button type="button" id="btn-refresh-devices" class="btn btn-small" aria-label="Refresh serial device list">⟳</button>
-      </span>
-    </label>
-    <label class="field" data-for="baud" hidden>
-      <span>Baud</span>
-      <select id="baud" name="baud"></select>
-    </label>
-    <div class="actions">
-      <button type="submit" id="btn-open" class="btn btn-primary">Open</button>
-    </div>
-  </form>
-  <form id="profile-form" class="profile-form" autocomplete="off">
-    <label class="field">
-      <span>Profiles</span>
-      <select id="profile-select" name="profile">
-        <option value="">— saved connections —</option>
-      </select>
-    </label>
-    <label class="field">
-      <span>Name</span>
-      <input id="profile-name" name="profileName" type="text" maxlength="64" placeholder="profile name">
-    </label>
-    <div class="actions">
-      <button type="button" id="btn-profile-load" class="btn btn-small">Load</button>
-      <button type="button" id="btn-profile-save" class="btn btn-small">Save</button>
-      <button type="button" id="btn-profile-delete" class="btn btn-small btn-danger">Delete</button>
-    </div>
-  </form>
-</header>
-<div id="plaintext-warning" class="plaintext-warning" hidden>
-  ⚠ TCP and Telnet sessions are <strong>unencrypted plaintext</strong> — credentials and data are visible on the network.
-</div>
-<nav class="tab-bar" aria-label="Terminal sessions">
-  <ul id="tabs" class="tabs" role="tablist"></ul>
-  <div class="tab-tools">
-    <button type="button" id="btn-split" class="btn btn-small" aria-pressed="false" title="Split view">Split</button>
-    <button type="button" id="btn-search" class="btn btn-small" title="Search (Ctrl/Cmd+F)">Find</button>
+<nav class="menubar" aria-label="Application menu">
+  <div id="menu-items" class="menu-items" role="menubar"></div>
+  <div class="menubar-tools">
+    <button type="button" id="btn-search" class="mb-tool" title="Find (Ctrl/Cmd+F)">Find</button>
+    <button type="button" id="btn-tunnels" class="mb-tool" title="Tunnels">Tunnels</button>
+    <button type="button" id="btn-focus" class="mb-tool" aria-pressed="false" title="Focus Mode">Focus Mode</button>
   </div>
 </nav>
-<div id="search-bar" class="search-bar" hidden>
-  <input id="search-input" type="text" placeholder="Search terminal" aria-label="Search terminal">
-  <button type="button" id="search-prev" class="btn btn-small">Prev</button>
-  <button type="button" id="search-next" class="btn btn-small">Next</button>
-  <button type="button" id="search-close" class="btn btn-small" aria-label="Close search">×</button>
+<div class="workbench" id="workbench">
+  <aside class="dock dock-left" id="dock-left">
+    <section class="pane-box" id="explorer-box">
+      <header class="pane-head"><span class="sq sq-pink"></span>Explorer<span class="pane-tools"><button type="button" class="pt-btn" id="explorer-gear" title="Explorer">…</button></span></header>
+      <input class="filter" id="explorer-filter" type="text" placeholder="Filter" aria-label="Filter open sessions">
+      <ul class="dock-list" id="explorer-list"></ul>
+    </section>
+    <section class="pane-box" id="filer-box">
+      <header class="pane-head"><span class="sq sq-blue"></span>Filer</header>
+      <input class="filter" id="filer-filter" type="text" placeholder="Filter" aria-label="Filter filer">
+      <div class="dock-body quiet" id="filer-body">No filer available</div>
+    </section>
+  </aside>
+  <div class="center" id="center">
+    <div class="workspace">
+      <nav class="tab-bar" aria-label="Terminal sessions">
+        <ul id="tabs" class="tabs" role="tablist"></ul>
+        <div class="tab-tools">
+          <button type="button" id="btn-new-tab" class="pt-btn" title="New Session">+</button>
+        </div>
+      </nav>
+      <div class="ctx-row">
+        <span id="ctx-chip" class="ctx-chip">—</span>
+        <span class="ctx-sep">▸</span>
+        <span id="ctx-target" class="ctx-target">no session</span>
+        <span class="ctx-spacer"></span>
+        <button type="button" id="btn-reconnect" class="ctx-btn" title="Reconnect" disabled>Reconnect</button>
+        <button type="button" id="btn-split" class="ctx-btn" aria-pressed="false" title="Split view">Split</button>
+        <button type="button" id="btn-find2" class="ctx-btn" title="Find">Find</button>
+      </div>
+      <div id="search-bar" class="search-bar" hidden>
+        <input id="search-input" type="text" placeholder="Search terminal" aria-label="Search terminal">
+        <button type="button" id="search-prev" class="pt-btn">Prev</button>
+        <button type="button" id="search-next" class="pt-btn">Next</button>
+        <button type="button" id="search-close" class="pt-btn" aria-label="Close search">×</button>
+      </div>
+      <main id="terminal-area" class="terminal-area" role="region" aria-label="Terminal">
+        <div id="empty-state" class="empty-state">
+          <p class="quiet">No session in this pane.</p>
+          <button type="button" id="btn-empty-new" class="btn btn-primary">New Session</button>
+        </div>
+      </main>
+    </div>
+  </div>
+  <aside class="dock dock-right" id="dock-right">
+    <section class="pane-box" id="session-box">
+      <header class="pane-head"><span class="sq sq-blue"></span>Session<span class="pane-tools"><button type="button" class="pt-btn" id="btn-new-session-dock" title="New Session">+</button></span></header>
+      <input class="filter" id="session-filter" type="text" placeholder="Filter" aria-label="Filter saved sessions">
+      <ul class="dock-list" id="session-list"></ul>
+    </section>
+    <section class="pane-box" id="outline-box">
+      <header class="pane-head"><span class="sq sq-gray"></span>Outline<span class="pane-tools"><button type="button" class="pt-btn" id="btn-bookmark" title="Bookmark cursor line">+</button></span></header>
+      <input class="filter" id="outline-filter" type="text" placeholder="Filter" aria-label="Filter outline">
+      <div class="dock-body" id="outline-body"><span class="quiet">No outline available</span></div>
+    </section>
+  </aside>
 </div>
-<main id="terminal-area" class="terminal-area" role="region" aria-label="Terminal"></main>
-<div id="status" class="status-bar" role="status" aria-live="polite">Ready.</div>
+<div class="dock-bottom" id="dock-bottom">
+  <header class="pane-head bottom-head">
+    <span class="sq sq-green"></span><button type="button" id="dock-tab-sender" class="dock-tab">Sender</button><button type="button" id="dock-tab-shell" class="dock-tab active">Shell</button>
+    <span class="pane-tools"><button type="button" class="pt-btn" id="btn-hide-bottom" title="Hide panel">–</button></span>
+  </header>
+  <div id="bottom-shell-view">
+    <nav class="tab-bar slim" aria-label="Shell sessions"><ul id="bottom-tabs" class="tabs" role="tablist"></ul><div class="tab-tools"><button type="button" id="btn-bottom-new" class="pt-btn" title="New shell">+</button></div></nav>
+    <div id="bottom-area" class="terminal-area bottom-area" role="region" aria-label="Shell terminal"></div>
+  </div>
+  <div id="sender-view" class="sender-view" hidden>
+    <label class="sender-target">Send to: <span id="sender-target">(no target)</span></label>
+    <input id="sender-input" type="text" maxlength="2048" placeholder="Text to send…" aria-label="Text to send">
+    <label class="sender-enter"><input id="sender-enter" type="checkbox"> ⏎ append Enter</label>
+    <button type="button" id="sender-send" class="btn btn-primary" disabled>Send</button>
+  </div>
+</div>
+<footer class="status-strip">
+  <span id="status" class="status-msg" role="status" aria-live="polite">Ready.</span>
+  <span class="status-right">
+    <span id="st-session" class="st">—</span>
+    <span id="st-size" class="st"></span>
+    <span id="st-cursor" class="st"></span>
+    <span id="st-clock" class="st"></span>
+    <span class="st st-brand">Harbor Terminal</span>
+  </span>
+</footer>
+<div id="modal-overlay" class="modal-overlay" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <header class="modal-head"><span id="modal-title">New Session</span><button type="button" id="modal-close" class="pt-btn" aria-label="Close">×</button></header>
+    <div id="plaintext-warning" class="plaintext-warning" hidden>
+      ⚠ TCP and Telnet sessions are <strong>unencrypted plaintext</strong> — credentials and data are visible on the network.
+    </div>
+    <form id="connect-form" class="connect-form" autocomplete="off">
+      <label class="field"><span>Protocol</span>
+        <select id="protocol" name="protocol">
+          <option value="local">Local shell</option>
+          <option value="ssh">SSH</option>
+          <option value="sftp">SFTP</option>
+          <option value="tcp">Raw TCP</option>
+          <option value="telnet">Telnet</option>
+          <option value="serial">Serial</option>
+        </select></label>
+      <label class="field" data-for="host"><span>Host</span>
+        <input id="host" name="host" type="text" placeholder="hostname, IPv4 or IPv6" spellcheck="false"></label>
+      <div class="field-row">
+        <label class="field" data-for="user"><span>User <em>(optional)</em></span>
+          <input id="user" name="user" type="text" placeholder="login name" spellcheck="false"></label>
+        <label class="field field-port" data-for="port"><span>Port</span>
+          <input id="port" name="port" type="text" inputmode="numeric" placeholder="22"></label>
+      </div>
+      <div class="field-row">
+        <label class="field" data-for="device" hidden><span>Device</span>
+          <span class="device-row"><select id="device" name="device"></select>
+          <button type="button" id="btn-refresh-devices" class="pt-btn" aria-label="Refresh serial device list">R</button></span></label>
+        <label class="field" data-for="baud" hidden><span>Baud</span>
+          <select id="baud" name="baud"></select></label>
+      </div>
+      <fieldset class="profile-box">
+        <legend>Profiles</legend>
+        <div class="field-row">
+          <select id="profile-select" name="profile"><option value="">— saved connections —</option></select>
+          <input id="profile-name" name="profileName" type="text" maxlength="64" placeholder="profile name">
+        </div>
+        <div class="field-row">
+          <button type="button" id="btn-profile-load" class="pt-btn">Load</button>
+          <button type="button" id="btn-profile-save" class="pt-btn">Save</button>
+          <button type="button" id="btn-profile-delete" class="pt-btn btn-danger">Delete</button>
+        </div>
+      </fieldset>
+      <div class="modal-actions">
+        <button type="submit" id="btn-open" class="btn btn-primary">Open</button>
+      </div>
+    </form>
+  </div>
+</div>
 <script src="bundle.js"></script>
 </body>
 </html>
