@@ -3,7 +3,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fsp = require('node:fs/promises');
-const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const filer = require('../local-filer.cjs');
@@ -24,7 +23,13 @@ test('validateChildName rejects traversal, separators, control chars, colon', ()
 test('canonicalRoot resolves a real directory and rejects files/missing', async (t) => {
   const dir = await makeFixture(t);
   const real = await filer.canonicalRoot(dir);
-  assert.equal(real, fs.realpathSync(dir));
+  // Same directory regardless of platform path spelling (Windows realpath
+  // may return the long name where fs.realpathSync gave the 8.3 short form).
+  assert.ok(path.isAbsolute(real));
+  const [stReal, stInput] = await Promise.all([fsp.stat(real), fsp.stat(dir)]);
+  assert.ok(stReal.isDirectory());
+  assert.equal(stReal.dev, stInput.dev);
+  assert.equal(stReal.ino, stInput.ino);
   const file = path.join(dir, 'f.txt');
   await fsp.writeFile(file, 'x');
   await assert.rejects(() => filer.canonicalRoot(file));
