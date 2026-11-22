@@ -116,5 +116,5 @@ reference still differ; no pixel-equality claim is made.
   names only, not emulators) and encoding (utf8 + six legacy charsets via
   iconv-lite). `resolveSession` validates centrally; ConPTY/SFTP/tunnel are
   UTF-8-only by rule.
-- Version 0.5.0-dev.1 is a local development build only — unsigned,
-  unnotarized, not a public release.
+- GitHub Releases packages Windows x64 and macOS ARM64 after startup checks.
+  The macOS ZIP has no Developer ID signing or Apple notarization.
