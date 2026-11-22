@@ -142,8 +142,9 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames }) {
             return;
           }
           if (cmd !== 'rz' && cmd !== 'sz') return;
+          // rz/lrz and sz/lsz default to ZMODEM; older sz lacks -Z.
           peer = spawn(cmd === 'rz' ? rz : sz,
-            cmd === 'rz' ? ['-q', '-b', '-Z'] : ['-q', '-b', '-Z', ...downloadNames],
+            cmd === 'rz' ? ['-q', '-b'] : ['-q', '-b', ...downloadNames],
             { cwd: serverDir, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
           const child = peer;
           peers.add(child);
