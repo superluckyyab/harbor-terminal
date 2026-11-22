@@ -89,7 +89,7 @@ jobs:
           unzip -tq "$archive"
           ditto -x -k "$archive" "$extracted"
           executable="$extracted/Harbor Terminal.app/Contents/MacOS/Harbor Terminal"
-          lipo -verify_arch arm64 "$executable"
+          lipo "$executable" -verify_arch arm64
           node .github/scripts/smoke-package.mjs "$executable"
           shasum -a 256 "$archive"
       - name: Smoke-test extracted Windows ZIP

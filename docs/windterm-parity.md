@@ -2,11 +2,10 @@
 
 Independent, clean-room implementation. This checklist is derived from the
 public WindTerm 2.7.0 README feature list
-(`github.com/kingToolbox/WindTerm`, tag `2.7.0`) — WindTerm is only partially
-open source. One WindTerm UI reference screenshot *was* consulted for
-visual layout inspiration; no upstream source, assets, branding, or UI
-resources were consulted or copied. "Compatibility" describes a functional
-target, not a parity promise.
+(`github.com/kingToolbox/WindTerm`, tag `2.7.0`) and observable behavior.
+Reference screenshots, public demos, and accessibility measurements inform
+the layout. No WindTerm source, branding, or bundled UI assets are part of
+Harbor. "Compatibility" is a goal, not a parity claim.
 
 Legend: **yes** implemented · **partial** implemented with stated limits ·
 **no** not implemented.
@@ -18,11 +17,11 @@ Legend: **yes** implemented · **partial** implemented with stated limits ·
 | SSH v2 sessions | partial | Interactive system `ssh` in a real PTY; auth/known_hosts handled by OpenSSH itself. No auto-exec on auth, ControlMaster, ProxyCommand, X11, or agent-forwarding controls. Single structured `-J` ProxyJump hop supported. |
 | SSH agent / auto login | partial | Whatever the system OpenSSH agent, keys, and `known_hosts` already provide; no credential storage or UI. |
 | Telnet | yes | Built-in incremental RFC 854 client (NAWS/TTYPE/ECHO/SGA negotiation, plaintext warning shown). |
-| Raw TCP | yes | Bounded socket transport, UTF-8 text, plaintext warning. |
+| Raw TCP | yes | Bounded socket transport, selectable text encoding (UTF-8 by default), plaintext warning. |
 | Shell | yes | Local PTY (`zsh`/`sh`, `powershell.exe`/`cmd.exe`) — center tabs plus one dedicated bottom shell. |
 | Serial | partial | `serialport` with configurable data bits (5-8), stop bits (1-2), parity (none/even/odd), flow (none/RTS-CTS/XON-XOFF), standard bauds, device refresh; defaults 8-N-1. Real hardware untested. |
 | tmux integration | partial | macOS only: attach (`attach-session -t =name`) or create-or-attach (`new-session -A -s name`) from fixed trusted binary paths; closing detaches the client only. Workspace restore is attach-only (never creates). No control mode or server management. |
-| X/Y/ZMODEM, Kermit | partial | Tool → Modem Transfer…: XMODEM, YMODEM, ZMODEM (via pinned `zmodem2` 1.4.1), explicit Send/Receive on one pinned session, one regular file ≤ 8 MiB per direction, native file pickers only, no auto-detect/shell generation/batch/remote paths. Transports: local/SSH/tmux PTY (macOS/Linux only), raw TCP, serial (8-bit, no XON/XOFF). Not on Telnet (NVT translation), SFTP, tunnels, or Windows ConPTY. XMODEM keeps 0x1a padding (no length metadata); YMODEM single file, trimmed to declared size; ZMODEM bounded single file. Kermit not implemented. Verified against lrzsz 0.13.1 both directions; real serial hardware untested. |
+| X/Y/ZMODEM, Kermit | partial | Tool → Modem Transfer…: XMODEM, YMODEM, ZMODEM (via pinned `zmodem2` 1.4.1), explicit Send/Receive on one pinned session, one regular file ≤ 8 MiB per direction, native file pickers only, no auto-detect/shell generation/batch/remote paths. Transports: local/SSH/tmux PTY (macOS), raw TCP, serial (8-bit, no XON/XOFF). Not on Telnet (NVT translation), SFTP, tunnels, or Windows ConPTY. XMODEM keeps 0x1a padding (no length metadata); YMODEM single file, trimmed to declared size; ZMODEM bounded single file. Kermit not implemented. Verified against lrzsz 0.13.1 both directions; real serial hardware untested. |
 
 ## Forwarding / proxy
 
@@ -52,7 +51,7 @@ Legend: **yes** implemented · **partial** implemented with stated limits ·
 | Open specific sessions on startup | partial | One local bottom shell starts automatically; saved workspaces restore only via explicit action — no remote auto-start. |
 | Send Text trigger | partial | One manually armed literal matcher per tab (RAM only, ≤60s): fires a bounded reply on pattern match, next line break, or next OSC 133 ;B shell-prompt marker — never guessed from `$`/`>`. Refuses to coexist with a Sender job, Account arm, Sync membership, or read-only tab; payload and pattern are cleared before the single write. No persistence, autostart, rearm, or regexp. |
 | Session logging | partial | Manual per-session output log plus optional app-run auto-logging (native folder grant, future sessions only, never persisted): exclusive files, output-only after enable, 16 MiB cap, no structured formats. |
-| OneKeys | partial | OneKey Manager (SSH + Account + Sessions pages): SSH presets apply an optional username and an identity *file path* (`ssh -i` + `IdentitiesOnly`, inherited by that tab's SFTP browser/SCP); Account presets arm a once-through literal prompt→reply matcher on tcp/telnet/serial with per-connection masked replies. Bindings key off the saved profile, protocol, destination and SSH jump endpoint. No stored passwords/key bytes/replies, Expect scripting, Master Password/lock, keyboard-interactive presets, or completion/autofill. |
+| OneKeys | partial | OneKey Manager (SSH + Account + Sessions pages): SSH presets apply an optional username and an identity *file path* (`ssh -i` + `IdentitiesOnly`, inherited by that tab's SFTP browser/SCP); Account presets arm a once-through literal prompt→reply matcher on tcp/telnet/serial with per-connection masked replies. Bindings key off the saved profile, protocol, destination and SSH jump endpoint. No stored passwords/key bytes/replies, credential vault, Expect scripting, keyboard-interactive presets, or autofill. The separate app screen lock does not unlock or supply SSH credentials. |
 
 ## Workbench UI
 
@@ -72,7 +71,7 @@ Legend: **yes** implemented · **partial** implemented with stated limits ·
 | Themes / color schemes / tab color | partial | Three built-in themes (Workbench Dark default, Harbor Light, Harbor Contrast) applied live to docks and all terminals; persisted in localStorage. Per-tab indicator colors from a fixed named palette (+Default) applied to tab and Explorer entry, persisted via workspace. No custom theme files or free-form colors. |
 | Free Type / vim key modes | partial | Local Mode only: per-tab read-only browsing (arrows/j/k, PgUp/PgDn, Home/End, gg/G scroll; `i` resumes input, Alt+Shift+Enter toggles). Input/paste/sends are suspended; it is a browse mode, not full vim or WindTerm Free Type. |
 | Sync input | partial | Four runtime-only channels (A–D) assigned per ready terminal; trusted keyboard events (incl. arrows) mirror to exact same-channel peers — keyboard only, no IME/paste/generated output. Per-tab banner with Leave Channel and Stop All; membership dies with the tab and is never persisted. |
-| Paste dialog / select-to-copy / middle-click paste | partial | Edit→Paste… opens an editable review dialog backed by a single tightly-scoped clipboard read (own frame, 24 KiB UTF-8 bound, controls limited to CR/LF/TAB): EOL conversion, tab expansion, bracketed-paste wrap when the remote advertises it, and "Send Line by Line" staging into the Sender. Native xterm paste stays untouched for single-line printable text; multiline/control content routes to the dialog. No select-to-copy or middle/right-click paste. |
+| Paste dialog / select-to-copy / middle-click paste | partial | Edit→Paste… opens an editable review dialog backed by a single tightly-scoped clipboard read (own frame, 24 KiB UTF-8 bound, controls limited to CR/LF/TAB): EOL conversion, tab expansion, bracketed-paste wrap when the remote advertises it, and "Send Line by Line" staging into the Sender. Native xterm paste stays untouched for single-line printable text; multiline/control content routes to the dialog. |
 | Time stamps / folding / delimiter highlight | no | — |
 | Auto completion | no | — |
 | Close tabs to the right | partial | Closes tabs after the active one with an explicit confirm and running-session warning; exited tabs dispose directly, running tabs go through the close IPC. |
@@ -102,5 +101,6 @@ Legend: **yes** implemented · **partial** implemented with stated limits ·
 | --- | --- | --- |
 | Dynamic memory compression / benchmarks | no | No comparable optimization or published numbers; honest single-stream SFTP (≤32 KiB chunks, one request in flight). |
 
-*Target is functional coverage of the same problem space, not feature parity;
-items marked "no" are explicit non-goals for this release.*
+*Items marked "partial", "no", or "untested" are gaps, not completed parity.
+Full-window pixel matching, other dialog states, and Windows raster
+comparison are not established.*

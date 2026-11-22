@@ -198,13 +198,14 @@ warnings (right-click → Open, or `xattr -dr com.apple.quarantine`).
 ## CI & releases
 
 `.github/workflows/build.yml` is `workflow_dispatch`-only (deliberate manual
-trigger, non-cancelling `harbor-release` concurrency group):
+trigger with separate non-cancelling release and validation groups):
 
-1. **preflight** (ubuntu): refuses non-`main` refs and non-`x.y.z`
-   versions, exports the package version.
-2. **package** (windows-2025 x64, macos-15 arm64): `npm ci`, tests,
-   bundling, `electron-builder --publish never`, uploads only the exact
-   expected ZIP per platform.
+1. **preflight** (Ubuntu): validates the package version. A release also
+   requires the `main` ref and a numeric `x.y.z` version.
+2. **package** (Windows x64, macOS ARM64): runs `npm ci`, tests, bundling,
+   and `electron-builder --publish never`; extracts each ZIP and checks that
+   the packaged app opens New Session, OneKeys, and Screen Lock and runs a
+   command in its local Shell before uploading the ZIP.
 3. **release** (ubuntu, `contents: write` scoped to this job): downloads
    both ZIPs, verifies `test -s` + `unzip -tq`, generates
    `SHA256SUMS.txt`, refuses if `v<version>` tag already exists, and
@@ -212,7 +213,9 @@ trigger, non-cancelling `harbor-release` concurrency group):
    `gh release create` (draft-then-publish; nothing is clobbered or
    deleted).
 
-The CI workflow's `publish_release` input defaults to a real release on manual dispatch; `publish_release=false` runs the build + extracted-package smoke only (validation/test-only).
+`publish_release` defaults to `true`. Use `publish_release=false` to validate
+both platforms on a development branch and upload Actions artifacts without
+creating a tag or GitHub Release.
 
 To ship a release: bump `version` in `package.json` (and lockfile) to a new
 numeric `x.y.z`, push to `main`, then dispatch the workflow. If a release
