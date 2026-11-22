@@ -1,6 +1,6 @@
 'use strict';
 
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 function subscribe(channel, id, callback) {
   if (typeof callback !== 'function') throw new Error('callback required');
@@ -10,6 +10,36 @@ function subscribe(channel, id, callback) {
   ipcRenderer.on(channel, listener);
   return () => ipcRenderer.removeListener(channel, listener);
 }
+
+
+
+// Native file-drop capture in the isolated preload world: it resolves
+// dropped File objects to paths via webUtils (the only safe source) and
+// sends a minimal {kind, sessionId, paths} tuple to main. No file- or
+// path-accepting function is ever exposed to the renderer.
+const DROP_MAX_FILES = 32; // same bound as transfer-file.cjs
+function hasFiles(event) { return Array.from(event.dataTransfer?.types || []).includes('Files'); }
+function dropTarget(event) { return event.target?.closest?.('[data-file-drop][data-drop-session]'); }
+window.addEventListener('dragover', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = dropTarget(e) ? 'copy' : 'none';
+}, true);
+window.addEventListener('drop', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  if (!e.isTrusted) return;
+  const target = dropTarget(e);
+  const overlay = document.getElementById('tunnels-overlay');
+  if (!target || document.querySelector('dialog[open]') || overlay?.hidden === false) return;
+  const { fileDrop, dropSession } = target.dataset;
+  const files = Array.from(e.dataTransfer.files);
+  let paths = [];
+  if (files.length && files.length <= DROP_MAX_FILES) {
+    try { paths = files.map(f => webUtils.getPathForFile(f)); } catch { /* rejected by main */ }
+  }
+  ipcRenderer.send('file:drop', fileDrop, dropSession, paths);
+}, true);
 
 contextBridge.exposeInMainWorld('harbor', {
   isMac: process.platform === 'darwin',
@@ -75,4 +105,27 @@ contextBridge.exposeInMainWorld('harbor', {
     }
     return ipcRenderer.invoke('search:online', key, query);
   },
+  // Built-in SSH: one main-driven credential prompt per window; the reply
+  // carries only the session id, prompt token, and answer strings.
+  onSshPrompt: (id, cb) => subscribe('ssh:prompt', id, cb),
+  onSshPromptClosed: (id, cb) => subscribe('ssh:prompt-closed', id, cb),
+  replySsh: (id, token, answers) => ipcRenderer.invoke('ssh:reply', id, token, answers),
+  // Drop-upload progress events and cancel (token-scoped, one per window).
+  onDropUpload: (cb) => {
+    if (typeof cb !== 'function') throw new Error('callback required');
+    const receive = (_event, payload) => cb(payload);
+    ipcRenderer.on('sftp:drop-state', receive);
+    return () => ipcRenderer.removeListener('sftp:drop-state', receive);
+  },
+  cancelDropUpload: (token) => ipcRenderer.invoke('sftp:cancel-drop', token),
+  // Automatic ZMODEM (rz/sz) state events + consent actions. Token- and
+  // session-scoped; no path or file API crosses the bridge.
+  onAutoZ: (cb) => {
+    if (typeof cb !== 'function') throw new Error('callback required');
+    const receive = (_event, payload) => cb(payload);
+    ipcRenderer.on('zmodem:state', receive);
+    return () => ipcRenderer.removeListener('zmodem:state', receive);
+  },
+  chooseAutoZ: (id, token) => ipcRenderer.invoke('zmodem:choose', id, token),
+  cancelAutoZ: (id, token) => ipcRenderer.invoke('zmodem:cancel-auto', id, token),
 });

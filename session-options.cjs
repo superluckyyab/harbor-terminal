@@ -238,40 +238,52 @@ function resolveSsh(options, platform = process.platform) {
   const host = validateHost(options.host);
   const user = validateUsername(options.user);
   const port = validatePort(options.port);
-  const executable = resolveOpenSshExecutable('ssh', platform);
   const identity = options.identityFile !== undefined && options.identityFile !== null
     && options.identityFile !== ''
     ? validateIdentityFile(options.identityFile, platform) : null;
-  const args = ['-p', String(port)];
-  if (user !== null) args.push('-l', user);
-  if (identity !== null) args.push('-i', identity, '-o', 'IdentitiesOnly=yes');
-  let jump = null;
+  if (options.sshClient !== undefined && !['builtin', 'openssh'].includes(options.sshClient)) {
+    throw new Error('Invalid SSH client');
+  }
+  const remote = { host, user, port, jump: null };
+  if (identity !== null) remote.identityFile = identity;
+  const label = user ? `${user}@${host}` : host;
+  // Jump is normalized once for both clients; system OpenSSH renders the
+  // same structure back into a `-J user@host:port` argv element.
   const hasJumpBits = options.jumpPort || options.jumpUser;
   if (options.jumpHost !== undefined && options.jumpHost !== null && options.jumpHost !== '') {
-    const jHost = validateHost(options.jumpHost);
-    const jPort = validatePort(options.jumpPort);
-    const jUser = validateUsername(options.jumpUser);
-    const jHostPart = net.isIP(jHost) === 6 ? `[${jHost}]` : jHost;
-    args.push('-J', `${jUser ? `${jUser}@` : ''}${jHostPart}:${jPort}`);
-    jump = { host: jHost, user: jUser, port: jPort };
+    remote.jump = {
+      host: validateHost(options.jumpHost),
+      port: validatePort(options.jumpPort),
+      user: validateUsername(options.jumpUser),
+    };
   } else if (hasJumpBits) {
     throw new Error('Jump user/port require a jump host');
   }
+  if (options.sshClient === 'builtin') {
+    // Built-in ssh2 transport: no system OpenSSH executable is resolved.
+    return { kind: 'ssh', builtinSsh: true, remote, label };
+  }
+  const executable = resolveOpenSshExecutable('ssh', platform);
+  const args = ['-p', String(port)];
+  if (user !== null) args.push('-l', user);
+  if (identity !== null) args.push('-i', identity, '-o', 'IdentitiesOnly=yes');
+  if (remote.jump) {
+    const jHostPart = net.isIP(remote.jump.host) === 6 ? `[${remote.jump.host}]` : remote.jump.host;
+    args.push('-J', `${remote.jump.user ? `${remote.jump.user}@` : ''}${jHostPart}:${remote.jump.port}`);
+  }
   args.push('--', host);
-  const result = {
+  // Normalized remote info for the remote filer IPC; only present on
+  // validated ssh/sftp descriptors so the filer can never pick its own
+  // host. `jump` lets the SFTP subsystem follow the same ProxyJump. The
+  // identity path (when supplied) rides along so shared argv — SFTP
+  // subsystem, SCP — carries the same `-i` for this SSH tab.
+  return {
     kind: 'ssh',
     executable,
     args,
-    label: user ? `${user}@${host}` : host,
-    // Normalized remote info for the remote filer IPC; only present on
-    // validated ssh/sftp descriptors so the filer can never pick its own
-    // host. `jump` lets the SFTP subsystem follow the same ProxyJump.
-    remote: { host, user, port, executable, jump },
+    label,
+    remote: { ...remote, executable },
   };
-  // Only present when a validated identity path was supplied — shared argv
-  // (SFTP subsystem, SCP) then carries the same `-i` for this SSH tab.
-  if (identity !== null) result.remote.identityFile = identity;
-  return result;
 }
 
 // Build an SFTP descriptor: sftp -P port -- [user@]host

@@ -10,6 +10,7 @@ import { planSend, runSend, preparePaste, bracketWrap,
 import { needsSendReview, interpretEscapes } from './terminal-text.mjs';
 import { createSendTrigger, validateTriggerPattern, TRIGGER_REPLY_MAX } from './send-trigger.mjs';
 import { initScreenLockUI } from './screen-lock-ui.mjs';
+import { initSshAuth } from './ssh-auth-ui.mjs';
 import { attachShellOutline } from './shell-outline.mjs';
 import { MOUSE_PREFS_KEY, MOUSE_PREFS, parseMousePrefs } from './terminal-mouse.mjs';
 'use strict';
@@ -80,10 +81,10 @@ const PROFILE_KEY = 'harbor.profiles';
 const MAX_PROFILES = 50;
 const MAX_TABS = 16;
 const PROTOCOLS = new Set(['local','ssh','sftp','tcp','telnet','serial','tmux']);
-const PROFILE_FIELD_MAX = { host: 253, user: 64, port: 5, path: 128, baudRate: 6, jumpHost: 253, jumpUser: 64, jumpPort: 5, tmuxName: 64, tmuxAction: 20, dataBits: 2, stopBits: 2, parity: 5, flow: 9, terminalType: 14, encoding: 12, system: 12, shell: 12 };
+const PROFILE_FIELD_MAX = { host: 253, user: 64, port: 5, path: 128, baudRate: 6, jumpHost: 253, jumpUser: 64, jumpPort: 5, tmuxName: 64, tmuxAction: 20, dataBits: 2, stopBits: 2, parity: 5, flow: 9, terminalType: 14, encoding: 12, system: 12, shell: 12, sshClient: 7 };
 const PROFILE_FIELDS_BY_PROTOCOL = {
   local: ['shell','terminalType','encoding','system'],
-  ssh: ['host','user','port','jumpHost','jumpUser','jumpPort','terminalType','encoding','system'],
+  ssh: ['host','user','port','jumpHost','jumpUser','jumpPort','sshClient','terminalType','encoding','system'],
   sftp: ['host','user','port','terminalType','encoding','system'],
   tcp: ['host','port','encoding','system'],
   telnet: ['host','port','terminalType','encoding','system'],
@@ -207,6 +208,7 @@ function currentFormProfile() {
     encoding: $('f-encoding').value,
     system: $('f-system').value,
     shell: $('f-shell').value,
+    sshClient: $('ssh-client').value,
   };
   for (const f of PROFILE_FIELDS_BY_PROTOCOL[proto]) {
     if (formValues[f]) prof[f] = formValues[f];
@@ -323,13 +325,18 @@ function applyProfile(prof, name = '') {
     const allowed = new Set([...$('f-shell').options].map((o) => o.value));
     $('f-shell').value = allowed.has(prof.shell) ? prof.shell : 'auto';
   }
+  // Built-in is the default for fresh SSH profiles; a saved legacy profile
+  // that predates the field stays on System OpenSSH so its behavior and
+  // config/known_hosts usage don't change under it.
+  $('ssh-client').value = prof.sshClient === 'openssh' || (name && !prof.sshClient)
+    ? 'openssh' : 'builtin';
   // In-schema but unsupported here: keep it visible+selected as a flagged
   // option; buildRequest refuses it inline until the user picks another.
   const platform2 = window.harbor.isMac ? 'darwin' : 'win32';
   unsupportedEncodingChoice =
     terminalSettings.ENCODINGS.includes(prof.encoding)
     && prof.encoding !== terminalSettings.DEFAULT_ENCODING
-    && !terminalSettings.supportsLegacyEncoding(prof.protocol, platform2)
+    && !terminalSettings.supportsLegacyEncoding(prof.protocol, platform2, $('ssh-client').value)
       ? prof.encoding : null;
   rebuildEncodingOptions(prof.protocol);
   $('f-encoding').value = unsupportedEncodingChoice
@@ -357,8 +364,9 @@ function rebuildEncodingOptions(proto) {
   const prev = sel.value;
   const platform = window.harbor.isMac ? 'darwin' : 'win32';
   sel.innerHTML = '';
+  const sshClient = proto === 'ssh' ? $('ssh-client').value : undefined;
   for (const enc of terminalSettings.ENCODINGS) {
-    if (enc !== 'utf8' && !terminalSettings.supportsLegacyEncoding(proto, platform)) continue;
+    if (enc !== 'utf8' && !terminalSettings.supportsLegacyEncoding(proto, platform, sshClient)) continue;
     const o = document.createElement('option');
     o.value = enc; o.textContent = enc === 'utf8' ? 'UTF-8' : enc;
     sel.appendChild(o);
@@ -390,8 +398,10 @@ function applyProtocolVisibility() {
       (f === 'onekey' && entryKindFor(proto) === null) ||
       (f === 'shell' && proto !== 'local') ||
       (f === 'term' && !terminalSettings.TERM_PROTOCOLS.has(proto)) ||
-      (f === 'encoding' && proto === 'sftp');
+      (f === 'encoding' && proto === 'sftp') ||
+      (f === 'sshclient' && proto !== 'ssh');
   }
+  $('ssh-client-note').hidden = proto !== 'ssh';
   // Encoding options: PTY kinds only expose legacy encodings where the
   // platform can deliver raw bytes (ConPTY is UTF-8 only); tcp/telnet/
   // serial byte transports always offer the full list. Rebuilt per
@@ -455,6 +465,23 @@ for (const el2 of [hostInput, portInput, deviceEl, userInput,
   el2.addEventListener('input', syncAutoBinding);
   el2.addEventListener('change', syncAutoBinding);
 }
+// Switching the SSH client changes which encodings the transport can
+// transcode; flag a now-unsupported saved choice instead of silently
+// switching it (buildRequest refuses it inline).
+$('ssh-client').addEventListener('change', () => {
+  const cur = $('f-encoding').value;
+  const platform4 = window.harbor.isMac ? 'darwin' : 'win32';
+  if (protocolEl.value === 'ssh'
+    && cur !== terminalSettings.DEFAULT_ENCODING
+    && terminalSettings.ENCODINGS.includes(cur)
+    && !terminalSettings.supportsLegacyEncoding('ssh', platform4, $('ssh-client').value)) {
+    unsupportedEncodingChoice = cur;
+  } else if (protocolEl.value === 'ssh' && unsupportedEncodingChoice
+    && terminalSettings.supportsLegacyEncoding('ssh', platform4, $('ssh-client').value)) {
+    unsupportedEncodingChoice = null;
+  }
+  rebuildEncodingOptions('ssh');
+});
 $('f-onekey').addEventListener('change', () => {
   autoBoundId = null;
   manualOneKey = true;
@@ -632,6 +659,7 @@ function buildRequest() {
     // fail inline here, before any OneKey prompt or session creation.
     const platform3 = window.harbor.isMac ? 'darwin' : 'win32';
     const termFields = { encoding, system };
+    if (proto === 'ssh') termFields.sshClient = $('ssh-client').value;
     if (terminalSettings.TERM_PROTOCOLS.has(proto)) termFields.terminalType = terminalType;
     try {
       terminalSettings.resolveTerminalOptions(termFields, proto, platform3);
@@ -670,6 +698,7 @@ function buildRequest() {
   if ((proto === 'ssh' || proto === 'sftp') && userInput.value.trim()) {
     request.user = userInput.value.trim();
   }
+  if (proto === 'ssh') request.sshClient = $('ssh-client').value;
   if (proto === 'ssh' && onekey) {
     // SSH OneKey preset: a nonempty preset username overrides the visible
     // manual field; the identity file is a path only (validated by main).
@@ -808,6 +837,9 @@ function markDockEmpty(body) {
 function rebuildFiler() {
   filerBody.innerHTML = '';
   filerBody.classList.remove('dock-empty');
+  delete filerBody.dataset.fileDrop;
+  delete filerBody.dataset.dropSession;
+  filerBody.removeAttribute('title');
   filerToolbar();
   if (filerMode === 'remote') {
     renderRemoteFiler();
@@ -1113,6 +1145,30 @@ function senderTargetRecord() {
   return null;
 }
 
+// Drop-upload eligibility: only a live SSH/SFTP pane that is currently
+// visible (active tab or the split second) is a trusted drop surface. Main
+// re-validates everything; these datasets only mark intent for the preload.
+function refreshDropTargets() {
+  for (const t of [...centerTabs.values(), ...bottomTabs.values()]) {
+    const visible = t.pane.classList.contains('active')
+      || t.pane.classList.contains('split-secondary');
+    const ok = (t.kind === 'ssh' || t.kind === 'sftp')
+      && t.sessionReady && !t.exited && !t.disposed
+      && !t.readOnly && !t.localMode && visible;
+    if (ok) {
+      t.termHost.dataset.fileDrop = 'pane';
+      t.termHost.dataset.dropSession = t.id;
+      t.termHost.title = t.modemCapable
+        ? 'Drop files to upload via SFTP, or ZMODEM while rz is waiting'
+        : 'Drop files here to upload via SFTP';
+    } else if (t.termHost.dataset.fileDrop) {
+      delete t.termHost.dataset.fileDrop;
+      delete t.termHost.dataset.dropSession;
+      t.termHost.removeAttribute('title');
+    }
+  }
+}
+
 // Raw record for mode toggles — unlike the sender target, a Local Mode
 // session is still addressable so it can be toggled back off.
 function focusedRecord() {
@@ -1159,6 +1215,7 @@ function layoutPanes() {
       });
     }
   }
+  refreshDropTargets();
 }
 
 function selectTab(id, { asSecondary = false } = {}) {
@@ -1367,6 +1424,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       if (record.accountArm) record.accountArm.stop();
       record.exited = true;
       record.sessionReady = false;
+      refreshDropTargets();
       if (record.syncChannel) { record.syncChannel = null; updateSyncBadge(record); }
       cancelSendTrigger(record);
       cancelSenderJobFor(id); // a dead target can't accept more paced writes
@@ -1590,6 +1648,18 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     selectTab(id, { asSecondary: splitEnabled && e.shiftKey });
   });
 
+  // Built-in SSH prompts must be subscribed before createSession — main
+  // may emit 'ssh:prompt' / 'ssh:prompt-closed' during connection setup.
+  record.cleanupFns.push(
+    window.harbor.onSshPrompt(id, (challenge) => {
+      if (record.disposed) { sshAuth.close(id, challenge?.token); return; }
+      sshAuth.show(id, challenge);
+    }),
+    window.harbor.onSshPromptClosed(id, (token) => {
+      sshAuth.close(id, token);
+    }),
+    () => sshAuth.close(id, null),
+  );
   try {
     const result = await window.harbor.createSession(id, request);
     if (record.disposed) {
@@ -1598,15 +1668,18 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     }
     if (!record.exited) {
       record.sessionReady = true;
+    refreshDropTargets();
       record.modemCapable = result.canModem === true;
       if (record.accountFlush) record.accountFlush();
       record.spawnLabel = result.label || null;
       record.title = record.displayTitle || result.label || title;
       nameSpan.textContent = record.title;
       setStatus(
-        result.kind === 'ssh' || result.kind === 'sftp'
-          ? `${result.label || title} started (awaiting login).`
-          : `${result.label || title} started.`
+        request.sshClient === 'builtin'
+          ? `${result.label || title} connected.`
+          : result.kind === 'ssh' || result.kind === 'sftp'
+            ? `${result.label || title} started (awaiting login).`
+            : `${result.label || title} started.`
       );
     } else {
       window.harbor.close(id).catch(() => {});
@@ -1688,6 +1761,7 @@ function setLocalMode(record, on) {
   if (!record || record.disposed || record.zone !== 'center') return;
   if (on) {
     record.localMode = true;
+    refreshDropTargets();
     try { record.term.options.disableStdin = true; } catch { /* old xterm */ }
     // Entering read-only browsing leaves any sync channel and disarms the
     // account arm — input paths are shut, not just hidden.
@@ -1695,6 +1769,9 @@ function setLocalMode(record, on) {
     if (record.accountArm) record.accountArm.stop();
     cancelSendTrigger(record);
     cancelSenderJobFor(record.id);
+    if (autoZState?.sessionId === record.id) {
+      window.harbor.cancelAutoZ(record.id, autoZState.token).catch(() => {});
+    }
     const b = record.lmBanner;
     b.hidden = false;
     b.innerHTML = '';
@@ -1710,6 +1787,7 @@ function setLocalMode(record, on) {
     setStatus(`${record.nameSpan.textContent}: Local Mode on — input suspended, browse only.`);
   } else {
     record.localMode = false;
+    refreshDropTargets();
     try { record.term.options.disableStdin = false; } catch { /* old xterm */ }
     record.lmBanner.hidden = true;
     if (senderTargetId === record.id) updateSenderTarget();
@@ -3391,7 +3469,8 @@ $('fa-delete').addEventListener('click', () => {
 function remoteTarget() {
   const t = activeId && centerTabs.get(activeId);
   if (t && !t.disposed && !t.exited && (t.kind === 'ssh' || t.kind === 'sftp')) {
-    return { id: activeId, label: t.nameSpan.textContent };
+    return { id: activeId, label: t.nameSpan.textContent,
+      builtin: t.request?.sshClient === 'builtin' };
   }
   return null;
 }
@@ -3409,10 +3488,22 @@ function renderRemoteFiler() {
   $('rf-disconnect').disabled = false; // disconnect always allowed
   $('rf-upload').disabled = busy;
 
+  // The filer body is a drop surface only while a usable Remote browser is
+  // connected; any other state clears the pin.
+  if (conn && !busy) {
+    filerBody.dataset.fileDrop = 'filer';
+    filerBody.dataset.dropSession = rf.sessionId;
+    filerBody.title = 'Drop files here to upload via SFTP';
+  } else {
+    delete filerBody.dataset.fileDrop;
+    delete filerBody.dataset.dropSession;
+    filerBody.removeAttribute('title');
+  }
+
   if (!rf) {
     const target = remoteTarget();
     $('rf-status').textContent = target
-      ? `Not connected — Connect browses ${target.label} via its OpenSSH agent/keys (no prompts, nothing stored)`
+      ? `Not connected — Connect browses this SSH connection${target.builtin ? '' : ' via its OpenSSH agent/keys (no prompts, nothing stored)'}`
       : 'Select a live SSH or SFTP tab, then Connect — existing OpenSSH agent/keys/known_hosts only, no prompts in this panel';
     filerCrumbs.hidden = true;
     filerUp.disabled = true;
@@ -3420,7 +3511,7 @@ function renderRemoteFiler() {
     return;
   }
 
-  $('rf-status').textContent = `${rf.label}${rf.busy ? ' — busy…' : ''}`;
+  $('rf-status').textContent = `${rf.label} — drop files here to upload via SFTP${rf.busy ? ' — busy…' : ''}`;
   filerCrumbs.hidden = false;
   filerCrumbs.textContent = rf.cwd;
   filerUp.disabled = busy || rf.atRoot;
@@ -3479,6 +3570,213 @@ function renderRemoteFiler() {
     filerBody.appendChild(span);
   }
 }
+
+// ---------- drop-upload status bar ----------
+// Main owns paths/upload; the bar mirrors bounded status events only.
+const dropBar = $('drop-upload');
+const dropBarText = $('drop-upload-text');
+const dropBarProg = $('drop-upload-progress');
+const dropBarCancel = $('drop-upload-cancel');
+const dropBarDismiss = $('drop-upload-dismiss');
+let dropBarToken = null;
+
+function setDropProgress(bytes, total) {
+  if (typeof total === 'number') {
+    dropBarProg.max = total || 1;
+    // Complete (bytes === total, incl. a 0-byte upload) renders full —
+    // a 0/0 progress element would look untouched.
+    dropBarProg.value = bytes === total ? total || 1 : (typeof bytes === 'number' ? bytes : 0);
+  } else {
+    dropBarProg.removeAttribute('value'); // indeterminate
+  }
+}
+
+function clearDropBar() {
+  dropBarToken = null;
+  dropBar.hidden = true;
+  dropBarText.textContent = '';
+  dropBarProg.value = 0;
+}
+
+dropBarCancel.addEventListener('click', () => {
+  if (dropBarToken) window.harbor.cancelDropUpload(dropBarToken).catch(() => {});
+  dropBarCancel.disabled = true;
+});
+dropBarDismiss.addEventListener('click', clearDropBar);
+
+window.harbor.onDropUpload((m) => {
+  if (!m || typeof m !== 'object') return;
+  // A rejected event for a stale token only warrants a status note — it
+  // must not disturb an in-flight upload's bar.
+  if (dropBarToken && m.token !== dropBarToken) {
+    if (m.phase === 'rejected') setStatus(m.text || 'Upload rejected.', true);
+    return;
+  }
+  if (m.phase === 'waiting' || m.phase === 'uploading') {
+    dropBarToken = m.token;
+    dropBarText.textContent = m.text || 'Uploading…';
+    setDropProgress(m.bytes, m.total);
+    dropBarCancel.hidden = false;
+    dropBarCancel.disabled = false;
+    dropBarDismiss.hidden = true;
+    dropBar.hidden = false;
+    return;
+  }
+  if (m.phase === 'done' || m.phase === 'rejected') {
+    dropBarToken = null;
+    dropBarText.textContent = m.text || '';
+    setDropProgress(m.bytes, m.total);
+    dropBarCancel.hidden = true;
+    dropBarDismiss.hidden = false;
+    dropBar.hidden = false;
+    if (m.refreshFiler === true && filerMode === 'remote'
+      && remoteFiler?.sessionId === m.sessionId && remoteFiler.cwd === m.cwd) {
+      remoteNav('refresh');
+    }
+    if (m.disconnected === true && remoteFiler?.sessionId === m.sessionId) remoteDrop();
+  }
+});
+
+// Hover highlight: purely cosmetic — the preload's native dropEffect is the
+// authoritative affordance and main re-validates the real drop.
+let dropHoverEl = null;
+function dropHoverClear() {
+  dropHoverEl?.classList.remove('drop-hover');
+  dropHoverEl = null;
+}
+document.addEventListener('dragenter', (e) => {
+  if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return;
+  const el = e.target?.closest?.('[data-file-drop]') || null;
+  if (el !== dropHoverEl) dropHoverClear();
+  dropHoverEl = el;
+  el?.classList.add('drop-hover');
+}, true);
+document.addEventListener('drop', dropHoverClear, true);
+document.addEventListener('dragend', dropHoverClear, true);
+document.addEventListener('dragleave', (e) => {
+  if (!e.relatedTarget) dropHoverClear();
+}, true);
+
+// ---------- automatic ZMODEM (rz/sz) bar ----------
+// Same wire rules as the manual modem dialog: detection alone shows an
+// offer; only a real user gesture (Choose… click or a file drop) consents.
+const zBar = $('zmodem-auto');
+const zBarText = $('zmodem-auto-text');
+const zBarProg = $('zmodem-auto-progress');
+const zBarChoose = $('zmodem-auto-choose');
+const zBarCancel = $('zmodem-auto-cancel');
+const zBarDismiss = $('zmodem-auto-dismiss');
+let autoZState = null; // {token, sessionId, direction}
+
+function clearAutoZBar() {
+  autoZState = null;
+  zBar.hidden = true;
+  zBarText.textContent = '';
+  zBarProg.removeAttribute('value');
+}
+
+function autoZRecord(id) {
+  const t = centerTabs.get(id) ?? bottomTabs.get(id);
+  if (!t || t.disposed || t.exited || !t.sessionReady || t.localMode || t.readOnly) return null;
+  return t;
+}
+
+// Offer display is looser: the pane exists as soon as the shell does, even
+// before sessionReady — only a dead/read-only surface hides the offer.
+function autoZOfferable(id) {
+  const t = centerTabs.get(id) ?? bottomTabs.get(id);
+  if (!t || t.disposed || t.exited || t.localMode || t.readOnly) return null;
+  return t;
+}
+
+function setZProgress(bytes, total) {
+  if (typeof total === 'number') {
+    zBarProg.max = total;
+    zBarProg.value = typeof bytes === 'number' ? bytes : 0;
+  } else {
+    zBarProg.removeAttribute('value');
+  }
+}
+
+zBarChoose.addEventListener('click', (e) => {
+  if (!e.isTrusted) return;
+  const st = autoZState;
+  if (!st || anyDialogOpen() || !autoZRecord(st.sessionId)) return;
+  if (typeof navigator !== 'undefined' && navigator.userActivation
+    && navigator.userActivation.isActive === false) return; // real gesture only
+  zBarChoose.disabled = true;
+  window.harbor.chooseAutoZ(st.sessionId, st.token).then((ok) => {
+    if (ok === false && autoZState === st) {
+      zBarChoose.disabled = false;
+      setStatus('Transfer no longer waiting for a selection.', true);
+    }
+  }).catch(() => { zBarChoose.disabled = false; });
+});
+zBarCancel.addEventListener('click', () => {
+  const st = autoZState;
+  if (st) window.harbor.cancelAutoZ(st.sessionId, st.token).catch(() => {});
+  zBarCancel.disabled = true;
+});
+zBarDismiss.addEventListener('click', clearAutoZBar);
+
+window.harbor.onAutoZ((m) => {
+  if (!m || typeof m !== 'object') return;
+  if (autoZState && m.token !== autoZState.token) return; // stale state event
+  if (m.phase === 'offer') {
+    const t = autoZOfferable(m.sessionId);
+    if (!t) return; // no eligible live pane — leave the offer to expire quietly
+    // Same interlocks as a manual transfer: no armed trigger/arm/sender/sync.
+    if (t.sendTrigger) cancelSendTrigger(t);
+    if (t.accountArm && !t.accountArm.done) t.accountArm.stop();
+    if (senderJob && senderJob.targetId === t.id) cancelSenderJobFor(t.id);
+    if (t.syncChannel) { t.syncChannel = null; updateSyncBadge(t); }
+    autoZState = { token: m.token, sessionId: m.sessionId, direction: m.direction };
+    zBarText.textContent = m.direction === 'send'
+      ? `${m.endpoint} requests a ZMODEM upload: drop files on that terminal or choose files.`
+      : `${m.endpoint} offers a ZMODEM download: choose a folder.`;
+    setZProgress(0, undefined);
+    zBarChoose.hidden = false;
+    zBarChoose.disabled = false;
+    zBarChoose.textContent = m.direction === 'send' ? 'Choose files…' : 'Choose folder…';
+    zBarCancel.hidden = false;
+    zBarCancel.disabled = false;
+    zBarDismiss.hidden = true;
+    zBar.hidden = false;
+    return;
+  }
+  if (m.phase === 'wire') {
+    if (!autoZState) return;
+    const n = m.sent !== undefined ? m.sent : (m.received !== undefined ? m.received : null);
+    const verb = m.direction === 'send' ? 'Uploading' : 'Downloading';
+    zBarText.textContent = `${verb} ${m.file ? `${m.file} ` : ''}${n !== null ? `${n} bytes` : '…'}${m.index !== undefined ? ` (file ${m.index + 1})` : ''}`;
+    setZProgress(n, m.of);
+    zBarChoose.hidden = true;
+    zBarDismiss.hidden = true;
+    zBarCancel.hidden = false;
+    zBarCancel.disabled = false;
+    zBar.hidden = false;
+    return;
+  }
+  if (m.phase === 'saving') {
+    if (!autoZState) return;
+    zBarText.textContent = m.text || 'Saving downloaded files…';
+    zBarChoose.hidden = true;
+    zBarCancel.hidden = true;
+    zBarDismiss.hidden = true;
+    zBar.hidden = false;
+    return;
+  }
+  if (m.phase === 'done') {
+    autoZState = null;
+    zBarText.textContent = m.ok
+      ? `ZMODEM complete — ${m.count != null ? `${m.count} file(s), ` : ''}${m.bytes ?? 0} bytes.${m.warning ? ` (${m.warning})` : ''}`
+      : `ZMODEM failed: ${m.error || 'transfer failed'}`;
+    zBarChoose.hidden = true;
+    zBarCancel.hidden = true;
+    zBarDismiss.hidden = false;
+    zBar.hidden = false;
+  }
+});
 
 // Keep the live command-line sftp tab affordance visible in Remote mode too.
 function renderSftpLinks() {
@@ -4180,6 +4478,7 @@ searchForm.addEventListener('submit', (e) => {
 // ---------- Screen Lock ----------
 // Last init: owns its own dialog; onLocked tears down every stateful
 // interactive surface so no queued action writes while locked.
+const sshAuth = initSshAuth({ $, api: window.harbor, blocked: anyDialogOpen });
 const screenLockUI = initScreenLockUI({
   $, api: window.harbor, setStatus,
   onLocked: () => {
@@ -4189,6 +4488,10 @@ const screenLockUI = initScreenLockUI({
     closePasteDialog();
     closeTriggerDialog();
     if (searchDlg.open) closeSearchDialog();
+    if ($('ssh-auth').open) $('ssh-auth').close(); // wipe + reply(null) via the close handler
+    clearDropBar();
+    dropHoverClear();
+    clearAutoZBar();
     if ($('account-dialog').open) $('acc-cancel').click();
     cancelSenderJob();
     stagedSender = null;
@@ -4200,7 +4503,13 @@ const screenLockUI = initScreenLockUI({
       if (rec.accountArm) rec.accountArm.stop();
       cancelSendTrigger(rec, { silent: true });
       if (rec.syncChannel) { rec.syncChannel = null; updateSyncBadge(rec); }
+      if (rec.termHost?.dataset.fileDrop) {
+        delete rec.termHost.dataset.fileDrop;
+        delete rec.termHost.dataset.dropSession;
+      }
     }
+    delete filerBody.dataset.fileDrop;
+    delete filerBody.dataset.dropSession;
     updateSenderTarget();
   },
   onUnlocked: () => {

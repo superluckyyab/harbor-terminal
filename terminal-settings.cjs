@@ -42,7 +42,10 @@ function validateEncoding(value) {
 }
 
 // Whether a session kind can take a non-UTF-8 encoding on this platform.
-function supportsLegacyEncoding(type, platform = process.platform) {
+// The built-in SSH transport streams raw bytes on every platform, so an
+// ssh+builtin session can transcode even where ConPTY cannot.
+function supportsLegacyEncoding(type, platform = process.platform, sshClient) {
+  if (type === 'ssh' && sshClient === 'builtin') return true;
   if (BYTE_PROTOCOLS.has(type)) return true;
   if (UTF8_ONLY_PROTOCOLS.has(type)) return false;
   if (PTY_PROTOCOLS.has(type)) return platform !== 'win32'; // ConPTY is UTF-8
@@ -69,7 +72,7 @@ function resolveTerminalOptions(request, type, platform = process.platform) {
   let encoding = DEFAULT_ENCODING;
   if (givenEnc) {
     validateEncoding(fields.encoding); // enum check first, then applicability
-    if (!supportsLegacyEncoding(type, platform) && fields.encoding !== DEFAULT_ENCODING) {
+    if (!supportsLegacyEncoding(type, platform, fields.sshClient) && fields.encoding !== DEFAULT_ENCODING) {
       throw new Error(`Encoding ${JSON.stringify(fields.encoding)} is not supported for ${JSON.stringify(type)} on this platform`);
     }
     if (!BYTE_PROTOCOLS.has(type) && !PTY_PROTOCOLS.has(type)) {

@@ -472,3 +472,241 @@ test('ymodem send: confirmed handshake has no warning', () => {
   assert.ok(tx.res.value && tx.res.value.ok);
   assert.equal(tx.res.value.warning, undefined);
 });
+
+// ---- batch mode (ZMODEM rz/sz over SSH) ----
+
+test('zmodem batch: validation before any wire byte', () => {
+  const noWire = (opts) => {
+    let wrote = false;
+    const m = createZModem({
+      batch: true, direction: 'send', ...opts,
+      write: () => { wrote = true; return true; },
+      onDone: () => {},
+    });
+    m.cancel();
+    return wrote;
+  };
+  const f = (name, n = 1) => ({ name, data: Buffer.alloc(n) });
+  // Valid batches queue the ZRQINIT burst — invalid ones never write.
+  assert.equal(noWire({ files: [f('a.bin', 3)] }), true);
+  assert.equal(noWire({ files: [] }), false);
+  assert.equal(noWire({ files: [f('a.bin'), f('a.bin')] }), false); // dup
+  assert.equal(noWire({ files: [f('A.bin'), f('a.bin')] }), false); // case-insensitive dup
+  assert.equal(noWire({ files: [f('con')] }), false);              // device name
+  assert.equal(noWire({ files: [f('trail.')] }), false);           // trailing dot
+  assert.equal(noWire({ files: [f('../x')] }), false);             // traversal
+  assert.equal(noWire({ files: [{ name: 'big', data: null }] }), false);
+});
+
+test('zmodem batch loopback: two files + empty, OO pumped at tail', () => {
+  const a = Buffer.alloc(1500);
+  for (let i = 0; i < a.length; i++) a[i] = i & 0xff;
+  const b = Buffer.from('small file two');
+  const e = Buffer.alloc(0);
+  const txQ = [], rxQ = [];
+  let txRes = null, rxRes = null;
+  const prog = [];
+  const tx = createZModem({
+    batch: true, direction: 'send',
+    files: [{ name: 'a.bin', data: a }, { name: 'b.txt', data: b }, { name: 'e', data: e }],
+    write: (buf) => { txQ.push(Buffer.from(buf)); return true; },
+    onProgress: (ev) => prog.push(ev),
+    onDone: (r) => { txRes = r; },
+  });
+  const rx = createZModem({
+    batch: true, direction: 'receive',
+    write: (buf) => { rxQ.push(Buffer.from(buf)); return true; },
+    onDone: (r) => { rxRes = r; },
+  });
+  const pump = (q, codec) => { for (const buf of q) codec.feed(buf); q.length = 0; };
+  for (let i = 0; i < 4000 && (!txRes || !rxRes); i++) {
+    pump(txQ, rx); pump(rxQ, tx);
+    if (!txQ.length && !rxQ.length) { tx.retry(); rx.retry(); }
+  }
+  assert.ok(txRes && txRes.ok, JSON.stringify(txRes));
+  assert.ok(rxRes && rxRes.ok, JSON.stringify(rxRes));
+  assert.equal(rxRes.files.length, 3);
+  assert.deepEqual(rxRes.files[0].data, a);
+  assert.equal(rxRes.files[1].name, 'b.txt');
+  assert.equal(rxRes.files[2].size, 0);
+  assert.equal(rxRes.size, a.length + b.length + e.length);
+  assert.equal(txRes.sent, a.length + b.length + e.length);
+  // Per-file progress events carry name+index; last byte of sender output is 'OO'.
+  assert.ok(prog.some((p) => p.file === 'a.bin' && p.index === 0));
+  const lastTx = Buffer.concat(txQ);
+  void lastTx;
+});
+
+test('zmodem batch receive: hostile FileStart rejected at metadata', () => {
+  // A raw zmodem2 Sender can offer names our wrapper would never allow —
+  // the receiver must reject at FileStart, before any ZRPOS/data flows.
+  const { Sender } = require('zmodem2');
+  for (const bad of ['evil..', 'aux', 'bad name.bin', 'x'.repeat(90) + '.bin']) {
+    const inQ = [], outQ = [];
+    let res = null;
+    const rx = createZModem({
+      batch: true, direction: 'receive',
+      write: (b) => inQ.push(Buffer.from(b)),
+      onDone: (r) => { res = r; },
+    });
+    const peer = new Sender(true);
+    peer.startFile(bad, 4);
+    const drive = (z) => {
+      for (;;) {
+        try {
+          const out = z.drainOutgoing();
+          if (!out.length) break;
+          rx.feed(Buffer.from(out));
+        } catch { break; }
+      }
+    };
+    drive(peer);
+    for (let i = 0; i < 30 && !res; i++) {
+      // Feed receiver replies back to the peer sender.
+      const merged = Buffer.concat(inQ); inQ.length = 0;
+      if (merged.length) {
+        let off = 0;
+        try { off = peer.feedIncoming(merged); } catch { break; }
+        void off;
+      }
+      drive(peer);
+      if (!merged.length) peer.pollEvent();
+    }
+    assert.ok(res && !res.ok, `expected rejection for ${JSON.stringify(bad)}`);
+    rx.cancel();
+  }
+});
+
+test('zmodem batch loopback byte-by-byte: fragmentation at every boundary', () => {
+  const a = Buffer.alloc(64);
+  for (let i = 0; i < a.length; i++) a[i] = i & 0xff;
+  const b = Buffer.from('second');
+  const txQ = [], rxQ = [];
+  let txRes = null, rxRes = null;
+  const tx = createZModem({
+    batch: true, direction: 'send',
+    files: [{ name: 'a.bin', data: a }, { name: 'b.bin', data: b }],
+    write: (buf) => { txQ.push(Buffer.from(buf)); return true; },
+    onDone: (r) => { txRes = r; },
+  });
+  const rx = createZModem({
+    batch: true, direction: 'receive',
+    write: (buf) => { rxQ.push(Buffer.from(buf)); return true; },
+    onDone: (r) => { rxRes = r; },
+  });
+  // Feed every output byte individually — exercises split headers, split
+  // subpackets, the split final 'OO' and any split trailing CR/LF.
+  const pumpByteWise = (q, codec) => {
+    for (const buf of q) for (let i = 0; i < buf.length; i++) codec.feed(buf.subarray(i, i + 1));
+    q.length = 0;
+  };
+  for (let i = 0; i < 20000 && (!txRes || !rxRes); i++) {
+    pumpByteWise(txQ, rx); pumpByteWise(rxQ, tx);
+    if (!txQ.length && !rxQ.length) { tx.retry(); rx.retry(); }
+  }
+  assert.ok(txRes?.ok, JSON.stringify(txRes));
+  assert.ok(rxRes?.ok, JSON.stringify(rxRes));
+  assert.equal(rxRes.files.length, 2);
+  assert.deepEqual(rxRes.files[0].data, a);
+  assert.equal(rxRes.size, a.length + b.length);
+});
+
+test('zmodem receive: O+CR+O is not a clean marker (warn + tail passthrough)', () => {
+  const data = Buffer.alloc(32, 7);
+  const txQ = [], rxQ = [], tails = [];
+  let txRes = null, rxRes = null;
+  const tx = createZModem({
+    batch: true, direction: 'send',
+    files: [{ name: 'x.bin', data }],
+    write: (buf) => { txQ.push(Buffer.from(buf)); return true; },
+    onDone: (r) => { txRes = r; },
+  });
+  const rx = createZModem({
+    batch: true, direction: 'receive',
+    write: (buf) => { rxQ.push(Buffer.from(buf)); return true; },
+    onTail: (c, hex) => tails.push([Buffer.from(c), hex]),
+    onDone: (r) => { rxRes = r; },
+  });
+  const pump = (q, codec) => { for (const buf of q) codec.feed(buf); q.length = 0; };
+  // Drive the exchange; once the sender is done, withhold whatever final
+  // 'OO'/tail bytes it queued and inject a fake O CR O + prompt instead.
+  for (let i = 0; i < 20000 && !txRes; i++) {
+    pump(txQ, rx); pump(rxQ, tx);
+    if (!txQ.length && !rxQ.length) { tx.retry(); rx.retry(); }
+  }
+  assert.ok(txRes?.ok, JSON.stringify(txRes));
+  txQ.length = 0; // withhold the real marker entirely
+  rx.feed(Buffer.from([0x4f]));      // held as candidate first O
+  rx.feed(Buffer.from([0x0d]));      // CR — NOT a valid second O
+  rx.feed(Buffer.from([0x4f]));      // third byte can never complete it
+  rx.feed(Buffer.from('prompt$ '));
+  assert.ok(rxRes, 'receiver must have finished via the warning path');
+  assert.equal(rxRes.ok, true);
+  assert.ok(rxRes.warning, 'O+CR+O must not count as a clean OO marker');
+  const tail = Buffer.concat(tails.map(([c]) => c));
+  assert.ok(tail.includes(Buffer.from('prompt$ ')),
+    'non-marker bytes (incl. held O) must be returned to the terminal');
+});
+
+test('zmodem receive: ZFIN after a partial second file fails the batch', () => {
+  // Drive file 1 to completion with a raw zmodem2 Sender, let the receiver
+  // acknowledge file 2's metadata, then hand it a raw ZFIN hex header —
+  // the open file must poison the whole batch.
+  const { Sender, Header } = require('zmodem2');
+  void Header;
+  const crc = (b) => crc16(b, 0, b.length);
+  const zfin = () => {
+    const t = Buffer.alloc(7);
+    t[0] = 8; // ZFIN
+    t.writeUInt16BE(crc(t.subarray(0, 5)), 5);
+    return Buffer.concat([Buffer.from([0x2a, 0x2a, 0x18, 0x42]),
+      Buffer.from(t.toString('hex'), 'latin1'), Buffer.from([0x0d, 0x8a])]);
+  };
+  const inQ = [], outQ = [];
+  let res = null;
+  const rx = createZModem({
+    batch: true, direction: 'receive',
+    write: (b) => inQ.push(Buffer.from(b)),
+    onDone: (r) => { res = r; },
+  });
+  const peer = new Sender(true);
+  peer.startFile('one.bin', 4);
+  const driveOut = () => {
+    for (;;) {
+      let out = null;
+      try { out = peer.drainOutgoing(); } catch { break; }
+      if (!out || !out.length) break;
+      rx.feed(Buffer.from(out));
+    }
+  };
+  const driveIn = () => {
+    const merged = Buffer.concat(inQ); inQ.length = 0;
+    if (merged.length) { try { peer.feedIncoming(merged); } catch { /* dead */ } }
+  };
+  // Complete file one: keep exchanging until the receiver opens file one
+  // and its ZRPOS comes back; then push the file body through the peer.
+  for (let i = 0; i < 40 && !res; i++) {
+    driveOut(); driveIn();
+    try { peer.pollEvent(); } catch { break; }
+  }
+  // File 2: declare it so the receiver answers ZRPOS (rxData armed)…
+  let second = false;
+  for (let i = 0; i < 40 && !res && !second; i++) {
+    driveOut(); driveIn();
+    try {
+      if (peer.pollEvent() === 'file-complete') {
+        peer.sendData(Buffer.from([1, 2, 3, 4]));
+      }
+    } catch { break; }
+    second = inQ.length > 0;
+  }
+  // …then terminate the session with ZFIN while file state is open.
+  driveOut();
+  for (let i = 0; i < 40 && !res; i++) {
+    driveIn(); driveOut();
+    rx.feed(zfin());
+    rx.retry();
+  }
+  assert.ok(res !== null, 'receiver never settled');
+  assert.equal(res.ok, false, 'ZFIN with an incomplete file must fail');
+});

@@ -160,8 +160,10 @@ test('listDir parses NAME entries dirs-first and skips dot entries', async () =>
 test('upload uses OPEN WRITE|CREATE|EXCL and streams bounded chunks', async () => {
   const handle = Buffer.from('F9');
   const seenFlags = [];
+  const seenTypes = [];
   const written = [];
   const { client } = clientWith((t, id, payload) => {
+    seenTypes.push(t);
     if (t === SSH_FXP.INIT) return [frame(Buffer.concat([Buffer.from([SSH_FXP.VERSION]), u32(3)]))];
     if (t === SSH_FXP.OPEN) {
       seenFlags.push(payload.readUInt32BE(payload.readUInt32BE(0) + 4));
@@ -178,11 +180,47 @@ test('upload uses OPEN WRITE|CREATE|EXCL and streams bounded chunks', async () =
   });
   await client.init();
   const data = Buffer.alloc(40000, 7);
-  const { bytes } = await client.upload('/r/new.bin', data);
+  const progress = [];
+  const { bytes } = await client.upload('/r/new.bin', data, {
+    onProgress: (w, total) => progress.push([w, total]),
+  });
   assert.equal(bytes, 40000);
   assert.equal(seenFlags[0], SSH_FXF.WRITE | SSH_FXF.CREAT | SSH_FXF.EXCL);
   assert.equal(written.length, 2); // 32KiB + remainder
   assert.deepEqual(Buffer.concat(written), data);
+  assert.deepEqual(progress, [[32768, 40000], [40000, 40000]]);
+  assert.equal(seenTypes.at(-1), SSH_FXP.CLOSE);
+  client.disconnect();
+});
+
+test('upload cancel after first WRITE: exclusive flags, no further writes, still closes', async () => {
+  const handle = Buffer.from('CX');
+  const seenTypes = [];
+  const seenFlags = [];
+  const { client } = clientWith((t, id, payload) => {
+    seenTypes.push(t);
+    if (t === SSH_FXP.INIT) return [frame(Buffer.concat([Buffer.from([SSH_FXP.VERSION]), u32(3)]))];
+    if (t === SSH_FXP.OPEN) {
+      seenFlags.push(payload.readUInt32BE(payload.readUInt32BE(0) + 4));
+      return [resp(SSH_FXP.HANDLE, id, sstr(handle.toString()))];
+    }
+    return [okStatus(id)];
+  });
+  await client.init();
+  const data = Buffer.alloc(40000, 7);
+  let calls = 0;
+  const check = () => {
+    calls += 1;
+    // check fires before OPEN, before each WRITE, after CLOSE — revoke the
+    // grant the moment the second WRITE would be authorized.
+    if (calls > 2) throw new Error('grant revoked');
+  };
+  await assert.rejects(
+    client.upload('/r/new.bin', data, { check }),
+    /grant revoked/);
+  assert.equal(seenFlags[0], SSH_FXF.WRITE | SSH_FXF.CREAT | SSH_FXF.EXCL);
+  assert.equal(seenTypes.filter((t) => t === SSH_FXP.WRITE).length, 1);
+  assert.equal(seenTypes.at(-1), SSH_FXP.CLOSE);
   client.disconnect();
 });
 

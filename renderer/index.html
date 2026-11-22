@@ -118,6 +118,19 @@
   <span class="qb-target quiet" id="qb-target"></span>
   <button type="button" id="qb-gear" class="pt-btn" title="Quick Commands…" aria-label="Quick Commands manager">…</button>
 </div>
+<div id="drop-upload" class="drop-upload" hidden>
+  <span id="drop-upload-text" role="status"></span>
+  <progress id="drop-upload-progress" max="1"></progress>
+  <button type="button" id="drop-upload-cancel" class="pt-btn">Cancel</button>
+  <button type="button" id="drop-upload-dismiss" class="pt-btn" hidden>Dismiss</button>
+</div>
+<div id="zmodem-auto" class="drop-upload" hidden>
+  <span id="zmodem-auto-text" role="status"></span>
+  <progress id="zmodem-auto-progress" max="1"></progress>
+  <button type="button" id="zmodem-auto-choose" class="pt-btn">Choose…</button>
+  <button type="button" id="zmodem-auto-cancel" class="pt-btn">Cancel</button>
+  <button type="button" id="zmodem-auto-dismiss" class="pt-btn" hidden>Dismiss</button>
+</div>
 <div class="dock-bottom" id="dock-bottom">
   <header class="pane-head bottom-head">
     <span class="sq sq-green"></span><button type="button" id="dock-tab-sender" class="dock-tab">Sender</button><button type="button" id="dock-tab-shell" class="dock-tab active">Shell</button>
@@ -309,6 +322,12 @@
         <div class="ns-page" data-nspage="connection">
           <label class="field" data-for="user"><span>User <em>(optional)</em></span>
             <input id="user" name="user" type="text" placeholder="login name" spellcheck="false"></label>
+          <label class="field" data-for="sshclient"><span>SSH client</span>
+            <select id="ssh-client">
+              <option value="builtin">Built-in (SFTP and ZMODEM)</option>
+              <option value="openssh">System OpenSSH</option>
+            </select></label>
+          <p class="quiet ns-note" id="ssh-client-note" hidden>Built-in uses a separate host-key store and does not read OpenSSH configuration. Choose System OpenSSH for existing aliases and custom configuration.</p>
           <div class="field-row" data-for="tmuxrow" id="tmux-row" hidden>
             <label class="field"><span>tmux session name</span>
               <input id="tmux-name" name="tmuxName" type="text" maxlength="64" placeholder="existing session name" spellcheck="false"></label>
@@ -509,7 +528,7 @@
 <dialog id="modem-dialog" class="modal" aria-labelledby="modem-title">
   <header class="modal-head"><span id="modem-title">Modem Transfer</span><button type="button" id="modem-close" class="pt-btn" aria-label="Close">×</button></header>
   <div class="trig-body">
-    <p class="quiet trig-note" id="modem-note">Binary file transfer over the pinned terminal session (one regular file, up to 8 MiB). Start the remote counterpart FIRST — e.g. <code>rx &lt;file&gt;</code>/<code>rb</code>/<code>rz</code> on the peer to receive what you send, <code>sx &lt;file&gt;</code>/<code>sb</code>/<code>sz</code> to have it send. XMODEM pads to 128-byte blocks. Harbor never types these commands for you.</p>
+    <p class="quiet trig-note" id="modem-note">Binary file transfer over the pinned terminal session (one regular file, up to 8 MiB). Start the remote counterpart FIRST — e.g. <code>rx &lt;file&gt;</code>/<code>rb</code>/<code>rz</code> on the peer to receive what you send, <code>sx &lt;file&gt;</code>/<code>sb</code>/<code>sz</code> to have it send. XMODEM pads to 128-byte blocks. Harbor never types these commands for you. SSH <code>rz</code>/<code>sz</code> is detected automatically; use the transfer bar when it appears.</p>
     <p class="quiet" id="modem-target">Target: —</p>
     <label class="field"><span>Protocol:</span>
       <select id="modem-protocol">
@@ -578,6 +597,18 @@
   </div>
 </dialog>
 
+<dialog id="ssh-auth" class="modal pt-modal" aria-labelledby="ssh-auth-title">
+  <header class="modal-head"><span id="ssh-auth-title">SSH Authentication</span><button type="button" id="ssh-auth-close" class="pt-btn" aria-label="Close">×</button></header>
+  <form id="ssh-auth-form" class="search-online-body" autocomplete="off">
+    <div class="note" id="ssh-auth-endpoint"></div>
+    <div class="note" id="ssh-auth-instruction"></div>
+    <div id="ssh-auth-fields"></div>
+    <div class="pt-actions">
+      <button type="submit" id="ssh-auth-go" class="pt-btn accent">Connect</button>
+      <button type="button" id="ssh-auth-cancel" class="pt-btn">Cancel</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="search-dialog" class="modal pt-modal" aria-labelledby="search-dlg-title">
   <header class="modal-head"><span id="search-dlg-title">Search Online</span><button type="button" id="search-dlg-close" class="pt-btn" aria-label="Close">×</button></header>
   <form id="search-online-form" class="search-online-body" autocomplete="off">

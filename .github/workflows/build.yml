@@ -78,6 +78,29 @@ jobs:
         run: npx electron-builder --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Install lrzsz test peers (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          set -euo pipefail
+          brew install lrzsz
+          prefix="$(brew --prefix lrzsz)"
+          echo "HARBOR_LRZ=$prefix/bin/rz" >> "$GITHUB_ENV"
+          echo "HARBOR_LSZ=$prefix/bin/sz" >> "$GITHUB_ENV"
+      - name: Install lrzsz test peers (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "lrzsz-windows-fixture.zip"
+          $destination = Join-Path $env:RUNNER_TEMP "lrzsz-windows-fixture"
+          Invoke-WebRequest -Uri 'https://github.com/trzsz/lrzsz-win32/releases/download/v0.12.21rc/lrzsz_0.12.21rc_windows_x86_64.zip' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine 'dace2db172b1b5a1e5998692760a75355b254e1826718d88bae7fa3a6de3c325') {
+            throw 'Unexpected SHA-256 for the lrzsz Windows test fixture'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination
+          $peer = Join-Path $destination "lrzsz_0.12.21rc_windows_x86_64"
+          "HARBOR_LRZ=$(Join-Path $peer 'rz.exe')" >> $env:GITHUB_ENV
+          "HARBOR_LSZ=$(Join-Path $peer 'sz.exe')" >> $env:GITHUB_ENV
       - name: Smoke-test extracted macOS ZIP
         if: runner.os == 'macOS'
         env:

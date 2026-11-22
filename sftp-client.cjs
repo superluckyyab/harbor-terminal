@@ -100,12 +100,16 @@ function spawnArgv(descriptor) {
 }
 
 function createSftpClient(descriptor, deps = {}) {
-  const spawnFn = deps.spawn || defaultSpawn;
-  const executable = descriptor.executable || '/usr/bin/ssh';
-  const proc = spawnFn(executable, spawnArgv(descriptor), {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
+  // deps.proc: an already-open channel (built-in SSH reuses the live
+  // authenticated connection; only the shell's own wire may supply it).
+  const proc = deps.proc || (() => {
+    const spawnFn = deps.spawn || defaultSpawn;
+    const executable = descriptor.executable || '/usr/bin/ssh';
+    return spawnFn(executable, spawnArgv(descriptor), {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  })();
 
   let buffer = Buffer.alloc(0);
   let stderrBuf = Buffer.alloc(0);
@@ -482,13 +486,17 @@ function createSftpClient(descriptor, deps = {}) {
       });
     },
 
-    // Upload a buffer as a new remote file; WRITE|CREATE|EXCL never overwrites.
-    upload(p, data) {
+    // Upload a buffer as a new remote file; WRITE|CREATE|EXCL never
+    // overwrites. `check()` re-verifies the caller's grant before the
+    // open, before every WRITE, and once more after a successful CLOSE;
+    // `onProgress(written, total)` fires after each confirmed write.
+    upload(p, data, { onProgress = () => {}, check = () => {} } = {}) {
       const rp = checkRemotePath(p);
       return serialize(async () => {
         if (!Buffer.isBuffer(data) || data.length > MAX_FILE) {
           throw new SftpError(`Upload exceeds ${MAX_FILE} bytes limit`);
         }
+        check();
         const flags = SSH_FXF.WRITE | SSH_FXF.CREAT | SSH_FXF.EXCL;
         const oRes = await rawRequest(SSH_FXP.OPEN, sstr(rp), u32(flags), u32(0));
         const payload = expectType(oRes, SSH_FXP.HANDLE, 'open');
@@ -497,20 +505,25 @@ function createSftpClient(descriptor, deps = {}) {
         let opErr = null;
         try {
           while (written < data.length) {
+            check();
             const end = Math.min(written + CHUNK, data.length);
             const part = data.subarray(written, end);
             const r = await rawRequest(SSH_FXP.WRITE, u32(handle.length), handle, u64(written), u32(part.length), part);
             expectStatusOk(r, 'write');
             written = end;
+            onProgress(written, data.length);
           }
         } catch (e) {
           opErr = e;
         }
+        // Always close the remote handle — even after a failed check — so
+        // no server-side descriptor outlives the transfer.
         let closeErr = null;
         try { expectStatusOk(await rawRequest(SSH_FXP.CLOSE, u32(handle.length), handle), 'close'); }
         catch (e) { closeErr = e; }
         if (opErr) throw opErr;
         if (closeErr) throw closeErr;
+        check();
         return { bytes: written };
       });
     },

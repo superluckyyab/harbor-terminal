@@ -20,7 +20,7 @@ const CONTROL_RE = /[\x00-\x1f\x7f]/;
 // omission (a restore must never rebind a loopback listener).
 const FIELDS = {
   local: ['shell', 'terminalType', 'encoding', 'system'],
-  ssh: ['host', 'user', 'port', 'jumpHost', 'jumpUser', 'jumpPort', 'terminalType', 'encoding', 'system'],
+  ssh: ['host', 'user', 'port', 'jumpHost', 'jumpUser', 'jumpPort', 'sshClient', 'terminalType', 'encoding', 'system'],
   sftp: ['host', 'user', 'port', 'terminalType', 'encoding', 'system'],
   tcp: ['host', 'port', 'encoding', 'system'],
   telnet: ['host', 'port', 'terminalType', 'encoding', 'system'],
@@ -89,6 +89,11 @@ function buildTab(request, title, color) {
       : f === 'shell' ? (() => {
         const v2 = cleanStr(v, f);
         if (!SHELL_SET.has(v2)) fail(`shell must be a known shell name`);
+        return v2;
+      })()
+      : f === 'sshClient' ? (() => {
+        const v2 = cleanStr(v, f);
+        if (!['builtin', 'openssh'].includes(v2)) fail(`sshClient must be 'builtin' or 'openssh'`);
         return v2;
       })()
       : f === 'system' ? (() => {

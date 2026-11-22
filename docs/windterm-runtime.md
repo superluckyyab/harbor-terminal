@@ -44,6 +44,15 @@ observable interaction shape only.
 - Added aliases: ⌘/Ctrl+N New Session, ⌘/Ctrl+Shift+U Tunnels, ⌥⏎ Focus
   Mode, ⌥; Command Palette, ⌥F3 Find Next, ⌥⇧F3 Find Previous. Existing
   Harbor shortcuts (⌘F, ⌘⇧P, ⌘⇧O) are retained.
+- SSH sessions offer a client choice on the Connection tab: **Built-in**
+  (default; an embedded SSH byte channel carrying the shell plus same
+  connection SFTP/SCP, with password, public key, agent, and
+  keyboard-interactive prompts shown as dialogs) or **System OpenSSH**
+  (previous behavior — spawns the platform `ssh` client inside the
+  terminal). The built-in client keeps an independent host-key store
+  (`userData/ssh-hosts.v1`, first-contact confirm) and does not read
+  OpenSSH configuration, known_hosts, or aliases — pick System OpenSSH for
+  those.
 - No "Close View" accelerator: WindTerm's ⌘⇧W semantics (close a docked view
   vs. the window) don't map cleanly to Harbor's tab model; not added rather
   than guessed.

@@ -14,6 +14,11 @@ const scp = require('./scp-client.cjs');
 const modemLib = require('./modem.cjs');
 const { createScreenLock } = require('./screen-lock.cjs');
 const { makeSearchUrl } = require('./online-search.cjs');
+const { createSshTransport, asChildChannel } = require('./ssh-transport.cjs');
+const { verifySshHost } = require('./ssh-hosts.cjs');
+const tf = require('./transfer-file.cjs');
+const { createSshZmodem } = require('./ssh-zmodem.cjs');
+const os = require('node:os');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const crypto = require('node:crypto');
@@ -101,15 +106,19 @@ function destroySession(id) {
   const entry = sessions.get(id);
   if (!entry) return;
   sessions.delete(id);
+  abortDropUpload(entry.webContentsId, id);
   stopLog(id, entry);
   killScpForSession(id);
   for (const [wcId, st] of [...modemStates]) {
     // 'saving' outlives the session: the validated buffer still lands on
-    // disk even though the wire is gone.
-    if (st.sessionId === id && st.phase !== 'saving') {
+    // disk even though the wire is gone. Auto-Z saves are revoked too —
+    // they hold no user-confirmed grant beyond the session's lifetime.
+    if (st.sessionId === id && (st.phase !== 'saving' || st.automatic)) {
       cancelModem(wcId, st, 'session closed');
     }
   }
+  disconnectRemoteForSession(id); // onExit skips cleanup once entry is deleted first
+  try { entry.autoZ?.dispose(); } catch { /* gone */ }
   try {
     entry.pty.kill();
   } catch {
@@ -212,13 +221,31 @@ ipcMain.handle('session:create', async (event, id, request) => {
   // so on unix these kinds always use {encoding:null} + an incremental
   // decoder — even for utf8. Windows ConPTY stays UTF-8 and is not
   // modem-capable (TCP/serial remain the Windows binary path).
-  const binaryPty = Boolean(descriptor.executable)
-    && process.platform !== 'win32' && MODEM_PTY_KINDS.has(descriptor.kind);
-  const useCodec = (Boolean(descriptor.executable)
+  const binaryPty = Boolean(descriptor.builtinSsh)
+    || (Boolean(descriptor.executable)
+      && process.platform !== 'win32' && MODEM_PTY_KINDS.has(descriptor.kind));
+  const useCodec = ((Boolean(descriptor.executable) || Boolean(descriptor.builtinSsh))
     && descriptor.encoding !== undefined && descriptor.encoding !== 'utf8')
     || binaryPty;
   let child;
-  if (descriptor.executable) {
+  const sshAccess = () => isOwnFrame(event) && sessions.get(id) === entry;
+  if (descriptor.builtinSsh) {
+    // Built-in ssh2 transport: one authenticated connection carrying the
+    // shell channel plus any later SFTP/exec channels. Auth prompts and
+    // host-key confirmation route through this window only.
+    child = createSshTransport(descriptor.remote, {
+      term: descriptor.terminalType,
+      home: defaultCwd(),
+      localUser: (() => { try { return os.userInfo().username; } catch { return undefined; } })(),
+      agent: process.env.SSH_AUTH_SOCK
+        || (process.platform === 'win32' ? '\\\\.\\pipe\\openssh-ssh-agent' : undefined),
+      verifyHost: (peer, key, sig) => verifySshHost(
+        sshHostsDir(), peer, key,
+        (fingerprint) => confirmSshHost(event, id, peer, fingerprint, sig),
+        () => sshAccess() && !sig.aborted),
+      ask: (challenge, sig) => askSsh(event, id, challenge, sig),
+    });
+  } else if (descriptor.executable) {
     // local / ssh / sftp / tmux / tunnel: PTY-backed interactive process;
     // the PTY name and env.TERM advertise the same validated terminal type.
     child = pty.spawn(descriptor.executable, descriptor.args, {
@@ -261,7 +288,8 @@ ipcMain.handle('session:create', async (event, id, request) => {
   const entry = { pty: child, webContentsId: senderId, remote: descriptor.remote || null, log: null,
     decoder: useCodec ? makeDecoder(descriptor.encoding || 'utf8') : null,
     encoding: useCodec ? (descriptor.encoding || 'utf8') : null,
-    canModem, kind: descriptor.kind, modem: null };
+    canModem, kind: descriptor.kind, modem: null,
+    builtinSsh: Boolean(descriptor.builtinSsh), sshStarting: Boolean(descriptor.builtinSsh) };
   sessions.set(id, entry);
 
   const sendToOwner = (channel, ...args) => {
@@ -302,13 +330,7 @@ ipcMain.handle('session:create', async (event, id, request) => {
     }
   }
 
-  child.onData((data) => {
-    // An active modem transfer intercepts raw bytes before text decoding
-    // AND before output logging — protocol bytes are never logged as text.
-    if (entry.modem) {
-      feedModem(entry.modem, Buffer.isBuffer(data) ? data : Buffer.from(data));
-      return;
-    }
+  const emitText = (data) => {
     // Legacy codecs deliver raw bytes — decode before IPC and logging so
     // nothing downstream ever sees undecoded buffers.
     const text = entry.decoder ? entry.decoder.write(data) : data;
@@ -322,9 +344,46 @@ ipcMain.handle('session:create', async (event, id, request) => {
         ? `write failed: ${entry.log.lastError.message}`
         : 'log size/backpressure limit reached');
     }
+  };
+  child.onData((data, extended) => {
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    // An active manual modem transfer intercepts raw bytes before text
+    // decoding AND before output logging — protocol bytes are never logged.
+    if (entry.modem && !entry.modem.automatic) { feedModem(entry.modem, buf); return; }
+    // The auto-ZMODEM scanner owns SSH output while it is installed; its
+    // onText callback routes ordinary bytes through emitText. Extended
+    // (stderr) data never feeds the Z scanner and is dropped while a
+    // transfer owns the wire.
+    if (entry.autoZ && !extended) { entry.autoZ.feed(buf); return; }
+    if (!entry.modem) emitText(data);
   });
+  // Automatic rz/sz detection: SSH sessions only (built-in ssh2 on both
+  // platforms, raw OpenSSH elsewhere). Created while the entry is live and
+  // registered; onOffer decides consent gating at detection time.
+  if (entry.canModem && entry.kind === 'ssh') {
+    const createEvent = event;
+    entry.autoZ = createSshZmodem({
+      write: (buf) => {
+        const e = sessions.get(id);
+        if (e !== entry || e.modem?.automatic !== true) return false;
+        try {
+          if (typeof e.pty.writeRaw === 'function') return e.pty.writeRaw(buf) !== false;
+          e.pty.write(buf);
+          return true;
+        } catch { return false; }
+      },
+      onText: (b) => emitText(b),
+      onOffer: (direction) => offerAutoZ(createEvent, entry, id, direction),
+      onProgress: (ev) => progressAutoZ(entry, ev),
+      onDone: (r) => doneAutoZ(entry, r),
+    });
+  }
+
   child.onExit(({ exitCode, signal }) => {
     if (sessions.get(id) !== entry) return; // stale event; entry already replaced/closed
+    entry.autoZ?.flush(); // release any held ambiguous bytes before decoder.end
+    entry.autoZ?.dispose();
+    entry.autoZ = null;
     // Flush a pending partial character out of the codec before the final
     // exit event so a split multi-byte sequence is never silently dropped.
     if (entry.decoder) {
@@ -337,11 +396,12 @@ ipcMain.handle('session:create', async (event, id, request) => {
     }
     {
       const st = modemStates.get(entry.webContentsId);
-      if (st && st.entry === entry && st.phase !== 'saving') {
+      if (st && st.entry === entry && (st.phase !== 'saving' || st.automatic)) {
         finishModem(entry.webContentsId, st, { ok: false, error: 'session exited' });
       }
       entry.modem = null;
     }
+    abortDropUpload(entry.webContentsId, id);
     sendToOwner('session:exit', id, exitCode, signal ?? null);
     sessions.delete(id);
     stopLog(id, entry);
@@ -349,6 +409,18 @@ ipcMain.handle('session:create', async (event, id, request) => {
     killScpForSession(id);
   });
 
+  if (descriptor.builtinSsh) {
+    // Auth + host-key verification + shell open all happen under the live
+    // entry; a lock, close, or replaced registration cancels the attempt.
+    try {
+      await child.start();
+      if (!sshAccess()) throw new Error('SSH connection no longer owned');
+      entry.sshStarting = false;
+    } catch (err) {
+      if (sessions.get(id) === entry) destroySession(id);
+      throw err;
+    }
+  }
   return { id, label: descriptor.label, kind: descriptor.kind, pid: child.pid, canModem };
 });
 
@@ -361,8 +433,25 @@ ipcMain.handle('session:write', (event, id, data) => {
   const entry = sessions.get(id);
   if (!entry || entry.webContentsId !== event.sender.id) return false;
   // A binary transfer exclusively owns the wire: text writes are rejected
-  // independently of whatever the renderer believes is active.
-  if (entry.modem) return false;
+  // independently of whatever the renderer believes is active. An offered
+  // or live auto-ZMODEM accepts only a control cancel — ^C or CAN pressed
+  // twice within a second; every other byte is blocked, never parsed.
+  if (entry.modem) {
+    const st = entry.modem;
+    if (st.automatic) {
+      if (data === '\x03') { cancelModem(event.sender.id, st, 'canceled'); return true; }
+      if (data === '\x18') {
+        const now = performance.now();
+        if (st.lastCancelKey > 0 && now - st.lastCancelKey < 1000) {
+          st.lastCancelKey = 0;
+          cancelModem(event.sender.id, st, 'canceled');
+        } else st.lastCancelKey = now;
+        return true;
+      }
+      st.lastCancelKey = 0;
+    }
+    return false;
+  }
   // Charset-encode typed input for legacy transports; adapters report false
   // only when the write could not be accepted (closed port/process).
   const payload = entry.encoding ? encodeText(data, entry.encoding) : data;
@@ -453,6 +542,275 @@ ipcMain.handle('session:resize', (event, id, cols, rows) => {
   }
   return true;
 });
+
+// ---- built-in SSH: credential prompt + host-key confirmation ----
+// One active credential prompt per window, pinned to the exact session id,
+// sender frame, and reply token; answers never persist anywhere.
+let sshPrompt = null;
+
+function sshHostsDir() {
+  return path.join(app.getPath('userData'), 'ssh-hosts.v1');
+}
+
+function askSsh(event, id, challenge, signal) {
+  if (!isOwnFrame(event) || !sessions.has(id) || signal.aborted || sshPrompt) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const token = crypto.randomUUID();
+    const finish = (answers) => {
+      if (sshPrompt?.token !== token) return;
+      sshPrompt = null;
+      signal.removeEventListener('abort', abort);
+      if (ownsFrame(event)) { try { event.sender.send('ssh:prompt-closed', id, token); } catch {} }
+      resolve(answers);
+    };
+    const abort = () => finish(null);
+    sshPrompt = { id, token, frame: event.senderFrame, count: challenge.prompts.length, finish };
+    signal.addEventListener('abort', abort, { once: true });
+    try { event.sender.send('ssh:prompt', id, { token, ...challenge }); } catch { abort(); }
+  });
+}
+
+ipcMain.handle('ssh:reply', (event, id, token, answers) => {
+  if (!isOwnFrame(event)) return false;
+  const prompt = sshPrompt;
+  if (!prompt || prompt.id !== id || prompt.token !== token || prompt.frame !== event.senderFrame) return false;
+  if (answers !== null && (!Array.isArray(answers) || answers.length !== prompt.count
+    || answers.some(x => typeof x !== 'string' || Buffer.byteLength(x, 'utf8') > 4096 || /[\x00\r\n]/.test(x)))) return false;
+  prompt.finish(answers);
+  return true;
+});
+
+// First-contact host-key confirmation: native modal scoped to the same
+// live session/frame/epoch; a lock or replaced session never pins.
+async function confirmSshHost(event, id, peer, fingerprint, signal) {
+  const live = () => isOwnFrame(event) && sessions.get(id) !== undefined && !signal.aborted;
+  if (!live()) return false;
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const endpointText = `${peer.user ? `${peer.user}@` : ''}${peer.host.includes(':') ? `[${peer.host}]` : peer.host}:${peer.port}`;
+  const res = await dialog.showMessageBox(win, {
+    type: 'warning',
+    buttons: ['Cancel', 'Trust and Connect'],
+    defaultId: 0,
+    cancelId: 0,
+    title: 'SSH Host Key',
+    message: `Verify the SSH host key for ${endpointText}`,
+    detail: `Compare this fingerprint with your server administrator before trusting it.\n\n${fingerprint}`,
+    noLink: true,
+    signal,
+  });
+  return res.response === 1 && live();
+}
+
+// ---- drag-drop SFTP upload ----
+// One drop upload per window. The preload capture resolves File objects to
+// paths (webUtils) and pins the exact surface+session the drop landed on;
+// every privilege re-checks frame/session/slot after each await.
+const dropUploads = new Map(); // wcId -> {id, token, abort, client, borrowed, phase, cwd}
+
+function abortDropUpload(wcId, sessionId = null) {
+  const st = dropUploads.get(wcId);
+  if (!st || (sessionId && st.id !== sessionId)) return false;
+  st.abort.abort(); // aborts the confirm dialog; check() stops later writes
+  // A transient channel is always disposable — including mid-init/realpath.
+  if (st.transient) { try { st.client?.disconnect(); } catch { /* gone */ } }
+  // A borrowed filer browser is killed only while a write may be blocked on
+  // it, and only through its own state teardown — never someone else's.
+  if (st.phase === 'uploading' && st.borrowed
+    && remoteStates.get(wcId) === st.borrowed) {
+    st.borrowedDead = true;
+    disconnectRemote(wcId);
+  }
+  return true;
+}
+
+ipcMain.handle('sftp:cancel-drop', (event, token) => {
+  if (!isOwnFrame(event) || dropUploads.get(event.sender.id)?.token !== token) return false;
+  return abortDropUpload(event.sender.id);
+});
+
+ipcMain.on('file:drop', (event, surface, id, paths) => {
+  void handleFileDrop(event, surface, id, paths);
+});
+
+function dropSend(event, payload) {
+  if (!isOwnFrame(event)) return;
+  try { event.sender.send('sftp:drop-state', payload); } catch { /* gone */ }
+}
+
+async function handleFileDrop(event, surface, id, paths) {
+  const wcId = event.sender.id;
+  const token = crypto.randomUUID();
+  const report = (payload) => dropSend(event, { token, sessionId: id, ...payload });
+  let st = null;
+  try {
+    if (!isOwnFrame(event)) return;
+    validateSessionId(id);
+    const entry = sessions.get(id);
+    if (!entry || entry.webContentsId !== wcId || entry.sshStarting) {
+      report({ phase: 'rejected', text: 'Session is not ready.' });
+      return;
+    }
+    if (!entry.remote || (entry.kind !== 'ssh' && entry.kind !== 'sftp')) {
+      report({ phase: 'rejected', text: 'Drop upload needs an SSH or SFTP session.' });
+      return;
+    }
+    if (surface !== 'pane' && surface !== 'filer') {
+      report({ phase: 'rejected', text: 'Unknown drop target.' });
+      return;
+    }
+    if (!Array.isArray(paths) || paths.length === 0 || paths.length > tf.DROP_MAX_FILES) {
+      report({ phase: 'rejected', text: `Drop needs 1-${tf.DROP_MAX_FILES} files.` });
+      return;
+    }
+    // A pending rz offer on THIS exact session claims a pane drop as the
+    // ZMODEM send consent — the SFTP slot is never touched. A filer-surface
+    // drop or a mismatched offer still routes to SFTP.
+    const zs = modemStates.get(wcId);
+    if (surface === 'pane' && zs?.automatic && zs.entry === entry && entry.modem === zs) {
+      if (zs.direction === 'send' && zs.phase === 'offer' && !zs.busy) {
+        zs.busy = true;
+        try {
+          await sendAutoZ(zs, paths, () => {
+            if (!isOwnFrame(event) || !offerOpen(zs)) throw new Error('offer expired');
+          });
+        } catch (err) {
+          cancelModem(wcId, zs, zReason(err));
+        } finally {
+          zs.busy = false;
+        }
+      } else {
+        report({ phase: 'rejected', text: 'ZMODEM transfer is not accepting a drop.' });
+      }
+      return;
+    }
+    if (dropUploads.has(wcId)) {
+      report({ phase: 'rejected', text: 'An upload is already in progress.' });
+      return;
+    }
+
+    st = { id, token, abort: new AbortController(), client: null,
+      borrowed: null, transient: false, phase: 'waiting', cwd: null };
+    dropUploads.set(wcId, st);
+    report({ phase: 'waiting', text: 'Preparing upload…' });
+    const check = () => {
+      if (!isOwnFrame(event) || sessions.get(id) !== entry
+        || dropUploads.get(wcId) !== st || st.abort.signal.aborted) {
+          throw new Error('Upload canceled');
+      }
+      if (st.borrowed && remoteStates.get(wcId) !== st.borrowed) {
+        throw new Error('Remote browser changed');
+      }
+    };
+    try {
+      // Destination pin: a matching idle Remote Filer browser is borrowed
+      // (its cwd is the visible destination); a mismatched/busy browser or a
+      // filer-surface drop without one is an error; otherwise a transient
+      // SFTP channel on the same SSH connection resolves its own cwd.
+      // cwd never comes from the renderer.
+      const br = remoteStates.get(wcId);
+      if (br?.sessionId === id && br.client && !br.busy) {
+        st.borrowed = remoteAcquire(wcId);
+        st.client = br.client;
+        st.cwd = br.cwd;
+      } else if (surface === 'filer' || br?.sessionId === id) {
+        throw new Error('Remote filer is not connected or is busy');
+      } else {
+        const client = await openRemoteClient(entry, check);
+        st.client = client;
+        st.transient = true;
+        check();
+        await client.init();
+        check();
+        st.cwd = await client.realpath('.');
+        check();
+      }
+
+      // Preflight every file before any bytes move: regular, bounded,
+      // leaf-safe, no duplicate names, 1 GiB total.
+      const sources = [];
+      const seen = new Set();
+      let total = 0;
+      for (const p of paths) {
+        const src = await tf.snapshotFile(p, sftp.MAX_FILE);
+        sftp.validateRemoteName(src.leaf);
+        if (seen.has(src.leaf)) throw new Error(`Duplicate file name: ${src.leaf}`);
+        seen.add(src.leaf);
+        total += src.size;
+        if (total > 1024 * 1024 * 1024) throw new Error('Drop exceeds 1 GiB total');
+        sources.push(src);
+        check();
+      }
+
+      // Consent before any file data is read or sent.
+      check();
+      const remote = entry.remote;
+      const endpointText = sshEndpoint(remote);
+      const names = sources.slice(0, 8).map((x) => JSON.stringify(x.leaf)).join(', ');
+      const res = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
+        type: 'question',
+        buttons: ['Cancel', 'Upload'],
+        defaultId: 0,
+        cancelId: 0,
+        title: 'Upload files',
+        message: `Upload ${sources.length} file(s) to ${endpointText}?`,
+        detail: `${st.cwd}\n\n${names}${sources.length > 8 ? ', …' : ''}\n\nExisting files will not be overwritten.`,
+        signal: st.abort.signal,
+        noLink: true,
+      });
+      check();
+      if (res.response !== 1) {
+        report({ phase: 'rejected', cwd: st.cwd, text: 'Upload canceled.',
+          disconnected: st.borrowedDead === true });
+        return;
+      }
+
+      st.phase = 'uploading';
+      let sent = 0;
+      let doneBytes = 0;
+      let lastTick = 0;
+      const progress = (written, _size) => {
+        const now = performance.now();
+        if (now - lastTick < 100 && doneBytes + written < total) return;
+        lastTick = now;
+        report({ phase: 'uploading', cwd: st.cwd,
+          text: `Uploading file ${sent + 1}/${sources.length}…`,
+          bytes: doneBytes + written, total });
+      };
+      for (const src of sources) {
+        check();
+        const data = await tf.readSnapshot(src, check);
+        check();
+        const remotePath = path.posix.join(st.cwd, src.leaf);
+        await st.client.upload(remotePath, data, { check, onProgress: progress });
+        check();
+        sent += 1;
+        doneBytes += data.length;
+        report({ phase: 'uploading', cwd: st.cwd,
+          text: `Uploaded ${src.leaf}`,
+          bytes: doneBytes, total });
+      }
+      st.doneReport = { phase: 'done', cwd: st.cwd,
+        text: `Uploaded ${sent}/${sources.length} file(s), ${doneBytes} bytes to ${st.cwd}.`,
+        bytes: doneBytes, total,
+        refreshFiler: Boolean(st.borrowed) };
+    } finally {
+      if (st.borrowed) remoteRelease(wcId, st.borrowed);
+      if (st.transient && st.client) { try { st.client.disconnect(); } catch { /* gone */ } }
+      if (dropUploads.get(wcId) === st) dropUploads.delete(wcId);
+      // Completion goes out only after the borrowed slot is released so a
+      // renderer refresh can never observe it still busy.
+      if (st.doneReport) report(st.doneReport);
+    }
+  } catch (err) {
+    // A borrowed browser that died beneath the upload (or was killed by the
+    // abort) tells the renderer to drop its stale view too.
+    const disconnected = st?.borrowedDead === true
+      || (st?.borrowed && remoteStates.get(wcId) !== st.borrowed);
+    report({ phase: 'rejected',
+      text: `Upload failed — a partial remote file may remain: ${err.message}`,
+      disconnected });
+  }
+}
 
 ipcMain.handle('serial:list', async (event) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
@@ -619,7 +977,7 @@ function assertRemoteCurrent(event, state) {
 
 function remoteAcquire(wcId) {
   const state = remoteStates.get(wcId);
-  if (!state) throw new Error('No remote connection');
+  if (!state || !state.client) throw new Error('No remote connection');
   if (state.busy) throw new Error('Remote browser busy');
   state.busy = true;
   return state;
@@ -638,7 +996,7 @@ function disconnectRemote(wcId) {
   const state = remoteStates.get(wcId);
   if (!state) return;
   remoteStates.delete(wcId);
-  try { state.client.disconnect(); } catch { /* gone */ }
+  try { state.client?.disconnect(); } catch { /* gone */ }
 }
 
 function disconnectRemoteForSession(sessionId) {
@@ -667,6 +1025,20 @@ function remoteListing(state) {
   return { cwd: state.cwd, crumbs: remoteCrumbs(state.cwd), atRoot: state.cwd === '/' };
 }
 
+// Open an SFTP client for a session: builtin SSH reuses the live
+// authenticated connection's subsystem channel; everything else spawns
+// the system `ssh -s sftp` helper as before. Caller owns init()+disconnect.
+async function openRemoteClient(entry, current) {
+  if (entry.builtinSsh) {
+    const ch = await entry.pty.openSftp();
+    try { current(); }
+    catch (err) { ch.destroy(); throw err; }
+    return sftp.createSftpClient(entry.remote, { proc: asChildChannel(ch) });
+  }
+  current();
+  return sftp.createSftpClient(entry.remote);
+}
+
 ipcMain.handle('sftp:connect', async (event, sessionId) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   validateSessionId(sessionId);
@@ -679,13 +1051,12 @@ ipcMain.handle('sftp:connect', async (event, sessionId) => {
   const wcId = event.sender.id;
   disconnectRemote(wcId); // at most one browser per window
   // busy until the handshake + initial realpath settle, so no operation can
-  // run against a half-open browser.
-  const state = {
-    client: sftp.createSftpClient(remote),
-    remote, cwd: null, sessionId, busy: true,
-  };
+  // run against a half-open browser. The slot is reserved before any
+  // async channel open so no second connect can interleave.
+  const state = { client: null, remote, cwd: null, sessionId, busy: true };
   remoteStates.set(wcId, state);
   const run = (async () => {
+    state.client = await openRemoteClient(entry, () => assertRemoteCurrent(event, state));
     await state.client.init();
     const cwd = await state.client.realpath('.');
     assertRemoteCurrent(event, state);
@@ -699,7 +1070,7 @@ ipcMain.handle('sftp:connect', async (event, sessionId) => {
     // Only tear down if this attempt is still the live browser — a newer
     // connect that replaced us must survive our failure.
     if (remoteStates.get(wcId) === state) disconnectRemote(wcId);
-    const tail = state.client.stderrText;
+    const tail = state.client?.stderrText;
     if (tail) throw new Error(`${err.message} — ${tail.trim()}`);
     throw err;
   }
@@ -707,6 +1078,12 @@ ipcMain.handle('sftp:connect', async (event, sessionId) => {
 
 ipcMain.handle('sftp:disconnect', (event) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  const state = remoteStates.get(event.sender.id);
+  // Only a drop that borrowed this browser dies with it; a drop on its own
+  // transient channel is an intentional, still-owned operation.
+  if (dropUploads.get(event.sender.id)?.borrowed === state && state) {
+    abortDropUpload(event.sender.id);
+  }
   disconnectRemote(event.sender.id);
   return true;
 });
@@ -1075,6 +1452,14 @@ ipcMain.handle('scp:transfer', async (event, sessionId, action, remotePath) => {
   const stillMine = () => isOwnFrame(event)
     && scpStates.get(wcId) === state
     && sessions.get(sessionId) === entry;
+  // Built-in SSH reuses the live connection's exec channel for the remote
+  // `scp -f|-t` peer; OpenSSH sessions keep spawning the system client.
+  const scpDeps = async (direction) => {
+    if (!entry.builtinSsh) return { signal: ac.signal };
+    const channel = await entry.pty.openExec(`scp -${direction} -- ${remotePath}`);
+    if (!stillMine()) { channel.destroy(); throw new Error('Session changed during transfer'); }
+    return { signal: ac.signal, proc: asChildChannel(channel) };
+  };
   try {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (action === 'download') {
@@ -1083,7 +1468,7 @@ ipcMain.handle('scp:transfer', async (event, sessionId, action, remotePath) => {
       });
       if (pick.canceled || !pick.filePath) return { canceled: true };
       if (!stillMine()) throw new Error('Session changed while choosing the file');
-      const data = await scp.scpDownload(remote, remotePath, { signal: ac.signal });
+      const data = await scp.scpDownload(remote, remotePath, await scpDeps('f'));
       if (!stillMine()) throw new Error('Session changed during transfer');
       // Fetch + validate everything before the exclusive local create —
       // a failed transfer never touches the filesystem.
@@ -1136,7 +1521,7 @@ Legacy SCP CAN OVERWRITE the remote file without any way to undo it. No mode/tim
     });
     if (confirm.response !== 1) return { canceled: true };
     if (!stillMine()) throw new Error('Session changed while confirming');
-    await scp.scpUpload(remote, remotePath, data, { signal: ac.signal });
+    await scp.scpUpload(remote, remotePath, data, await scpDeps('t'));
     if (!stillMine()) throw new Error('Session changed during transfer');
     return { canceled: false, action, bytes: data.length };
   } finally {
@@ -1158,6 +1543,18 @@ function modemSendToOwner(st, channel, ...args) {
   try { win.webContents.send(channel, ...args); } catch { /* frame gone */ }
 }
 
+// Flush the text decoder's tail and start a fresh one before a binary
+// wire takeover: a fragmented char can't leak into binary mode, and the
+// first text after it can't be corrupted by a leftover partial sequence.
+function resetModemDecoder(entry, sendText) {
+  if (!entry.decoder) return;
+  try {
+    const tail = entry.decoder.end();
+    if (tail) sendText(tail);
+  } catch { /* decoder gone */ }
+  entry.decoder = makeDecoder(entry.encoding || 'utf8');
+}
+
 // Release the wire only if this exact state still owns it.
 function releaseModemWire(st) {
   const entry = st.entry;
@@ -1177,6 +1574,23 @@ function finishModem(wcId, st, result) {
   if (st.timer) clearInterval(st.timer);
   releaseModemWire(st);
   if (modemStates.get(wcId) === st) modemStates.delete(wcId);
+  if (st.automatic) {
+    // Auto-ZMODEM reports on its own channel, and only while the captured
+    // lock epoch still matches — a locked window clears its bar locally.
+    if (!st.notified && st.epoch === lockEpoch) {
+      st.notified = true;
+      modemSendToOwner(st, 'zmodem:state', {
+        token: st.token, sessionId: st.sessionId, direction: st.direction,
+        phase: 'done', ok: result.ok === true,
+        error: result.ok === true ? null : String(result.error || 'transfer failed'),
+        warning: typeof result.warning === 'string' ? result.warning : null,
+        bytes: Number.isFinite(result.size) ? result.size
+          : (Number.isFinite(result.sent) ? result.sent : null),
+        count: Number.isFinite(result.count) ? result.count : null,
+      });
+    }
+    return;
+  }
   const notify = st.phase !== 'choosing' && !st.notified;
   if (notify) {
     st.notified = true;
@@ -1193,6 +1607,12 @@ function finishModem(wcId, st, result) {
 function cancelModem(wcId, st, reason) {
   st = st || modemStates.get(wcId);
   if (!st || st.finished) return;
+  if (st.automatic) {
+    // Stops the offered or live wire (Z_CANCEL once); safe after release.
+    st.entry?.autoZ?.cancel(reason);
+    finishModem(wcId, st, { ok: false, error: reason || 'canceled' });
+    return;
+  }
   st.cancelReason = reason || 'canceled';
   try { if (st.phase === 'wire' && st.codec) st.codec.cancel(); } catch { /* codec guards */ }
   finishModem(wcId, st, { ok: false, error: st.cancelReason });
@@ -1259,8 +1679,15 @@ async function saveModemFile(target, data, ownsGrant) {
   if (!ownsGrant()) throw new Error('Save grant expired');
   const leaf = path.basename(target.leaf);
   if (leaf === '' || leaf === '.' || leaf === '..') throw new Error('invalid save name');
-  const fh = await fsp.open(path.join(rp, leaf), 'wx', 0o600);
+  let fh;
   try {
+    fh = await fsp.open(path.join(rp, leaf), 'wx', 0o600);
+  } catch (e) {
+    if (e && e.code === 'EEXIST') throw new Error(`File already exists: ${leaf}`);
+    throw e;
+  }
+  try {
+    if (!ownsGrant()) throw new Error('Save grant expired');
     await fh.writeFile(data);
   } finally {
     await fh.close().catch(() => {});
@@ -1302,13 +1729,17 @@ ipcMain.handle('modem:start', async (event, id, protocol, direction) => {
   try {
     if (direction === 'send') {
       const picked = await pickModemSendFile(win);
-      if (!stillMine()) return { started: false, canceled: true };
-      if (!picked) return { started: false, canceled: true };
+      if (!stillMine() || !picked) {
+        if (modemStates.get(wcId) === st) modemStates.delete(wcId);
+        return { started: false, canceled: true };
+      }
       data = picked.data; leaf = picked.leaf;
     } else {
       const target = await pickModemSaveTarget(win);
-      if (!stillMine()) return { started: false, canceled: true };
-      if (!target) return { started: false, canceled: true };
+      if (!stillMine() || !target) {
+        if (modemStates.get(wcId) === st) modemStates.delete(wcId);
+        return { started: false, canceled: true };
+      }
       st.saveTarget = target;
     }
   } catch (err) {
@@ -1386,17 +1817,12 @@ ipcMain.handle('modem:start', async (event, id, protocol, direction) => {
   // decoder so a fragmented char can't leak into binary mode or corrupt
   // the first text after it.
   st.phase = 'wire';
+  entry.autoZ?.flush(); // release any held scanner bytes as normal text
   entry.modem = st;
-  if (entry.decoder) {
-    try {
-      const tail = entry.decoder.end();
-      if (tail) {
-        modemSendToOwner(st, 'session:data', id, tail);
-        if (entry.log) entry.log.write(tail); // normal text tail only — never binary
-      }
-    } catch { /* decoder gone */ }
-    entry.decoder = makeDecoder(entry.encoding || 'utf8');
-  }
+  resetModemDecoder(entry, (tail) => {
+    modemSendToOwner(st, 'session:data', id, tail);
+    if (entry.log) entry.log.write(tail); // normal text tail only — never binary
+  });
   if (typeof entry.pty.setBinaryReceiver === 'function') {
     entry.pty.setBinaryReceiver((chunk) => feedModem(st, chunk));
   }
@@ -1440,6 +1866,232 @@ function feedModem(st, chunk) {
   }
 }
 
+// ---- automatic ZMODEM over SSH (rz/sz detection) ----
+// A ZHEX start in terminal output registers an 'offer' state and pins the
+// session's wire to the arbiter — but no bytes are written and no native
+// dialog opens until the user explicitly consents (Choose or a drop).
+
+function sshEndpoint(remote) {
+  if (!remote) return 'SSH session';
+  const host = remote.host.includes(':') ? `[${remote.host}]` : remote.host;
+  return `${remote.user ? `${remote.user}@` : ''}${host}:${remote.port}`;
+}
+
+// The offer stays valid only while its captured lock epoch matches — the
+// create-time event keeps ownsFrame valid across frame renewals, but its
+// access epoch is never reused for new grants.
+function offerOpen(st) {
+  const win = mainWindow;
+  return Boolean(win && !win.isDestroyed()
+    && win.webContents.id === st.webContentsId
+    && win.webContents.mainFrame === st.owner
+    && st.epoch === lockEpoch
+    && sessions.get(st.sessionId) === st.entry
+    && modemStates.get(st.webContentsId) === st
+    && !st.finished);
+}
+
+function offerAutoZ(createEvent, entry, id, direction) {
+  if (!ownsFrame(createEvent) || !screenLock || screenLock.state().locked) return false;
+  const wcId = createEvent.sender.id;
+  if (sessions.get(id) !== entry || entry.modem || modemStates.has(wcId)) return false;
+  const st = {
+    automatic: true, protocol: 'zmodem', entry, sessionId: id,
+    webContentsId: wcId, token: crypto.randomUUID(), epoch: lockEpoch,
+    owner: createEvent.senderFrame, direction, phase: 'offer', busy: false,
+    lastProgress: -Infinity, lastCancelKey: 0,
+    finished: false, notified: false, cancelReason: null,
+    codec: null, timer: null,
+  };
+  modemStates.set(wcId, st);
+  entry.modem = st; // occupies the slot; onData routes bytes to autoZ
+  resetModemDecoder(entry, (tail) => {
+    modemSendToOwner(st, 'session:data', id, tail);
+    if (entry.log) entry.log.write(tail);
+  });
+  modemSendToOwner(st, 'zmodem:state', {
+    token: st.token, sessionId: id, direction, phase: 'offer',
+    endpoint: sshEndpoint(entry.remote),
+  });
+  return true;
+}
+
+function progressAutoZ(entry, ev) {
+  const st = modemStates.get(entry.webContentsId);
+  if (!st?.automatic || st.entry !== entry) return;
+  const now = performance.now();
+  if (!ev?.started && now - st.lastProgress < 100) return;
+  st.lastProgress = now;
+  st.phase = 'wire';
+  modemSendToOwner(st, 'zmodem:state', {
+    token: st.token, sessionId: st.sessionId, direction: st.direction,
+    phase: 'wire', ...ev,
+  });
+}
+
+function doneAutoZ(entry, r) {
+  const st = modemStates.get(entry.webContentsId);
+  if (!st?.automatic || st.entry !== entry) return;
+  if (r && r.ok && st.direction === 'receive') {
+    // Release the modem wire first — ordinary shell traffic resumes —
+    // then save the validated buffers in order.
+    st.phase = 'saving';
+    releaseModemWire(st);
+    modemSendToOwner(st, 'zmodem:state', {
+      token: st.token, sessionId: st.sessionId, direction: st.direction,
+      phase: 'saving', text: 'Saving downloaded files…',
+    });
+    void saveAutoZ(st, r);
+    return;
+  }
+  finishModem(st.webContentsId, st,
+    r || { ok: false, error: 'transfer failed' });
+}
+
+// Sequentially save the validated batch under the pinned directory grant —
+// exclusive create, no overwrite, no partial-success claims, and nothing is
+// ever unlinked or opened.
+async function saveAutoZ(st, result) {
+  const files = Array.isArray(result.files) ? result.files : [];
+  let saved = 0, bytes = 0, err = null;
+  for (const f of files) {
+    if (!modemLib.validZLeaf(f.name)) { err = 'unsafe file name'; break; }
+    try {
+      await saveModemFile({ ...st.saveDirectory, leaf: f.name }, f.data,
+        () => offerOpen(st));
+      saved += 1;
+      bytes += f.size;
+    } catch (e) {
+      err = (e && e.code === 'EEXIST') ? `File already exists: ${f.name}` : e.message;
+      break;
+    }
+  }
+  if (err === null) {
+    finishModem(st.webContentsId, st, {
+      ok: true, size: bytes, count: saved,
+      warning: typeof result.warning === 'string' ? result.warning : null,
+    });
+  } else {
+    finishModem(st.webContentsId, st, {
+      ok: false,
+      error: `${err} — saved ${saved}/${files.length} file(s); a partial file may remain`,
+      count: saved,
+    });
+  }
+}
+
+// Snapshot + read every picked local file (validated, pinned, bounded),
+// then hand the batch to the live arbiter. Callers pass a grant() that
+// throws when the offer/state is no longer exact.
+const Z_NAME_MSG = 'ZMODEM requires ASCII letters/digits/dot/underscore/hyphen in file names';
+async function sendAutoZ(st, paths, grant) {
+  if (!Array.isArray(paths) || paths.length === 0
+    || paths.length > modemLib.Z_MAX_FILES) {
+    throw new Error('Select 1–32 files');
+  }
+  const sources = [];
+  const seen = new Set();
+  let sum = 0;
+  for (const p of paths) {
+    grant();
+    const src = await tf.snapshotFile(p, modemLib.Z_MAX_BYTES);
+    if (!modemLib.validZLeaf(src.leaf)) throw new Error(Z_NAME_MSG);
+    const lc = src.leaf.toLowerCase();
+    if (seen.has(lc)) throw new Error('duplicate file name');
+    seen.add(lc);
+    sum += src.size;
+    if (sum > modemLib.Z_MAX_BYTES) throw new Error('batch exceeds 64 MiB');
+    sources.push(src);
+  }
+  const files = [];
+  for (const src of sources) {
+    grant();
+    const data = await tf.readSnapshot(src, () => grant());
+    files.push({ name: src.leaf, data });
+  }
+  grant();
+  st.phase = 'wire';
+  if (!st.entry.autoZ?.send(files)) throw new Error('offer expired');
+}
+
+// Native chooser for a pending offer: multi-file picker for 'send' (peer's
+// rz waits), a directory pin for 'receive' (peer's sz waits for our ZRINIT).
+// busy is marked synchronously before the first await; an explicit Cancel
+// in the dialog cancels the wire.
+async function chooseZ(st, event) {
+  st.busy = true;
+  const grant = () => { if (!offerOpen(st) || !isOwnFrame(event)) throw new Error('offer expired'); };
+  try {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const endpoint = sshEndpoint(st.entry.remote);
+    if (st.direction === 'send') {
+      const res = await dialog.showOpenDialog(win, {
+        title: `Send files to ${endpoint}`,
+        properties: ['openFile', 'multiSelections'],
+      });
+      if (!offerOpen(st)) return;
+      if (res.canceled || !res.filePaths?.length) {
+        cancelModem(st.webContentsId, st, 'canceled');
+        return;
+      }
+      try { await sendAutoZ(st, res.filePaths, grant); }
+      catch (err) { cancelModem(st.webContentsId, st, zReason(err)); }
+      return;
+    }
+    const res = await dialog.showOpenDialog(win, {
+      title: `Save ZMODEM files from ${endpoint}`,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (!offerOpen(st)) return;
+    if (res.canceled || !res.filePaths?.length) {
+      cancelModem(st.webContentsId, st, 'canceled');
+      return;
+    }
+    try {
+      const rp = await fsp.realpath(res.filePaths[0]);
+      const pst = await fsp.stat(rp);
+      if (!pst.isDirectory()) throw new Error('Save location is not a folder');
+      st.saveDirectory = { directory: rp, dev: pst.dev, ino: pst.ino };
+      grant();
+      st.phase = 'wire';
+      if (!st.entry.autoZ?.receive()) throw new Error('offer expired');
+    } catch (err) {
+      cancelModem(st.webContentsId, st, zReason(err));
+    }
+  } finally {
+    st.busy = false;
+  }
+}
+
+// Validation messages we wrote ourselves are safe to surface; fs errors
+// (which can embed absolute local paths) collapse to a generic reason.
+function zReason(err) {
+  if (!err || err.code) return 'File selection could not be used';
+  const m = String(err.message || '').slice(0, 160);
+  return m || 'File selection could not be used';
+}
+
+ipcMain.handle('zmodem:choose', async (event, id, token) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  validateSessionId(id);
+  const st = modemStates.get(event.sender.id);
+  if (!st?.automatic || st.sessionId !== id || st.token !== token
+    || st.owner !== event.senderFrame || st.epoch !== lockEpoch
+    || st.phase !== 'offer' || st.busy) return false;
+  await chooseZ(st, event);
+  return true;
+});
+
+ipcMain.handle('zmodem:cancel-auto', (event, id, token) => {
+  if (!isOwnFrame(event)) return false;
+  validateSessionId(id);
+  const st = modemStates.get(event.sender.id);
+  if (!st?.automatic || st.sessionId !== id || st.token !== token
+    || st.owner !== event.senderFrame || st.epoch !== lockEpoch) return false;
+  cancelModem(event.sender.id, st, 'canceled');
+  return true;
+});
+
 ipcMain.handle('modem:cancel', (event, id) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   validateSessionId(id);
@@ -1478,9 +2130,18 @@ function publishLockState(state) {
     const wcId = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.id : null;
     if (wcId !== null) {
       const st = modemStates.get(wcId);
-      if (st && st.phase !== 'saving') cancelModem(wcId, st, 'window locked');
+      if (st && (st.phase !== 'saving' || st.automatic)) {
+        cancelModem(wcId, st, 'window locked');
+      }
       killScpFor(wcId);
+      abortDropUpload(wcId);
     }
+    // A pending built-in SSH auth prompt must not outlive the lock —
+    // established shells keep running (the terminal wire is not auth).
+    for (const [id2, entry2] of [...sessions]) {
+      if (entry2.builtinSsh && entry2.sshStarting) destroySession(id2);
+    }
+    if (sshPrompt) { try { sshPrompt.finish(null); } catch { /* gone */ } }
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {

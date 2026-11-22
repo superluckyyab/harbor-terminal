@@ -180,6 +180,7 @@ async function withTimeout(promise, ms, kill) {
 }
 
 function spawnScp(descriptor, direction, remotePath, deps) {
+  if (deps.proc) return deps.proc; // built-in SSH exec channel, already open
   const spawnFn = deps.spawn || defaultSpawn;
   const executable = descriptor.executable || '/usr/bin/ssh';
   return spawnFn(executable, scpArgv(descriptor, direction, remotePath), {

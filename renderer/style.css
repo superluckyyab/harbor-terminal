@@ -851,3 +851,20 @@ body.screen-is-locked > :not(#screen-lock):not(script),
 body.lock-error > :not(script) { visibility: hidden; }
 .search-online-body { display: grid; gap: 8px; padding: 10px 12px; }
 .typing-hide-pointer, .typing-hide-pointer * { cursor: none !important; }
+
+/* Drag-drop upload status bar + drop target highlight */
+.drop-upload {
+  display: flex; align-items: center; gap: 8px;
+  padding: 3px 10px;
+  background: var(--chrome, #1c1c1c);
+  border-top: 1px solid var(--border, #333);
+  font-size: 11px;
+}
+.drop-upload[hidden] { display: none; }
+.drop-upload > span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drop-upload > progress { width: 120px; height: 8px; accent-color: var(--accent, #4da3ff); }
+.drop-upload > .pt-btn { font-size: 10px; padding: 1px 8px; }
+[data-file-drop].drop-hover {
+  outline: 1px dashed var(--accent, #4da3ff);
+  outline-offset: -1px;
+}

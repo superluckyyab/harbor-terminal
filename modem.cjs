@@ -21,6 +21,18 @@ const MAX_RETRIES = 10;
 const RETRY_MS = 3_000;      // idle tick before a resend/nudge
 const LIFETIME_MS = 300_000; // hard cap on whole transfer
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+const Z_MAX_FILES = 32;
+const Z_MAX_BYTES = 64 * 1024 * 1024;
+// ZMODEM cancel: 8 CAN bytes + 10 backspaces per convention.
+const Z_CANCEL = Buffer.from([...Array(8).fill(0x18), ...Array(10).fill(0x08)]);
+const WIN_DEV_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+// A ZMODEM leaf must be a portable file name: ASCII-safe, never ending in
+// '.', never a Windows device name.
+function validZLeaf(name) {
+  return typeof name === 'string' && NAME_RE.test(name)
+    && !name.endsWith('.') && !WIN_DEV_RE.test(name);
+}
 
 // CRC-16/XMODEM — the classic check '123456789' must yield 0x31C3.
 function crc16(bytes, start = 0, end = bytes.length) {
@@ -462,29 +474,70 @@ function createZModem(opts) {
     return true;
   };
 
-  let z, rxData = null, rxBytes = 0, rxSize = null, rxName = null;
-  let fileComplete = false, fileSeen = false;
+  const batch = opts.batch === true;
+  const files = dir === 'send'
+    ? (batch ? opts.files : [{ name: opts.name, data: opts.data }])
+    : null;
+  const perFileCap = batch ? Z_MAX_BYTES : MAX_FILE;
+
+  // Validate the whole send batch before anything hits the wire.
+  if (dir === 'send') {
+    if (!Array.isArray(files) || files.length === 0
+      || (batch && files.length > Z_MAX_FILES)) {
+      error('bad file list');
+      return { feed() {}, retry() { return false; }, cancel() {} };
+    }
+    const seenNames = new Set();
+    let sum = 0;
+    for (const f of files) {
+      if (!f || !Buffer.isBuffer(f.data) || f.data.length > perFileCap
+        || !validZLeaf(f.name)) {
+        error(`data must be a Buffer under ${perFileCap / 1024 / 1024} MiB with a safe leaf name`);
+        return { feed() {}, retry() { return false; }, cancel() {} };
+      }
+      const lc = f.name.toLowerCase();
+      if (seenNames.has(lc)) {
+        error('duplicate file name');
+        return { feed() {}, retry() { return false; }, cancel() {} };
+      }
+      seenNames.add(lc);
+      sum += f.data.length;
+      if (batch && sum > Z_MAX_BYTES) {
+        error(`batch exceeds ${Z_MAX_BYTES / 1024 / 1024} MiB`);
+        return { feed() {}, retry() { return false; }, cancel() {} };
+      }
+    }
+  }
+
+  let z, fileIndex = 0, fileSent = 0;
+  let rxData = null, rxBytes = 0, rxSize = null, rxName = null;
+  let rxFiles = [], rxSum = 0;
+  const rxSeen = new Set();
   let initialBurst = null;  // cached ZRQINIT/ZRINIT for idle retransmit
   let progressMade = false; // any real traffic since start
-  let ooWait = false, waitingO = false, ooTicks = 0;
+  let ooWait = false, ooTicks = 0, ooPrefix = 0, ooHeldO = false;
   let idleTicks = 0;
   let canCount = 0;
+  let sendTail = false;   // finished send: remaining input goes to onTail(hex)
+
+  const tail = (chunk, hex) => {
+    if (!chunk) return; // empty chunks still count — they can split CR|0x8a
+    try { opts.onTail?.(chunk, hex); } catch { /* ui */ }
+  };
+
+  // Protocol failure while a peer is present: still emit the cancel burst —
+  // except when the peer already cancelled us (no ZCAN echo).
+  const failWire = (msg) => {
+    if (progressMade) can();
+    error(msg);
+  };
 
   if (dir === 'send') {
-    if (!Buffer.isBuffer(opts.data) || opts.data.length > MAX_FILE) {
-      error(`data must be a Buffer under ${MAX_FILE / 1024 / 1024} MiB`);
-      return { feed() {}, retry() { return false; }, cancel() {} };
-    }
-    if (!NAME_RE.test(opts.name || '')) {
-      error('ZMODEM requires an ASCII-safe leaf name');
-      return { feed() {}, retry() { return false; }, cancel() {} };
-    }
-    z = new Sender(true); // queues ZRQINIT
-    try { z.startFile(opts.name, opts.data.length); }
+    z = new Sender(opts.initiator !== false); // initiator queues ZRQINIT
+    try { z.startFile(files[0].name, files[0].data.length); }
     catch (err) { error(fail(err).message); return { feed() {}, retry() { return false; }, cancel() {} }; }
   } else {
     z = new Receiver(); // constructor queues ZRINIT
-    rxData = null;
   }
   try { initialBurst = Buffer.from(z.drainOutgoing()); } catch { initialBurst = Buffer.alloc(0); }
   if (initialBurst.length) send(initialBurst);
@@ -493,74 +546,160 @@ function createZModem(opts) {
   function pumpEvents() {
     for (;;) {
       let ev;
-      try { ev = z.pollEvent(); } catch (e) { error(fail(e).message); return; }
+      try { ev = z.pollEvent(); } catch (e) { failWire(fail(e).message); return; }
       if (!ev) return;
-      progressMade = true;
+      progressMade = true; idleTicks = 0;
       if (dir === 'send') {
         if (ev === SenderEvent.FileComplete) {
-          emit({ sent: opts.data.length, of: opts.data.length });
-          try { z.finishSession(); } catch (e) { error(fail(e).message); return; }
-          pump(z);
+          const f = files[fileIndex];
+          emit({ sent: f.data.length, of: f.data.length, file: f.name, index: fileIndex });
+          fileIndex += 1;
+          try {
+            if (fileIndex < files.length) {
+              const nf = files[fileIndex];
+              z.startFile(nf.name, nf.data.length); // state1 + no outgoing
+            } else {
+              z.finishSession();
+            }
+          } catch (e) { failWire(fail(e).message); return; }
+          if (!pump(z)) return;
+          fileSent = 0;
         } else if (ev === SenderEvent.SessionComplete) {
-          finish({ ok: true, sent: opts.data.length });
+          if (!pump(z)) return; // flush the queued 'OO' before finishing
+          sendTail = true;
+          finish({ ok: true, sent: files.reduce((a, f) => a + f.data.length, 0),
+            ...(batch ? { count: files.length } : {}) });
           return;
         }
       } else {
         if (ev === ReceiverEvent.FileStart) {
-          if (fileSeen) { can(); error('second file refused'); return; }
-          fileSeen = true;
+          if (!batch && rxFiles.length + (rxName !== null ? 1 : 0) > 0) {
+            can(); error('second file refused'); return;
+          }
+          if (batch && rxFiles.length >= Z_MAX_FILES) {
+            can(); error(`more than ${Z_MAX_FILES} files refused`); return;
+          }
           rxSize = z.getFileSize(); rxName = z.getFileName();
-          if (!Number.isSafeInteger(rxSize) || rxSize < 0 || rxSize > MAX_FILE) {
+          const cap = batch ? Z_MAX_BYTES : MAX_FILE;
+          if (!Number.isSafeInteger(rxSize) || rxSize < 0 || rxSize > cap) {
             can(); error(`bad or oversized declared size: ${rxSize}`); return;
           }
+          if (batch) {
+            if (!validZLeaf(rxName) || rxSeen.has(rxName.toLowerCase())) {
+              can(); error(`unsafe or duplicate file name: ${String(rxName).slice(0, 40)}`); return;
+            }
+            if (rxSum + rxSize > Z_MAX_BYTES) {
+              can(); error(`batch exceeds ${Z_MAX_BYTES / 1024 / 1024} MiB`); return;
+            }
+          } else if (!NAME_RE.test(rxName || '')) {
+            can(); error('bad file name'); return;
+          }
           rxData = Buffer.alloc(rxSize);
-          emit({ of: rxSize });
+          rxBytes = 0;
+          emit({ of: rxSize, file: rxName, index: rxFiles.length });
         } else if (ev === ReceiverEvent.FileComplete) {
           if (rxData === null || rxBytes !== rxSize) {
             can(); error(`length mismatch: ${rxBytes} != ${rxSize}`); return;
           }
-          fileComplete = true;
+          rxFiles.push({ name: rxName, data: rxData, size: rxBytes });
+          rxSeen.add(rxName.toLowerCase());
+          rxSum += rxBytes; // counted exactly once per completed file
+          rxData = null; rxBytes = 0; rxSize = null; rxName = null;
         } else if (ev === ReceiverEvent.SessionComplete) {
-          // Requires a completed file; library already queued final ZFIN —
-          // send it, then wait briefly for the peer's trailing 'OO'.
-          if (!fileComplete) { error('session ended with no complete file'); return; }
+          // Requires a fully complete file set — no open file may be left
+          // mid-receive. Arm ooWait BEFORE pumping — our send can
+          // synchronously re-enter feed() with the peer's answer 'OO'.
+          if (rxFiles.length === 0 || rxData !== null) {
+            can(); error('session ended without a complete file set'); return;
+          }
+          ooWait = true; ooTicks = 0; ooPrefix = 0; ooHeldO = false;
           pump(z);
-          ooWait = true; ooTicks = 0;
           return;
         }
-        progressMade = true; idleTicks = 0;
       }
     }
   }
 
-  function finishRx() {
-    ooWait = false;
-    finish({ ok: true, data: rxData, name: rxName, size: rxBytes });
+  function rxResult(extra = {}) {
+    if (batch) return { ok: true, files: rxFiles, size: rxSum, ...extra };
+    const f = rxFiles[0];
+    return { ok: true, data: f.data, name: f.name, size: f.size, ...extra };
   }
 
-  // 'OO' can arrive coalesced with bytes still queued behind our ZFIN.
+  function finishRx() {
+    ooWait = false;
+    finish(rxResult());
+  }
+
+  // Warned finish: file itself is validated; only the peer's trailing
+  // marker was absent or malformed.
+  function finishRxWarn() {
+    ooWait = false;
+    finish(rxResult({ warning: 'Peer did not confirm the final ZMODEM marker' }));
+  }
+
+  // Post-session 'OO': strip at most two leading CR/LF/0x8a bytes, then
+  // require two consecutive 0x4f at the wire boundary — split O/O across
+  // chunks supported via ooHeldO. Anything that is not the marker passes
+  // (with a held first 'O' prepended) to onTail as non-hex text.
   function consumeOO(buf) {
-    if (waitingO && buf[0] === 0x4f) { finishRx(); return; }
-    if (buf.includes('OO', 0, 'latin1')) { finishRx(); return; }
-    waitingO = buf.length > 0 && buf[buf.length - 1] === 0x4f;
+    if (finished || buf.length === 0) return;
+    // A held 'O' matches only an immediately following 'O' — O+CR+O is
+    // not a marker, and prefix bytes are never skipped while holding.
+    if (ooHeldO) {
+      ooHeldO = false;
+      if (buf[0] === 0x4f) {
+        finishRx();
+        tail(buf.subarray(1), false);
+        return;
+      }
+      const junk = Buffer.concat([Buffer.from([0x4f]), buf]);
+      finishRxWarn();
+      tail(junk, false);
+      return;
+    }
+    let i = 0;
+    while (i < buf.length && ooPrefix < 2
+      && (buf[i] === 0x0d || buf[i] === 0x0a || buf[i] === 0x8a)) {
+      ooPrefix += 1; i += 1;
+    }
+    if (i < buf.length && buf[i] === 0x4f) {
+      if (i + 1 >= buf.length) { ooHeldO = true; return; }
+      if (buf[i + 1] === 0x4f) {
+        finishRx();
+        tail(buf.subarray(i + 2), false);
+      } else {
+        finishRxWarn();
+        tail(buf.subarray(i), false);
+      }
+      return;
+    }
+    if (i < buf.length) {
+      finishRxWarn();
+      tail(buf.subarray(i), false);
+    }
   }
 
   function pumpFile() {
+    if (fileIndex >= files.length) return true; // session winding down
+    const data = files[fileIndex].data;
     for (;;) {
       let req;
-      try { req = z.pollFile(); } catch (e) { error(fail(e).message); return false; }
+      try { req = z.pollFile(); } catch (e) { failWire(fail(e).message); return false; }
       if (!req) return true;
       const { offset, len } = req;
-      const data = opts.data;
       // Only valid nonempty slices inside the snapshot — never fabricated.
       if (!Number.isInteger(offset) || !Number.isInteger(len)
         || len <= 0 || offset < 0 || offset + len > data.length) {
-        error(`bad file request ${offset}+${len}`); return false;
+        failWire(`bad file request ${offset}+${len}`); return false;
       }
       try { z.feedFile(data.subarray(offset, offset + len)); }
-      catch (e) { error(fail(e).message); return false; }
+      catch (e) { failWire(fail(e).message); return false; }
       if (!pump(z)) return false;
-      progressMade = true;
+      progressMade = true; idleTicks = 0;
+      fileSent = Math.max(fileSent, offset + len);
+      emit({ sent: fileSent, of: data.length,
+        file: files[fileIndex].name, index: fileIndex });
     }
   }
 
@@ -575,18 +714,19 @@ function createZModem(opts) {
         }
         rxData.set(f, rxBytes);
         rxBytes += f.length;
-        emit({ received: rxBytes, of: rxSize });
+        emit({ received: rxBytes, of: rxSize,
+          file: rxName, index: rxFiles.length });
       }
-    } catch (e) { error(fail(e).message); return false; }
+    } catch (e) { failWire(fail(e).message); return false; }
     return true;
   }
 
   return {
     feed(chunk) {
-      if (finished) return;
+      if (finished) { tail(chunk, sendTail); return; }
       if (ooWait) { consumeOO(chunk); return; }
       // A burst of >=5 consecutive CAN bytes aborts (peer ZCAN convention);
-      // lone CANs inside ZMODEM preambles are noise.
+      // lone CANs inside ZMODEM preambles are noise — never echoed back.
       for (const b of chunk) {
         if (b === CAN) { canCount += 1; if (canCount >= 5) { error('canceled by peer'); return; } }
         else canCount = 0;
@@ -599,12 +739,15 @@ function createZModem(opts) {
       for (let off = 0; !finished && off < chunk.length;) {
         let n;
         try { n = z.feedIncoming(chunk.subarray(off)); }
-        catch (e) { error(fail(e).message); return; }
+        catch (e) { failWire(fail(e).message); return; }
         if (n > 0) { off += n; }
         // Events first on receive: FileStart metadata must be validated
         // before any queued ZRPOS/answer is released to the wire.
         pumpEvents();
-        if (finished) return;
+        if (finished) {
+          tail(chunk.subarray(off), sendTail);
+          return;
+        }
         if (!pump(z)) return;
         if (dir === 'send' && !pumpFile()) return;
         if (dir === 'receive') {
@@ -624,9 +767,10 @@ function createZModem(opts) {
         // claim that the session handshake was confirmed.
         ooTicks += 1;
         if (ooTicks >= 4) {
-          ooWait = false;
-          finish({ ok: true, data: rxData, name: rxName, size: rxBytes,
-            warning: 'Peer did not confirm the final ZMODEM marker' });
+          const held = ooHeldO ? Buffer.from([0x4f]) : null;
+          ooHeldO = false;
+          finishRxWarn();
+          if (held) tail(held, false);
         }
         return true;
       }
@@ -653,7 +797,11 @@ module.exports = {
   createXYModem,
   crc16,
   sum8,
+  validZLeaf,
   MAX_FILE,
+  Z_MAX_FILES,
+  Z_MAX_BYTES,
+  Z_CANCEL,
   RETRY_MS,
   LIFETIME_MS,
   MAX_RETRIES,

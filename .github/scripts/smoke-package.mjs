@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { smokeTransfers } from './smoke-transfers.mjs';
 
 if (process.argv.length !== 3 || !process.argv[2]) {
   throw new Error('Usage: node smoke-package.mjs <path-to-packaged-executable>');
@@ -19,10 +20,14 @@ for (const key of Object.keys(env)) {
 }
 if (process.platform === 'win32') env.USERPROFILE = home;
 
+const rz = process.env.HARBOR_LRZ;
+const sz = process.env.HARBOR_LSZ;
+assert.equal(Boolean(rz), Boolean(sz), 'Provide both lrzsz test binaries or neither');
 const child = spawn(executable, [
   `--user-data-dir=${profile}`,
   '--remote-debugging-address=127.0.0.1',
   '--remote-debugging-port=0',
+  ...(rz ? ['--inspect=127.0.0.1:0'] : []),
   '--disable-gpu',
 ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 let log = '';
@@ -168,6 +173,13 @@ try {
   `));
   assert.deepEqual(runtimeErrors, []);
   console.log(`Packaged ${process.platform}/${process.arch}: renderer, New Session, OneKeys Manager, Screen Lock, and local PTY passed.`);
+  if (rz) {
+    await smokeTransfers({
+      rz, sz, scratch, cdp, evaluate, waitFor,
+      inspector: () => log.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/)?.[1],
+    });
+    assert.deepEqual(runtimeErrors, []);
+  }
 } catch (err) {
   if (log) console.error(log);
   console.error(`Isolated smoke profile: ${scratch}`);

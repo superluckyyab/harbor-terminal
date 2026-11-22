@@ -8,7 +8,9 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   and a status strip
 - Multiple terminal tabs (create, switch, close) plus a two-column split view
 - Local interactive shell (system default shell per platform)
-- Standard SSH via the operating system's own OpenSSH client
+- SSH via a built-in SSH2 client (agent, key files, password and
+  keyboard-interactive auth; its own host-key trust prompt/store) — the
+  default for new profiles — or the operating system's own OpenSSH client
 - Interactive SFTP shell via the system's own `sftp` client (`ls`, `get`,
   `put`, etc. — a command-line client, not a GUI file browser)
 - Raw TCP sockets and Telnet (with real RFC 854 negotiation: ECHO/SGA,
@@ -40,12 +42,15 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   symlinks are refused, no rename/move, no recursion, files are never
   opened or launched
 - Remote SFTP Filer: graphical browse/download/upload bound to a live SSH
-  or SFTP tab, via the OpenSSH `sftp` subsystem (`ssh -s sftp`, binary
-  stdio, SFTP v3). Uses existing agent/keys/known_hosts in BatchMode — no
-  prompts, nothing stored, and it can only connect to the session the user
-  already opened. Listings capped at 500 entries, files at 64 MiB; upload
-  is create-exclusive and download is write-exclusive (nothing
-  overwrites); remote entries of kind `link` are refused. Current-directory
+  or SFTP tab. The built-in SSH client reuses the authenticated connection;
+  System OpenSSH uses a separate `ssh -s sftp` channel in BatchMode with
+  the configured keys or agent. Drop files into the Remote Filer or onto
+  an SSH pane to upload to its matching Filer directory (or SFTP home
+  when no matching Filer is connected) after a native confirmation —
+  up to 32 regular files ≤ 64 MiB each, 1 GiB total; nothing overwrites.
+  Listings capped at 500 entries, files at 64 MiB; upload
+  is create-exclusive and download is write-exclusive; remote entries of
+  kind `link` are refused. Current-directory
   CRUD: new folder, touch (create-exclusive empty file), standard v3
   rename (never overwrites an existing target), and remove/rmdir of a
   single file or empty folder — always after an explicit native
@@ -132,9 +137,16 @@ This is **not** a WindTerm clone and does not claim parity. Notable gaps:
 - No jump-hosts/ProxyJump UI, agent-forwarding controls, or SSH key
   management — all binds are loopback-local and bypass `ssh_config`
 - No tmux/screen integration, no session restore
-- Modem transfer (Tool → Modem Transfer…): X/Y/ZMODEM, one file ≤ 8 MiB,
-  explicit start only, over local/SSH/tmux PTY (macOS/Linux), raw TCP, or
-  8-bit serial without XON/XOFF — not Telnet/ConPTY; no Kermit
+- Modem transfer (Tool → Modem Transfer…): X/Y/ZMODEM, explicit start,
+  one file ≤ 8 MiB over local/SSH/tmux PTY (macOS/Linux), raw TCP, or
+  8-bit serial without XON/XOFF — not Telnet/ConPTY; no Kermit.
+  On SSH, a remote `rz`/`sz` is detected automatically and shown as a
+  transfer bar — no command is ever typed. For `rz`/`lrz`, choose files or
+  drop them onto that pane; for `sz`/`lsz`, choose a receive folder.
+  Batches support 1–32 files, ≤ 64 MiB total, and safe ASCII names.
+  Downloads never overwrite; uploads follow the remote receiver's policy.
+  Resume is not supported. Windows ConPTY (System SSH) cannot carry
+  ZMODEM — the built-in client can
 - No themes beyond the built-in dark palette, no font/ligature settings,
   no snippets, no synchronize-input, no SSH GUI config dialogs
 - Raw TCP/Telnet are byte terminals, not binary file-transfer tools
@@ -155,13 +167,17 @@ This is **not** a WindTerm clone and does not claim parity. Notable gaps:
   names or IP literals only (flag injection, whitespace, shell metacharacters
   and IPv6 zone IDs rejected), usernames match
   `[A-Za-z0-9_][A-Za-z0-9_.-]*`, ports are decimal 1–65535.
-- SSH is spawned as `ssh -p <port> [-l <user>] -- <host>` and SFTP as
+- The System client spawns `ssh -p <port> [-l <user>] -- <host>` and
   `sftp -P <port> -- [user@]host` (IPv6 bracketed) — argument arrays,
-  never shell strings — using the system clients (`/usr/bin/ssh`,
+  never shell strings — from the OS clients (`/usr/bin/ssh`,
   `/usr/bin/sftp` on macOS; `%SystemRoot%\System32\OpenSSH\` on Windows;
   a clear error is shown when the optional OpenSSH Client feature is not
-  installed). No credentials are stored and no host-key verification is
-  overridden.
+  installed). The Built-in client uses the bundled `ssh2` library instead:
+  one authenticated connection carries the shell, SFTP, SCP and ZMODEM,
+  and host keys are verified against Harbor's own SHA-256 trust store with
+  an explicit trust prompt on first connect — `known_hosts` and
+  `ssh_config` are not consulted. No credentials are stored either way;
+  password/passphrase buffers are wiped after each attempt.
 - TCP and Telnet use direct sockets with strict host/port validation and a
   ~10s connect timeout; Telnet implements incremental RFC 854 parsing in
   `telnet.cjs`. Both display a plaintext warning before connecting.
