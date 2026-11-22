@@ -23,9 +23,12 @@ const OPT_SGA = 3;
 const OPT_TTYPE = 24;
 const OPT_NAWS = 31;
 
+const { validateTerminalType, DEFAULT_TERMINAL_TYPE } = require('./terminal-settings.cjs');
+
 const TTYPE_SEND = 1;
 const TTYPE_IS = 0;
-const TERMINAL_TYPE = 'xterm-256color';
+// Back-compat export; instances use their own validated terminalType.
+const TERMINAL_TYPE = DEFAULT_TERMINAL_TYPE;
 
 const SUPPORTED_REMOTE = new Set([OPT_ECHO, OPT_SGA]); // server WILL -> we DO
 const SUPPORTED_LOCAL = new Set([OPT_NAWS, OPT_TTYPE, OPT_SGA]); // server DO -> we WILL
@@ -40,7 +43,10 @@ const ST_SB_IAC = 4;
 const ST_SB_DISCARD = 5; // oversized SB: swallow until IAC SE
 
 class TelnetProtocol {
-  constructor() {
+  constructor({ terminalType } = {}) {
+    // Validated by the shared helper — an invalid TTYPE string throws.
+    this.terminalType = terminalType === undefined || terminalType === null
+      ? DEFAULT_TERMINAL_TYPE : validateTerminalType(terminalType);
     this.state = ST_DATA;
     this.verb = 0;
     this.sbOption = -1;
@@ -72,11 +78,12 @@ class TelnetProtocol {
     return Buffer.from(bytes);
   }
 
-  // Outbound (terminal -> remote): UTF-8 bytes pass through unchanged,
-  // a lone CR becomes CRLF (existing CRLF untouched), every literal 0xff
-  // byte is doubled per RFC 854.
+  // Outbound (terminal -> remote): accepts a Buffer (already charset-
+  // encoded by the caller) or a string (encoded as UTF-8 here). A lone CR
+  // becomes CRLF (existing CRLF untouched), every literal 0xff byte is
+  // doubled per RFC 854.
   encodeOutbound(text) {
-    const input = Buffer.from(text, 'utf8');
+    const input = Buffer.isBuffer(text) ? text : Buffer.from(text, 'utf8');
     const out = [];
     for (let i = 0; i < input.length; i += 1) {
       const byte = input[i];
@@ -142,7 +149,7 @@ class TelnetProtocol {
       this.sbBuf[0] === TTYPE_SEND
     ) {
       reply.push(IAC, SB, OPT_TTYPE, TTYPE_IS);
-      for (const c of TERMINAL_TYPE) reply.push(c.charCodeAt(0));
+      for (const c of this.terminalType) reply.push(c.charCodeAt(0));
       reply.push(IAC, SE);
     }
     // All other subnegotiation payloads are consumed and suppressed.

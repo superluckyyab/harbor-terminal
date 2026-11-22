@@ -1,6 +1,6 @@
 {
   "name": "harbor-terminal",
-  "version": "0.4.0",
+  "version": "0.5.0-dev.1",
   "private": true,
   "description": "Independent tabbed local/SSH terminal for macOS and Windows. Not a fork or repackaging of any existing terminal project.",
   "main": "main.cjs",
@@ -14,15 +14,17 @@
   },
   "dependencies": {
     "@lydell/node-pty": "1.1.0",
-    "serialport": "13.0.0"
+    "iconv-lite": "0.7.2",
+    "serialport": "13.0.0",
+    "zmodem2": "1.4.1"
   },
   "devDependencies": {
     "@xterm/addon-fit": "0.11.0",
+    "@xterm/addon-search": "0.16.0",
     "@xterm/xterm": "6.0.0",
     "electron": "45.4.1",
     "electron-builder": "26.18.0",
-    "esbuild": "0.28.2",
-    "@xterm/addon-search": "0.16.0"
+    "esbuild": "0.28.2"
   },
   "build": {
     "appId": "dev.harborterminal.app",
@@ -37,11 +39,20 @@
       "main.cjs",
       "preload.cjs",
       "session-options.cjs",
+      "sftp-client.cjs",
+      "scp-client.cjs",
       "local-filer.cjs",
+      "session-log.cjs",
       "transport.cjs",
       "telnet.cjs",
+      "terminal-settings.cjs",
+      "terminal-codec.cjs",
+      "modem.cjs",
+      "screen-lock.cjs",
+      "online-search.cjs",
       "renderer/**",
-      "package.json"
+      "package.json",
+      "docs/**"
     ],
     "mac": {
       "target": [

@@ -63,3 +63,48 @@ test('resolveSession dispatches tunnel requests', () => {
   assert.equal(d.kind, 'tunnel');
   assert.ok(Array.isArray(d.args));
 });
+
+
+test('tunnel remote mode uses -R with server-side bind and client-side target', () => {
+  const d = resolveTunnel({ ...BASE, mode: 'remote', user: 'ops' }, 'darwin');
+  assert.equal(d.kind, 'tunnel');
+  assert.deepEqual(d.args, [
+    '-F', 'none', '-N',
+    '-o', 'ExitOnForwardFailure=yes',
+    '-o', 'GatewayPorts=no',
+    '-p', '22',
+    '-l', 'ops',
+    '-R', '127.0.0.1:8080:db.internal:5432',
+    '--', 'gw.example.com',
+  ]);
+});
+
+test('tunnel remote mode brackets IPv6 target', () => {
+  const d = resolveTunnel({ ...BASE, mode: 'remote', remoteHost: '2001:db8::10' }, 'darwin');
+  assert.ok(d.args.includes('127.0.0.1:8080:[2001:db8::10]:5432'));
+});
+
+test('tunnel dynamic mode is -D SOCKS with no destination fields', () => {
+  const d = resolveTunnel({ ...BASE, mode: 'dynamic' }, 'darwin');
+  assert.deepEqual(d.args, [
+    '-F', 'none', '-N',
+    '-o', 'ExitOnForwardFailure=yes',
+    '-o', 'GatewayPorts=no',
+    '-p', '22',
+    '-D', '127.0.0.1:8080',
+    '--', 'gw.example.com',
+  ]);
+  assert.match(d.label, /SOCKS/);
+});
+
+test('tunnel: unknown mode rejected; remote/dynamic still validate bind port', () => {
+  assert.throws(() => resolveTunnel({ ...BASE, mode: 'sock4' }), /Unknown tunnel mode/);
+  assert.throws(() => resolveTunnel({ ...BASE, mode: '-oBad' }), /Unknown tunnel mode/);
+  for (const p of ['0', '65536', 'x']) {
+    assert.throws(() => resolveTunnel({ ...BASE, mode: 'remote', localPort: p }), /port/i);
+    assert.throws(() => resolveTunnel({ ...BASE, mode: 'dynamic', localPort: p }), /port/i);
+  }
+  // remote mode still requires its (client-side) target
+  assert.throws(() => resolveTunnel({ ...BASE, mode: 'remote', remoteHost: '' }), /Invalid host/);
+  assert.throws(() => resolveTunnel({ ...BASE, mode: 'remote', remotePort: '' }), /port/i);
+});

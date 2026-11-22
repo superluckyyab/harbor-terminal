@@ -1,0 +1,182 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtemp, mkdir, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+if (process.argv.length !== 3 || !process.argv[2]) {
+  throw new Error('Usage: node smoke-package.mjs <path-to-packaged-executable>');
+}
+const executable = path.resolve(process.argv[2]);
+const scratch = await mkdtemp(path.join(tmpdir(), 'harbor-package-test-'));
+const profile = path.join(scratch, 'profile');
+const home = path.join(scratch, 'home');
+await mkdir(home);
+const env = { ...process.env, HOME: home, ZDOTDIR: home };
+for (const key of Object.keys(env)) {
+  if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') delete env[key];
+}
+if (process.platform === 'win32') env.USERPROFILE = home;
+
+const child = spawn(executable, [
+  `--user-data-dir=${profile}`,
+  '--remote-debugging-address=127.0.0.1',
+  '--remote-debugging-port=0',
+  '--disable-gpu',
+], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+let log = '';
+let exit;
+for (const stream of [child.stdout, child.stderr]) {
+  stream.setEncoding('utf8').on('data', (text) => { log = (log + text).slice(-16000); });
+}
+const stopped = new Promise((resolve) => {
+  child.once('error', (err) => { exit = err.message; resolve(); });
+  child.once('exit', (code, signal) => { exit = `code ${code}, signal ${signal}`; resolve(); });
+});
+
+async function waitFor(description, read, ms = 20000) {
+  const end = Date.now() + ms;
+  for (; Date.now() < end; await sleep(100)) {
+    if (exit !== undefined) throw new Error(`App stopped before ${description}: ${exit}`);
+    const value = await read();
+    if (value) return value;
+  }
+  throw new Error(`Timed out waiting for ${description}`);
+}
+
+const pending = new Map();
+const runtimeErrors = [];
+let ws;
+let nextCall = 0;
+
+function cdp(method, params = {}) {
+  const id = ++nextCall;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`No CDP reply: ${method}`));
+    }, 5000);
+    pending.set(id, (message) => {
+      clearTimeout(timer);
+      if (message.error) reject(new Error(`${method}: ${message.error.message}`));
+      else resolve(message.result);
+    });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+}
+
+async function evaluate(expression) {
+  const reply = await cdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+  if (reply.exceptionDetails) {
+    throw new Error(reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text);
+  }
+  return reply.result.value;
+}
+
+try {
+  const port = await waitFor('loopback CDP port', async () => {
+    try {
+      const contents = await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8');
+      const number = Number(contents.split(/\r?\n/, 1)[0]);
+      return Number.isInteger(number) && number > 0 && number <= 65535 ? number : null;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      return null;
+    }
+  });
+  const url = await waitFor('packaged index.html', async () => {
+    let pages;
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2000) });
+      if (!response.ok) return null;
+      pages = await response.json();
+    } catch { return null; }
+    const page = pages.find((item) => item.type === 'page' && /\/app\.asar\/renderer\/index\.html$/.test(item.url));
+    if (!page) return null;
+    const endpoint = new URL(page.webSocketDebuggerUrl);
+    assert.equal(endpoint.origin, `ws://127.0.0.1:${port}`);
+    return endpoint;
+  });
+
+  ws = new WebSocket(url);
+  ws.addEventListener('message', ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.id) {
+      const receive = pending.get(message.id);
+      pending.delete(message.id);
+      receive?.(message);
+    }
+    if (message.method === 'Runtime.exceptionThrown') {
+      runtimeErrors.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
+    }
+  });
+  await waitFor('CDP connection', () => {
+    if (ws.readyState === WebSocket.CLOSED) throw new Error('CDP connection closed');
+    return ws.readyState === WebSocket.OPEN;
+  }, 5000);
+  await cdp('Runtime.enable');
+  await waitFor('interactive packaged workbench', () => evaluate(`
+    Boolean(document.querySelector('.menu-label') &&
+      document.querySelector('#bottom-area .pane.active .xterm-rows')?.textContent.trim())
+  `));
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('dialog')].filter(d => d.getClientRects().length).map(d => d.id)`), []);
+  assert.equal(await evaluate(`(async () => {
+    document.getElementById('btn-new-tab').click();
+    const form = document.getElementById('modal-overlay');
+    const open = form.open;
+    document.getElementById('btn-modal-cancel').click();
+    return open && !form.open;
+  })()`), true, 'New Session opens and cancels in the package');
+  assert.equal(await evaluate(`(async () => {
+    const $ = (id) => document.getElementById(id);
+    $('btn-new-tab').click();
+    $('btn-onekey-manager').click();
+    const mgr = $('onekey-manager');
+    const pages = [...mgr.querySelectorAll('[data-okm]')].map((n) => n.textContent.trim());
+    const open = mgr.open;
+    $('okm-cancel').click();
+    $('btn-modal-cancel').click();
+    return open && pages.includes('SSH') && pages.includes('Account')
+      && pages.includes('Sessions') && !mgr.open && !$('modal-overlay').open;
+  })()`), true, 'OneKeys Manager and connection form open/cancel');
+  assert.equal(await evaluate(`(async () => {
+    const $ = (id) => document.getElementById(id);
+    const state = await window.harbor.lockState();
+    $('st-lock').click();
+    const open = $('screen-lock').open;
+    $('lock-opt-cancel').click();
+    return state.configured === false && state.locked === false
+      && open && !$('screen-lock').open;
+  })()`), true, 'Screen Lock options open/cancel on a fresh profile');
+
+  const command = process.platform === 'win32'
+    ? "Write-Output ('__harbor_' + 'packaged_ok__')"
+    : "printf '%s%s\\n' '__harbor_' 'packaged_ok__'";
+  await evaluate(`document.querySelector('#bottom-area .pane.active .xterm textarea').focus()`);
+  for (const key of command) {
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key, text: key });
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key });
+  }
+  await cdp('Input.dispatchKeyEvent', {
+    type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
+  });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
+  await waitFor('output from the packaged local PTY', () => evaluate(`
+    [...document.querySelectorAll('#bottom-area .pane.active .xterm-rows > div')]
+      .some(row => row.textContent.trim() === '__harbor_packaged_ok__')
+  `));
+  assert.deepEqual(runtimeErrors, []);
+  console.log(`Packaged ${process.platform}/${process.arch}: renderer, New Session, OneKeys Manager, Screen Lock, and local PTY passed.`);
+} catch (err) {
+  if (log) console.error(log);
+  console.error(`Isolated smoke profile: ${scratch}`);
+  throw err;
+} finally {
+  ws?.close();
+  if (exit === undefined) {
+    child.kill();
+    await Promise.race([stopped, sleep(3000, undefined, { ref: false })]);
+    if (exit === undefined) child.kill('SIGKILL');
+  }
+}

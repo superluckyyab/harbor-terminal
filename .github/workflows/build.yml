@@ -2,9 +2,14 @@ name: build
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish the verified ZIPs to GitHub Releases
+        type: boolean
+        default: true
 
 concurrency:
-  group: harbor-release
+  group: ${{ inputs.publish_release && 'harbor-release' || format('harbor-validation-{0}', github.ref) }}
   cancel-in-progress: false
 
 permissions:
@@ -20,18 +25,26 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Validate release ref and package version
+      - name: Validate build ref and package version
         id: version
+        env:
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
-            echo "Refusing release from ref $GITHUB_REF (expected refs/heads/main)." >&2
+          VERSION="$(node -p "require('./package.json').version")"
+          if ! grep -Eq '^([0-9]+\.){2}[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$' <<< "$VERSION"; then
+            echo "Invalid version for packaging: $VERSION" >&2
             exit 1
           fi
-          VERSION="$(node -p "require('./package.json').version")"
-          if ! grep -Eq '^([0-9]+\.){2}[0-9]+$' <<< "$VERSION"; then
-            echo "Invalid version for release: $VERSION" >&2
-            exit 1
+          if [ "$PUBLISH_RELEASE" = true ]; then
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "Refusing release from ref $GITHUB_REF (expected refs/heads/main)." >&2
+              exit 1
+            fi
+            if ! grep -Eq '^([0-9]+\.){2}[0-9]+$' <<< "$VERSION"; then
+              echo "Invalid version for release: $VERSION" >&2
+              exit 1
+            fi
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
@@ -65,6 +78,32 @@ jobs:
         run: npx electron-builder --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Smoke-test extracted macOS ZIP
+        if: runner.os == 'macOS'
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          archive="dist/Harbor-Terminal-$VERSION-macos-arm64.zip"
+          extracted="$(mktemp -d "$RUNNER_TEMP/harbor-smoke.XXXXXX")"
+          unzip -tq "$archive"
+          ditto -x -k "$archive" "$extracted"
+          executable="$extracted/Harbor Terminal.app/Contents/MacOS/Harbor Terminal"
+          lipo -verify_arch arm64 "$executable"
+          node .github/scripts/smoke-package.mjs "$executable"
+          shasum -a 256 "$archive"
+      - name: Smoke-test extracted Windows ZIP
+        if: runner.os == 'Windows'
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          $archive = "dist/Harbor-Terminal-$env:VERSION-windows-x64.zip"
+          $extracted = Join-Path $env:RUNNER_TEMP ("harbor-smoke-" + [guid]::NewGuid())
+          Expand-Archive -LiteralPath $archive -DestinationPath $extracted
+          $exe = Join-Path $extracted "Harbor Terminal.exe"
+          node .github/scripts/smoke-package.mjs "$exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash -LiteralPath $archive -Algorithm SHA256
       # actions/upload-artifact v7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -73,6 +112,7 @@ jobs:
           if-no-files-found: error
 
   release:
+    if: ${{ inputs.publish_release }}
     needs: [preflight, package]
     runs-on: ubuntu-latest
     permissions:

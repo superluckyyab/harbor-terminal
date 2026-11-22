@@ -10,6 +10,7 @@ const {
   validatePort,
   validateUsername,
   isValidHost,
+  defaultEnv,
 } = require('../session-options.cjs');
 
 test('local shell resolves to an absolute executable on macOS', () => {
@@ -134,6 +135,23 @@ test('sftp argv: user and explicit port, IPv4', () => {
   assert.deepEqual(d.args, ['-P', '2222', '--', 'alice@10.0.0.5']);
 });
 
+test('ssh and sftp descriptors expose ssh executable in remote metadata', () => {
+  const s = resolveSession({ type: 'ssh', host: 'example.com' }, 'darwin');
+  assert.equal(s.executable, '/usr/bin/ssh');
+  assert.equal(s.remote.executable, '/usr/bin/ssh');
+  assert.deepEqual(
+    { host: s.remote.host, user: s.remote.user, port: s.remote.port },
+    { host: 'example.com', user: null, port: 22 });
+  const f = resolveSftp({ host: '10.0.0.5', user: 'alice', port: '2222' }, 'darwin');
+  // The interactive tab is the sftp CLI, but the remote filer always spawns
+  // the subsystem through ssh -s.
+  assert.equal(f.executable, '/usr/bin/sftp');
+  assert.equal(f.remote.executable, '/usr/bin/ssh');
+  assert.deepEqual(
+    { host: f.remote.host, user: f.remote.user, port: f.remote.port },
+    { host: '10.0.0.5', user: 'alice', port: 2222 });
+});
+
 test('sftp argv: IPv6 host is bracketed for colon parsing', () => {
   const d = resolveSftp({ host: 'fe80::1' }, 'darwin');
   assert.deepEqual(d.args, ['-P', '22', '--', '[fe80::1]']);
@@ -192,4 +210,198 @@ test('serial descriptor validates path and baud', () => {
   assert.throws(() => resolveSerial({ path: '\\\\.\\COM1' }, 'win32'));
   assert.equal(resolveSerial({ path: '/dev/cu.x' }, 'darwin').baudRate, 9600);
   assert.throws(() => resolveSerial({ path: '/dev/cu.x', baudRate: '12345' }, 'darwin'));
+});
+
+test('ssh ProxyJump inserts exact -J spec before --', () => {
+  const d = resolveSsh({ host: 'target.internal', user: 'me', port: '22',
+    jumpHost: 'bastion.example.com', jumpUser: 'ops', jumpPort: '2222' }, 'darwin');
+  assert.deepEqual(d.args, [
+    '-p', '22', '-l', 'me',
+    '-J', 'ops@bastion.example.com:2222',
+    '--', 'target.internal',
+  ]);
+  assert.deepEqual(d.remote.jump, { host: 'bastion.example.com', user: 'ops', port: 2222 });
+});
+
+test('ssh jump defaults port 22, optional user; IPv6 jump host bracketed', () => {
+  const d = resolveSsh({ host: 't', jumpHost: '2001:db8::99' }, 'darwin');
+  assert.ok(d.args.includes('-J'));
+  assert.ok(d.args.includes('[2001:db8::99]:22'));
+  assert.deepEqual(d.remote.jump, { host: '2001:db8::99', user: null, port: 22 });
+});
+
+test('ssh no-jump argv is byte-identical to legacy', () => {
+  const d = resolveSsh({ host: 'h', user: 'u', port: '2200' }, 'darwin');
+  assert.deepEqual(d.args, ['-p', '2200', '-l', 'u', '--', 'h']);
+  assert.equal(d.remote.jump, null);
+});
+
+test('ssh jump user/port without jump host rejected; jump input validated', () => {
+  assert.throws(() => resolveSsh({ host: 'h', jumpUser: 'u' }, 'darwin'), /jump host/i);
+  assert.throws(() => resolveSsh({ host: 'h', jumpPort: '2222' }, 'darwin'), /jump host/i);
+  assert.throws(() => resolveSsh({ host: 'h', jumpHost: 'bad host' }, 'darwin'), /Invalid host/);
+  assert.throws(() => resolveSsh({ host: 'h', jumpHost: '-oBad' }, 'darwin'));
+  assert.throws(() => resolveSsh({ host: 'h', jumpHost: 'b', jumpPort: '0' }, 'darwin'), /port/i);
+  assert.throws(() => resolveSsh({ host: 'h', jumpHost: 'b', jumpUser: 'x;' }, 'darwin'), /Invalid username/);
+});
+
+test('sftp descriptor remote carries no jump (CLI-only feature)', () => {
+  const f = resolveSftp({ host: 'h' }, 'darwin');
+  assert.equal(f.remote.jump, undefined);
+});
+
+test('serial line options: defaults 8-N-1 no flow; enums normalized', () => {
+  const d = resolveSerial({ path: '/dev/cu.fake' }, 'darwin');
+  assert.deepEqual({ dataBits: d.dataBits, stopBits: d.stopBits, parity: d.parity,
+    rtscts: d.rtscts, xon: d.xon, xoff: d.xoff },
+    { dataBits: 8, stopBits: 1, parity: 'none', rtscts: false, xon: false, xoff: false });
+  const hw = resolveSerial({ path: '/dev/cu.fake', dataBits: '7', stopBits: '2', parity: 'even', flow: 'hardware' }, 'darwin');
+  assert.deepEqual({ dataBits: hw.dataBits, stopBits: hw.stopBits, parity: hw.parity,
+    rtscts: hw.rtscts, xon: hw.xon, xoff: hw.xoff },
+    { dataBits: 7, stopBits: 2, parity: 'even', rtscts: true, xon: false, xoff: false });
+  const sw = resolveSerial({ path: '/dev/cu.fake', flow: 'software' }, 'darwin');
+  assert.deepEqual({ rtscts: sw.rtscts, xon: sw.xon, xoff: sw.xoff }, { rtscts: false, xon: true, xoff: true });
+  assert.match(hw.label, /9600-7E2/);
+});
+
+test('serial rejects unsupported enums and non-portable combos', () => {
+  for (const v of ['9', 4, 'x']) assert.throws(() => resolveSerial({ path: '/dev/cu.f', dataBits: v }, 'darwin'), /data bits/i);
+  for (const v of ['1.5', 0, 'x']) assert.throws(() => resolveSerial({ path: '/dev/cu.f', stopBits: v }, 'darwin'), /stop bits/i);
+  assert.throws(() => resolveSerial({ path: '/dev/cu.f', parity: 'mark' }, 'darwin'), /parity/i);
+  assert.throws(() => resolveSerial({ path: '/dev/cu.f', parity: 'space' }, 'darwin'), /parity/i);
+  assert.throws(() => resolveSerial({ path: '/dev/cu.f', flow: 'dtc' }, 'darwin'), /flow/i);
+});
+
+
+test('serial rejects the invalid 5-data-bits + 2-stop-bits combo on all platforms', () => {
+  for (const p of ['darwin', 'win32']) {
+    assert.throws(() => resolveSerial({ path: p === 'win32' ? 'COM3' : '/dev/cu.f',
+      dataBits: '5', stopBits: '2' }, p), /5 data bits cannot be used with 2 stop bits/);
+  }
+  // 5+1 and 8+2 remain legal.
+  assert.equal(resolveSerial({ path: '/dev/cu.f', dataBits: '5', stopBits: '1' }, 'darwin').stopBits, 1);
+  assert.equal(resolveSerial({ path: '/dev/cu.f', dataBits: '8', stopBits: '2' }, 'darwin').dataBits, 8);
+});
+
+const { validateIdentityFile } = require('../session-options.cjs');
+
+test('validateIdentityFile: absolute POSIX paths pass on darwin, everything else fails', () => {
+  assert.equal(validateIdentityFile('/Users/me/.ssh/id_ed25519', 'darwin'), '/Users/me/.ssh/id_ed25519');
+  assert.equal(validateIdentityFile('/keys/with space/key.pem', 'darwin'), '/keys/with space/key.pem');
+  for (const bad of [
+    'relative/key', '~/key', 'key', '', '/path with$var', '/path%enc',
+    '/q"uote', "/q'uote", '/tick`', 'a'.repeat(1025), 'has\ttab', 'has\nnl',
+    '\\\\server\\share\\key', 42, null, {},
+  ]) {
+    assert.throws(() => validateIdentityFile(bad, 'darwin'), /Identity file/);
+  }
+});
+
+test('validateIdentityFile: windows requires drive-absolute, rejects UNC', () => {
+  assert.equal(validateIdentityFile('C:\\keys\\id_rsa', 'win32'), 'C:\\keys\\id_rsa');
+  assert.equal(validateIdentityFile('D:/keys/id_rsa', 'win32'), 'D:/keys/id_rsa');
+  for (const bad of ['\\\\srv\\s\\k', 'C:relative\\k', '/posix/path', 'C:', '1:\\k']) {
+    assert.throws(() => validateIdentityFile(bad, 'win32'), /Identity file/);
+  }
+});
+
+test('validateIdentityFile: rejects ADS/device paths, reserved chars, directories', () => {
+  for (const bad of [
+    'C:\\keys\\id:ads',          // alternate data stream colon
+    'C:\\keys\\id*.pem',         // wildcard
+    'C:\\keys\\id?.pem',
+    'C:\\keys\\NUL',             // DOS device name even when absolute
+    'D:\\keys\\COM1',
+    'C:\\keys\\dir\\',           // trailing separator = directory
+  ]) {
+    assert.throws(() => validateIdentityFile(bad, 'win32'), /Identity file/);
+  }
+  assert.throws(() => validateIdentityFile('/keys/dir/', 'darwin'), /Identity file/);
+});
+
+test('resolveSsh: identityFile adds -i + IdentitiesOnly before -- and remote marker', () => {
+  const d = resolveSsh({ host: 'h.internal', user: 'me', port: '22', identityFile: '/keys/id_ed25519' }, 'darwin');
+  assert.deepEqual(d.args, ['-p', '22', '-l', 'me', '-i', '/keys/id_ed25519', '-o', 'IdentitiesOnly=yes', '--', 'h.internal']);
+  assert.equal(d.remote.identityFile, '/keys/id_ed25519');
+  // jump stays ordered after identity
+  const j = resolveSsh({ host: 'h', identityFile: '/k', jumpHost: 'bast', jumpUser: 'b', jumpPort: '24' }, 'darwin');
+  assert.deepEqual(j.args, ['-p', '22', '-i', '/k', '-o', 'IdentitiesOnly=yes', '-J', 'b@bast:24', '--', 'h']);
+  // omitted and empty keep the default argv/remote shape
+  const none = resolveSsh({ host: 'h' }, 'darwin');
+  assert.equal('identityFile' in none.remote, false);
+  assert.deepEqual(none.args, ['-p', '22', '--', 'h']);
+  assert.throws(() => resolveSsh({ host: 'h', identityFile: 'rel/key' }, 'darwin'), /Identity file/);
+});
+
+test('resolveSession: terminal type + encoding propagate and validate', () => {
+  const d = resolveSession({ type: 'ssh', host: 'h', port: '22', terminalType: 'vt100', encoding: 'iso-8859-1' }, 'darwin');
+  assert.equal(d.terminalType, 'vt100');
+  assert.equal(d.encoding, 'iso-8859-1');
+  const t = resolveSession({ type: 'telnet', host: 'h', terminalType: 'vt220' }, 'darwin');
+  assert.equal(t.terminalType, 'vt220');
+  // legacy defaults preserved
+  const d2 = resolveSession({ type: 'ssh', host: 'h' }, 'darwin');
+  assert.equal(d2.terminalType, 'xterm-256color');
+  assert.equal(d2.encoding, 'utf8');
+  assert.equal(defaultEnv(d2.terminalType).TERM, 'xterm-256color');
+  assert.equal(defaultEnv('vt520').TERM, 'vt520');
+});
+
+test('resolveSession: unsupported terminal/encoding rejected centrally', () => {
+  assert.throws(() => resolveSession({ type: 'ssh', host: 'h', terminalType: 'ansi' }, 'darwin'), /terminal type/i);
+  assert.throws(() => resolveSession({ type: 'tcp', host: 'h', port: '9', terminalType: 'xterm' }, 'darwin'), /not meaningful/);
+  assert.throws(() => resolveSession({ type: 'serial', path: '/dev/cu.x', terminalType: 'xterm' }, 'darwin'), /not meaningful/);
+  assert.throws(() => resolveSession({ type: 'ssh', host: 'h', encoding: 'koi8-r' }, 'darwin'), /encoding/i);
+  // SFTP/tunnel stay UTF-8; ConPTY is UTF-8 only on Windows.
+  assert.throws(() => resolveSession({ type: 'sftp', host: 'h', encoding: 'gb18030' }, 'darwin'), /not supported/);
+  assert.throws(() => resolveSession({ type: 'local', encoding: 'gb18030' }, 'win32'), /not supported/);
+  // Byte transports honor the full list on every platform.
+  const tp = resolveSession({ type: 'tcp', host: 'h', port: '9', encoding: 'big5' }, 'win32');
+  assert.equal(tp.encoding, 'big5');
+  const sr = resolveSession({ type: 'serial', path: 'COM7', encoding: 'shift_jis' }, 'win32');
+  assert.equal(sr.encoding, 'shift_jis');
+});
+
+test('resolveSession: system enum validated, auto never reaches descriptor', () => {
+  const ts = require('../terminal-settings.cjs');
+  const ok = resolveSession({ type: 'tcp', host: 'h', port: '9', system: 'linux' }, 'darwin');
+  assert.equal(ok.system, 'linux');
+  const auto = resolveSession({ type: 'tcp', host: 'h', port: '9', system: 'auto' }, 'darwin');
+  assert.equal(auto.system, undefined); // 'auto' is a UI hint, not stored
+  const absent = resolveSession({ type: 'tcp', host: 'h', port: '9' }, 'darwin');
+  assert.equal(absent.system, undefined);
+  assert.throws(() => resolveSession({ type: 'tcp', host: 'h', port: '9', system: 'beos' }, 'darwin'), /system/i);
+  // effectiveSystem: auto maps local to the OS, remote stays generic.
+  assert.equal(ts.effectiveSystem('auto', 'local', 'darwin'), 'macos');
+  assert.equal(ts.effectiveSystem('auto', 'local', 'win32'), 'powershell');
+  assert.equal(ts.effectiveSystem('auto', 'ssh', 'darwin'), 'generic');
+  assert.equal(ts.effectiveSystem('auto', 'tmux', 'win32'), 'powershell');
+  assert.equal(ts.effectiveSystem('linux', 'ssh', 'darwin'), 'linux');
+  assert.equal(ts.resolveSystemChoice(''), 'auto');
+  assert.throws(() => ts.resolveSystemChoice('DOS'), /system/i);
+});
+
+// --- shell selection ---
+test('local shell choice resolves fixed macOS paths', { skip: process.platform !== 'darwin' }, () => {
+  const d = resolveSession({ type: 'local', shell: 'sh' }, 'darwin');
+  assert.equal(d.executable, '/bin/sh');
+  assert.equal(d.shell, 'sh');
+  const z = resolveSession({ type: 'local', shell: 'zsh' }, 'darwin');
+  assert.equal(z.executable, '/bin/zsh');
+});
+
+test('invalid or foreign shell choice rejected, explicit missing shell rejected', () => {
+  assert.throws(() => resolveSession({ type: 'local', shell: 'bogus' }, 'darwin'), /Invalid shell/);
+  assert.throws(() => resolveSession({ type: 'local', shell: 'powershell' }, 'darwin'), /macOS shell/);
+  assert.throws(() => resolveSession({ type: 'local', shell: 'fish' }, 'darwin'), /Invalid shell/);
+});
+
+test('shell field rejected for non-local protocols', () => {
+  assert.throws(() => resolveSession({ type: 'tcp', host: 'h', port: '22', shell: 'sh' }, 'darwin'), /local sessions/);
+  assert.throws(() => resolveSession({ type: 'ssh', host: 'h', shell: 'zsh' }, 'darwin'), /local sessions/);
+});
+
+test('auto shell keeps platform default behavior', () => {
+  const d = resolveSession({ type: 'local', shell: 'auto' }, 'darwin');
+  assert.ok(['/bin/zsh', '/bin/sh'].includes(d.executable));
 });

@@ -5,6 +5,7 @@
 // no spawning, sockets, or credential handling here.
 
 const net = require('node:net');
+const { resolveTerminalOptions, resolveSystemChoice } = require('./terminal-settings.cjs');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -106,35 +107,73 @@ function systemRoot() {
   return process.env.SystemRoot || 'C:\\Windows';
 }
 
+// Finite shell choices — fixed trusted paths only, never arbitrary binaries.
+const SHELL_CHOICES = Object.freeze(['auto', 'zsh', 'bash', 'sh', 'powershell', 'cmd']);
+const SHELL_PATHS = {
+  darwin: { zsh: '/bin/zsh', bash: '/bin/bash', sh: '/bin/sh' },
+};
+function winShellPaths(root) {
+  return {
+    powershell: {
+      exe: path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      label: 'powershell.exe',
+    },
+    cmd: { exe: path.win32.join(root, 'System32', 'cmd.exe'), label: 'cmd.exe' },
+  };
+}
+function validateShellChoice(choice) {
+  const c = (choice === undefined || choice === null || choice === '') ? 'auto' : choice;
+  if (!SHELL_CHOICES.includes(c)) {
+    throw new Error(`Invalid shell: ${JSON.stringify(choice)}`);
+  }
+  return c;
+}
+
 // Resolve the local shell descriptor for a platform ('darwin' | 'win32').
-function resolveLocalShell(platform = process.platform) {
+// `choice` selects a fixed built-in path; 'auto' keeps the platform default.
+// An explicit choice that isn't installed is rejected, not silently remapped.
+function resolveLocalShell(platform = process.platform, choice = 'auto') {
+  const c = validateShellChoice(choice);
   if (platform === 'darwin') {
-    const candidates = ['/bin/zsh', '/bin/sh'];
+    if (c !== 'auto' && !Object.hasOwn(SHELL_PATHS.darwin, c)) {
+      throw new Error(`Shell "${c}" is not a macOS shell choice`);
+    }
+    const candidates = c === 'auto'
+      ? ['/bin/zsh', '/bin/sh']
+      : [SHELL_PATHS.darwin[c]];
     for (const exe of candidates) {
       try {
         fs.accessSync(exe, fs.constants.X_OK);
-        return { kind: 'local', executable: exe, args: [], label: path.posix.basename(exe) };
+        // No argv overrides — startup scripts run as usual.
+        return { kind: 'local', executable: exe, args: [], label: path.posix.basename(exe), shell: c };
       } catch {
         /* try next */
       }
     }
-    return { kind: 'local', executable: '/bin/sh', args: [], label: 'sh' };
+    if (c !== 'auto') {
+      throw new Error(`Shell "${c}" is not installed (expected ${SHELL_PATHS.darwin[c]})`);
+    }
+    return { kind: 'local', executable: '/bin/sh', args: [], label: 'sh', shell: c };
   }
   if (platform === 'win32') {
+    if (c !== 'auto' && c !== 'powershell' && c !== 'cmd') {
+      throw new Error(`Shell "${c}" is not a Windows shell choice`);
+    }
     const root = systemRoot();
-    const candidates = [
-      { exe: path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), label: 'powershell.exe' },
-      { exe: path.win32.join(root, 'System32', 'cmd.exe'), label: 'cmd.exe' },
-    ];
-    for (const c of candidates) {
+    const wpaths = winShellPaths(root);
+    const candidates = c === 'auto' ? [wpaths.powershell, wpaths.cmd] : [wpaths[c]];
+    for (const cand of candidates) {
       try {
-        fs.accessSync(c.exe);
-        return { kind: 'local', executable: c.exe, args: [], label: c.label };
+        fs.accessSync(cand.exe);
+        return { kind: 'local', executable: cand.exe, args: [], label: cand.label, shell: c };
       } catch {
         /* try next */
       }
     }
-    return { kind: 'local', executable: candidates[1].exe, args: [], label: 'cmd.exe' };
+    if (c !== 'auto') {
+      throw new Error(`Shell "${c}" is not installed (expected ${candidates[0].exe})`);
+    }
+    return { kind: 'local', executable: winShellPaths(root).cmd.exe, args: [], label: 'cmd.exe', shell: c };
   }
   throw new Error(`Unsupported platform: ${platform}`);
 }
@@ -158,7 +197,40 @@ function resolveOpenSshExecutable(name, platform = process.platform) {
   throw new Error(`Unsupported platform: ${platform}`);
 }
 
-// Build an SSH session descriptor: ssh -p port [-l user] -- host
+// Identity file preset (OneKey SSH): a literal filesystem path passed to
+// `ssh -i`. Absolute only — POSIX `/...` on unix, drive-absolute
+// `X:\...`/`X:/...` on Windows. No UNC, tilde/percent/dollar expansion,
+// quotes, or control characters; length bounded. Spaces are legal.
+function validateIdentityFile(value, platform = process.platform) {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new Error('Identity file must be a non-empty path');
+  }
+  if (value.length > 1024) throw new Error('Identity file path is too long');
+  if (/[\x00-\x1f\x7f]/.test(value)) throw new Error('Identity file path contains control characters');
+  if (/[~%$"'`]/.test(value)) throw new Error('Identity file path contains expansion or quote characters');
+  if (platform === 'win32') {
+    if (!/^[A-Za-z]:[\\/]/.test(value)) {
+      throw new Error('Identity file must be a drive-absolute path (e.g. C:\\keys\\id_ed25519)');
+    }
+    // No ADS/device colons past the drive letter, no wildcard/reserved chars.
+    if (value.slice(2).includes(':')) throw new Error('Identity file path contains an extra colon');
+    if (/[*?"<>|]/.test(value)) throw new Error('Identity file path contains reserved characters');
+    const base = value.split(/[\\/]/).pop().replace(/\.+$/, '');
+    if (/^(con|nul|aux|prn|com[1-9]|lpt[1-9])(\..*)?$/i.test(base)) {
+      throw new Error('Identity file must not be a DOS device name');
+    }
+    if (/[\\/]$/.test(value)) throw new Error('Identity file must be a file, not a directory');
+  } else {
+    if (!value.startsWith('/')) throw new Error('Identity file must be an absolute POSIX path');
+    if (value.endsWith('/')) throw new Error('Identity file must be a file, not a directory');
+  }
+  return value;
+}
+
+// Build an SSH session descriptor:
+//   ssh -p port [-l user] [-i file -o IdentitiesOnly=yes] [-J hop] -- host
+// The optional ProxyJump hop is structured input only (never a
+// ProxyCommand string); a jump user/port without a jump host is rejected.
 function resolveSsh(options, platform = process.platform) {
   if (options === null || typeof options !== 'object' || Array.isArray(options)) {
     throw new Error('SSH target options are required');
@@ -167,15 +239,39 @@ function resolveSsh(options, platform = process.platform) {
   const user = validateUsername(options.user);
   const port = validatePort(options.port);
   const executable = resolveOpenSshExecutable('ssh', platform);
+  const identity = options.identityFile !== undefined && options.identityFile !== null
+    && options.identityFile !== ''
+    ? validateIdentityFile(options.identityFile, platform) : null;
   const args = ['-p', String(port)];
   if (user !== null) args.push('-l', user);
+  if (identity !== null) args.push('-i', identity, '-o', 'IdentitiesOnly=yes');
+  let jump = null;
+  const hasJumpBits = options.jumpPort || options.jumpUser;
+  if (options.jumpHost !== undefined && options.jumpHost !== null && options.jumpHost !== '') {
+    const jHost = validateHost(options.jumpHost);
+    const jPort = validatePort(options.jumpPort);
+    const jUser = validateUsername(options.jumpUser);
+    const jHostPart = net.isIP(jHost) === 6 ? `[${jHost}]` : jHost;
+    args.push('-J', `${jUser ? `${jUser}@` : ''}${jHostPart}:${jPort}`);
+    jump = { host: jHost, user: jUser, port: jPort };
+  } else if (hasJumpBits) {
+    throw new Error('Jump user/port require a jump host');
+  }
   args.push('--', host);
-  return {
+  const result = {
     kind: 'ssh',
     executable,
     args,
     label: user ? `${user}@${host}` : host,
+    // Normalized remote info for the remote filer IPC; only present on
+    // validated ssh/sftp descriptors so the filer can never pick its own
+    // host. `jump` lets the SFTP subsystem follow the same ProxyJump.
+    remote: { host, user, port, executable, jump },
   };
+  // Only present when a validated identity path was supplied — shared argv
+  // (SFTP subsystem, SCP) then carries the same `-i` for this SSH tab.
+  if (identity !== null) result.remote.identityFile = identity;
+  return result;
 }
 
 // Build an SFTP descriptor: sftp -P port -- [user@]host
@@ -196,6 +292,9 @@ function resolveSftp(options, platform = process.platform) {
     args: ['-P', String(port), '--', target],
     label: `sftp ${target}`,
     hint: 'SFTP shell: use ls, cd, get, put, etc. (interactive sftp client).',
+    // The remote filer spawns the sftp *subsystem* through `ssh -s`, so its
+    // normalized remote info always carries the ssh executable, not sftp.
+    remote: { host, user, port, executable: resolveOpenSshExecutable('ssh', platform) },
   };
 }
 
@@ -218,25 +317,31 @@ function resolveTelnet(options) {
   return { kind: 'telnet', host, port, label: `telnet://${host}:${port}`, plaintext: true };
 }
 
-// SSH local port forward: a PTY-backed `ssh -N -L` process so password, key
+// SSH port forward: a PTY-backed `ssh -N -L|-R|-D` process so password, key
 // passphrase, and host-authenticity prompts appear in the terminal.
-//   ssh -F none -N -o ExitOnForwardFailure=yes -o GatewayPorts=no \
-//       -p <port> [-l <user>] -L 127.0.0.1:<localPort>:<rhost>:<rport> -- <host>
-// -F none bypasses user/system ssh_config (no extra forwards, binds, or
-// proxies leak in); the local bind is fixed to 127.0.0.1; remote target host
-// validation rejects option-shaped input; IPv6 literals are bracketed.
+//   local:   -L 127.0.0.1:<bindPort>:<rhost>:<rport>   (client-side bind)
+//   remote:  -R 127.0.0.1:<bindPort>:<thost>:<tport>   (server-side bind;
+//            sshd GatewayPorts policy decides the real bind address — the
+//            127.0.0.1 request is a hint, only use trusted servers)
+//   dynamic: -D 127.0.0.1:<bindPort>                   (local SOCKS proxy)
+// -F none bypasses user/system ssh_config; binds are fixed to 127.0.0.1 on
+// whichever side listens; IPv6 literals are bracketed; unknown modes are
+// rejected outright.
+const TUNNEL_MODES = new Set(['local', 'remote', 'dynamic']);
 function resolveTunnel(options, platform = process.platform) {
   if (options === null || typeof options !== 'object' || Array.isArray(options)) {
     throw new Error('Tunnel options are required');
+  }
+  const mode = options.mode === undefined || options.mode === null || options.mode === ''
+    ? 'local' : options.mode;
+  if (!TUNNEL_MODES.has(mode)) {
+    throw new Error(`Unknown tunnel mode: ${JSON.stringify(options.mode)}`);
   }
   const host = validateHost(options.host);
   const user = validateUsername(options.user);
   const port = validatePort(options.port);
   const localPort = validateTcpPort(options.localPort);
-  const remoteHost = validateHost(options.remoteHost);
-  const remotePort = validateTcpPort(options.remotePort);
   const executable = resolveOpenSshExecutable('ssh', platform);
-  const fwdHost = net.isIP(remoteHost) === 6 ? `[${remoteHost}]` : remoteHost;
   const args = [
     '-F', 'none',
     '-N',
@@ -245,53 +350,155 @@ function resolveTunnel(options, platform = process.platform) {
     '-p', String(port),
   ];
   if (user !== null) args.push('-l', user);
-  args.push('-L', `127.0.0.1:${localPort}:${fwdHost}:${remotePort}`, '--', host);
-  return {
-    kind: 'tunnel',
-    executable,
-    args,
-    label: `127.0.0.1:${localPort} → ${fwdHost}:${remotePort} via ${user ? `${user}@` : ''}${host}`,
-  };
+  const via = ` via ${user ? `${user}@` : ''}${host}`;
+  let label;
+  if (mode === 'dynamic') {
+    args.push('-D', `127.0.0.1:${localPort}`);
+    label = `SOCKS 127.0.0.1:${localPort}${via}`;
+  } else {
+    const remoteHost = validateHost(options.remoteHost);
+    const remotePort = validateTcpPort(options.remotePort);
+    const fwdHost = net.isIP(remoteHost) === 6 ? `[${remoteHost}]` : remoteHost;
+    if (mode === 'local') {
+      args.push('-L', `127.0.0.1:${localPort}:${fwdHost}:${remotePort}`);
+      label = `127.0.0.1:${localPort} → ${fwdHost}:${remotePort}${via}`;
+    } else {
+      // localPort is the *server-side* bind port; the target is reached
+      // from this client back through the sshd.
+      args.push('-R', `127.0.0.1:${localPort}:${fwdHost}:${remotePort}`);
+      label = `server 127.0.0.1:${localPort} ← ${fwdHost}:${remotePort}${via}`;
+    }
+  }
+  args.push('--', host);
+  return { kind: 'tunnel', executable, args, label };
+}
+
+// tmux client attach — macOS only. The renderer supplies a session name and
+// an action enum only; the executable comes from fixed trusted paths, and
+// the argv array is built here so no flags, sockets, or shell commands can
+// ever be injected.
+const TMUX_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/;
+const TMUX_ACTIONS = new Set(['attach', 'create-or-attach']);
+const TMUX_CANDIDATES = [
+  '/opt/homebrew/bin/tmux',
+  '/usr/local/bin/tmux',
+  '/usr/bin/tmux',
+];
+function resolveTmux(options, platform = process.platform, candidates = TMUX_CANDIDATES) {
+  if (platform !== 'darwin') {
+    throw new Error('tmux sessions are supported on macOS only');
+  }
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new Error('tmux options are required');
+  }
+  const name = options.tmuxName;
+  if (typeof name !== 'string' || !TMUX_NAME_RE.test(name)) {
+    throw new Error(`Invalid tmux session name: ${JSON.stringify(name)}`);
+  }
+  const action = options.tmuxAction === undefined || options.tmuxAction === null || options.tmuxAction === ''
+    ? 'attach' : options.tmuxAction;
+  if (!TMUX_ACTIONS.has(action)) {
+    throw new Error(`Unknown tmux action: ${JSON.stringify(options.tmuxAction)}`);
+  }
+  let executable = null;
+  for (const c of candidates) {
+    try {
+      fs.accessSync(c, fs.constants.X_OK);
+      executable = c;
+      break;
+    } catch { /* next candidate */ }
+  }
+  if (!executable) {
+    throw new Error('tmux not found — install tmux (e.g. via Homebrew) to use tmux sessions');
+  }
+  // '=' selects the session name exactly (no prefix/collision matching);
+  // no -d, no server or session management flags.
+  const args = action === 'attach'
+    ? ['attach-session', '-t', `=${name}`]
+    : ['new-session', '-A', '-s', name];
+  return { kind: 'tmux', executable, args, label: `tmux ${name}` };
 }
 
 // Serial descriptor; path must still be re-checked against live enumeration
-// by the caller before opening.
+// by the caller before opening. Line settings are enum-validated against
+// exactly what serialport's OpenOptions support cross-platform:
+// dataBits 5-8, stopBits 1 or 2 (1.5 is not portable), parity none/even/odd,
+// flow none | hardware (rtscts) | software (xon/xoff). 8-N-1/no flow default.
+const SERIAL_DATA_BITS = new Set([5, 6, 7, 8]);
+const SERIAL_STOP_BITS = new Set([1, 2]);
+const SERIAL_PARITIES = new Set(['none', 'even', 'odd']);
+const SERIAL_FLOWS = new Set(['none', 'hardware', 'software']);
+
+function enumOpt(v, set, what, def) {
+  if (v === undefined || v === null || v === '') return def;
+  const n = typeof v === 'string' && /^[0-9]+$/.test(v) ? Number(v) : v;
+  if (!set.has(n)) throw new Error(`Invalid ${what}: ${JSON.stringify(v)}`);
+  return n;
+}
+
 function resolveSerial(options, platform = process.platform) {
   if (options === null || typeof options !== 'object' || Array.isArray(options)) {
     throw new Error('Serial options are required');
   }
   const device = validateSerialPath(options.path, platform);
   const baudRate = validateBaudRate(options.baudRate);
+  const dataBits = enumOpt(options.dataBits, SERIAL_DATA_BITS, 'data bits', 8);
+  const stopBits = enumOpt(options.stopBits, SERIAL_STOP_BITS, 'stop bits', 1);
+  const parity = enumOpt(options.parity, SERIAL_PARITIES, 'parity', 'none');
+  const flow = enumOpt(options.flow, SERIAL_FLOWS, 'flow control', 'none');
+  // Windows DCB rule: 5 data bits cannot pair with 2 stop bits — rejected
+  // consistently on every platform rather than only on win32.
+  if (dataBits === 5 && stopBits === 2) {
+    throw new Error('5 data bits cannot be used with 2 stop bits');
+  }
   return {
     kind: 'serial',
     path: device,
     baudRate,
-    dataBits: 8,
-    stopBits: 1,
-    parity: 'none',
-    label: `${device} @ ${baudRate}`,
+    dataBits,
+    stopBits,
+    parity,
+    rtscts: flow === 'hardware',
+    xon: flow === 'software',
+    xoff: flow === 'software',
+    label: `${device} @ ${baudRate}-${dataBits}${parity[0].toUpperCase()}${stopBits}`,
   };
 }
 
 // Resolve an incoming create request into a session descriptor.
+// Terminal type / encoding are validated once here, centrally — an explicit
+// value the protocol or platform can't honor is rejected, never silently
+// reinterpreted.
 function resolveSession(request, platform = process.platform) {
   if (request === null || typeof request !== 'object' || Array.isArray(request)) {
     throw new Error('Session request must be an object');
   }
+  let d;
   switch (request.type) {
-    case 'local': return resolveLocalShell(platform);
-    case 'ssh': return resolveSsh(request, platform);
-    case 'sftp': return resolveSftp(request, platform);
-    case 'tcp': return resolveTcp(request);
-    case 'tunnel': return resolveTunnel(request, platform);
-    case 'telnet': return resolveTelnet(request);
-    case 'serial': return resolveSerial(request, platform);
+    case 'local': d = resolveLocalShell(platform, request.shell); break;
+    case 'ssh': d = resolveSsh(request, platform); break;
+    case 'sftp': d = resolveSftp(request, platform); break;
+    case 'tcp': d = resolveTcp(request); break;
+    case 'tunnel': d = resolveTunnel(request, platform); break;
+    case 'telnet': d = resolveTelnet(request); break;
+    case 'serial': d = resolveSerial(request, platform); break;
+    case 'tmux': d = resolveTmux(request, platform); break;
     default: throw new Error(`Unknown session type: ${JSON.stringify(request.type)}`);
   }
+  const topts = resolveTerminalOptions(request, request.type, platform);
+  if (topts.terminalType !== undefined) d.terminalType = topts.terminalType;
+  d.encoding = topts.encoding;
+  // Finite enum only; renderer-scoped metadata, never reaches the remote.
+  if (request.shell !== undefined && request.shell !== '' && request.type !== 'local') {
+    throw new Error('Shell selection only applies to local sessions');
+  }
+  const system = resolveSystemChoice(request.system);
+  if (system !== 'auto') d.system = system;
+  return d;
 }
 
-function defaultEnv() {
-  return { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor' };
+function defaultEnv(terminalType = 'xterm-256color') {
+  return { ...process.env, TERM: terminalType, COLORTERM: 'truecolor' };
 }
 
 function defaultCwd() {
@@ -299,6 +506,7 @@ function defaultCwd() {
 }
 
 module.exports = {
+  SHELL_CHOICES,
   resolveSession,
   resolveLocalShell,
   resolveSsh,
@@ -307,6 +515,11 @@ module.exports = {
   resolveTelnet,
   resolveTunnel,
   resolveSerial,
+  SERIAL_PARITIES,
+  SERIAL_FLOWS,
+  resolveTmux,
+  TMUX_ACTIONS,
+  TMUX_CANDIDATES,
   resolveOpenSshExecutable,
   validateHost,
   validateUsername,
@@ -314,6 +527,7 @@ module.exports = {
   validateTcpPort,
   validateTelnetPort,
   validateSerialPath,
+  validateIdentityFile,
   validateBaudRate,
   isValidHost,
   STANDARD_BAUD_RATES,

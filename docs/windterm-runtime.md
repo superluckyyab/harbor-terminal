@@ -1,0 +1,120 @@
+# WindTerm runtime observations (live AX inspection)
+
+Observed directly against a running WindTerm instance via macOS Accessibility
+(AX) queries — **not** a code or asset inspection, and **not** a pixel capture
+(screen-recording permission was denied, so no screenshot comparison exists).
+This page records exactly what was seen; Harbor Terminal borrows the
+observable interaction shape only.
+
+## New Session dialog
+
+- Invoked via AXPress on `Session → New Session`. Opens a modal dialog
+  whose default protocol is **SSH**. The menu advertises `Meta+N`.
+- A horizontal radio group, in this exact observed order:
+  `Shell, SSH, Telnet, Tcp, Serial`.
+- Footer buttons: **Connect** and **Cancel**. `Escape` closes the dialog
+  without connecting.
+- Other fields observed: Host, Port, **Label**, **Group**, Description,
+  terminal type/platform, encoding. Label/Group/Description are implemented
+  as Harbor profile/tab metadata (Label = client-side tab title override,
+  Group = single-level saved-profile grouping, Description = saved-profile
+  note). Terminal type/platform and encoding remain unimplemented.
+
+## Observed menu accelerators
+
+| Menu | Item | Shortcut |
+|---|---|---|
+| Session | New Session | Meta+N |
+| Session | Close View | Meta+Shift+W |
+| View | Command Palette… | Alt+; |
+| Mode | Focus Mode | Alt+Return |
+| Tool | Tunnels… | Meta+Shift+U |
+| Search | Find… | Meta+F |
+| Search | Next | Alt+F3 |
+| Search | Previous | Alt+Shift+F3 |
+
+("Meta" is Command on macOS.)
+
+## Harbor Terminal mapping (implemented)
+
+- Same radio order in a `radiogroup`, plus Harbor's existing `SFTP` and
+  `tmux` choices in a "More" row.
+- Footer `Connect`/`Cancel`; `Escape` and the × button cancel without
+  spawning. Opening the dialog defaults to SSH and focuses the Host field.
+- Added aliases: ⌘/Ctrl+N New Session, ⌘/Ctrl+Shift+U Tunnels, ⌥⏎ Focus
+  Mode, ⌥; Command Palette, ⌥F3 Find Next, ⌥⇧F3 Find Previous. Existing
+  Harbor shortcuts (⌘F, ⌘⇧P, ⌘⇧O) are retained.
+- No "Close View" accelerator: WindTerm's ⌘⇧W semantics (close a docked view
+  vs. the window) don't map cleanly to Harbor's tab model; not added rather
+  than guessed.
+
+## Screenshot-based layout alignment
+
+The dark workbench chrome (dock widths, row heights, separators, tint colors,
+compact 9px Menlo text, icon-only context controls, in-flow disconnect
+banner, status strip) is aligned to a **supplied historical 1024×566
+screenshot** — not to newer live pixels. Native window
+chrome (traffic lights on macOS, native frame on Windows), terminal
+text/cursor rendering, and states/OS combinations not present in the
+reference still differ; no pixel-equality claim is made.
+
+## Limitations
+
+- Accessibility tree verified; **no live raster capture** (screen
+  recording denied).
+- Exact running WindTerm version **not verified** — installed-bundle plist
+  metadata reads 2.6.0 but the live runtime version was not confirmed and is
+  not inferred.
+- Dialog field set implemented: Host, Port, Label (tab-title override,
+  client-only), Group + Description (saved-profile metadata — deliberately
+  not serialized into workspaces). Residual observed-but-unimplemented:
+  terminal type/platform and encoding.
+- No hostnames, session titles, captures, or user data were read or retained.
+
+## OneKeys (Tool > OneKeys…)
+
+- **SSH OneKey**: optional preset username (overrides the manual User field
+  when nonempty) and an optional identity *file path* chosen via a native
+  picker — validated as a literal absolute path (`-i` + `IdentitiesOnly=yes`)
+  and inherited by that tab's SFTP browser and SCP transfers. Key contents
+  are never read, stored, or wrapped by Harbor; authentication remains with
+  system OpenSSH/agent prompts. The Manager's Public Key area is a single
+  current-OS row showing the chosen path with Choose/Clear — there is no
+  per-OS key list, no keyboard-interactive table, no Master Password/lock,
+  no autofill, and no password automation; those are out of scope, not hidden.
+- **Account OneKey**: for tcp/telnet/serial only — a sequential list of
+  literal (case-sensitive, non-regex) prompt patterns. On connect, a nested
+  dialog collects the replies once; a bounded matcher fires each reply when
+  its pattern appears in the incoming stream (once-through, ≤45 s, discards
+  the matched chunk's tail). Replies live in memory only and are cleared on
+  stop/exit/close — they are never persisted, but terminal output/session
+  logging can still capture echoes on plaintext sessions.
+- **Bindings**: the Manager's Sessions page assigns one compatible OneKey
+  per exact `[profile name, protocol, host, port, path, jumpHost, jumpPort]`
+  fingerprint (`path` serial-only, `jumpHost`/`jumpPort` SSH-only) — an
+  edited profile detaches rather than migrating the assignment, and editing
+  host/port/device/jump in New Session drops an auto-applied binding so it
+  cannot follow the endpoint. The New
+  Session dropdown selects for the next connection only.
+- Storage: `harbor.onekeys.v1` in localStorage — sanitized whitelist on
+  load, ≤40 entries, names ≤64, ≤8 rules/entry, 64 KiB serialized bound,
+  with no reply or key material fields.
+- At a 1180×760 Harbor viewport, the 704×657 Manager and 640×636 New
+  Session match macOS Accessibility measurements for the sampled controls
+  to within 1 px. At 640×400 both dialogs fit with inner scrolling. Dark
+  palette samples were taken from older public references, including the
+  [official SSH OneKey demo](https://kingtoolbox.github.io/2023/06/07/onekey_ssh_onekey/);
+  Screen Recording was unavailable for WindTerm, so this does not
+  establish pixel equality.
+- Quick Commands / Sync Input shapes follow older public WindTerm frames
+  (quickbar_commands-2.png, sync_input_join_channels-2.png): group list +
+  right-hand editor, per-pane channel banner. Scope differences are
+  deliberate: single-target sends only, strict escape set, keyboard-only
+  mirroring via xterm onKey, no remote-system guessing.
+- Terminal settings: shared `terminal-settings.cjs` is the single source
+  for TERM choices (xterm-256color/xterm/vt100/vt220/vt340/vt420/vt520 —
+  names only, not emulators) and encoding (utf8 + six legacy charsets via
+  iconv-lite). `resolveSession` validates centrally; ConPTY/SFTP/tunnel are
+  UTF-8-only by rule.
+- Version 0.5.0-dev.1 is a local development build only — unsigned,
+  unnotarized, not a public release.

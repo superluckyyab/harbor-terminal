@@ -9,11 +9,12 @@
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="bundle.css">
 </head>
-<body>
+<body class="lock-loading">
+<div class="window-title" id="window-title" hidden><span id="window-title-text"></span></div>
 <nav class="menubar" aria-label="Application menu">
   <div id="menu-items" class="menu-items" role="menubar"></div>
   <div class="menubar-tools">
-    <button type="button" id="btn-search" class="mb-tool" title="Find (Ctrl/Cmd+F)">Find</button>
+    <button type="button" id="btn-search" class="mb-tool" title="Find (Ctrl/Cmd+F)" aria-label="Find">⌕</button>
     <button type="button" id="btn-tunnels" class="mb-tool" title="Tunnels">Tunnels</button>
     <button type="button" id="btn-focus" class="mb-tool" aria-pressed="false" title="Focus Mode">Focus Mode</button>
   </div>
@@ -26,14 +27,42 @@
       <ul class="dock-list" id="explorer-list"></ul>
     </section>
     <section class="pane-box" id="filer-box">
-      <header class="pane-head"><span class="sq sq-blue"></span>Filer<span class="pane-tools">
-        <button type="button" class="pt-btn" id="filer-up" title="Up" disabled>Up</button>
-        <button type="button" class="pt-btn" id="filer-refresh" title="Refresh" disabled>R</button>
-        <button type="button" class="pt-btn" id="filer-open" title="Choose folder">Open</button>
-      </span></header>
-      <input class="filter" id="filer-filter" type="text" placeholder="Filter" aria-label="Filter filer">
+      <header class="pane-head"><span class="sq sq-blue"></span>Filer</header>
+      <div class="filer-toolbar">
+        <input class="filter" id="filer-filter" type="text" placeholder="Filter" aria-label="Filter filer">
+        <button type="button" class="pt-btn" id="filer-up" title="Up" disabled>↑</button>
+        <button type="button" class="pt-btn" id="filer-refresh" title="Refresh" disabled>↻</button>
+        <details class="pt-menu" id="filer-menu">
+          <summary class="pt-btn" title="Filer actions" aria-label="Filer actions">…</summary>
+          <div class="pt-menu-list">
+            <button type="button" class="pt-btn seg active" id="filer-mode-local" title="Local files">Local</button>
+            <button type="button" class="pt-btn seg" id="filer-mode-remote" title="Remote files (SFTP)">Remote</button>
+            <button type="button" class="pt-btn" id="filer-open" title="Choose folder">Open…</button>
+          </div>
+        </details>
+      </div>
+      <div class="filer-remote-bar" id="filer-remote-bar" hidden>
+        <span class="quiet" id="rf-status">Not connected</span>
+        <span class="filer-remote-actions">
+          <button type="button" class="pt-btn" id="rf-connect">Connect</button>
+          <button type="button" class="pt-btn" id="rf-disconnect" hidden>Disconnect</button>
+          <button type="button" class="pt-btn" id="rf-upload" hidden>Upload…</button>
+        </span>
+      </div>
+      <div class="filer-actions" id="filer-actions" hidden>
+        <button type="button" class="pt-btn" id="fa-mkdir" title="New folder">+Dir</button>
+        <button type="button" class="pt-btn" id="fa-create" title="New empty file">+File</button>
+        <button type="button" class="pt-btn" id="fa-copy" title="Copy selected file" hidden>Copy…</button>
+        <button type="button" class="pt-btn" id="fa-rename" title="Rename selected" hidden>Rename…</button>
+        <button type="button" class="pt-btn btn-danger" id="fa-delete" title="Delete selected" hidden>Delete…</button>
+      </div>
+      <form class="filer-form" id="filer-form" hidden>
+        <input type="text" id="filer-form-name" maxlength="255" autocomplete="off" spellcheck="false" placeholder="name">
+        <button type="submit" class="pt-btn" id="filer-form-ok">OK</button>
+        <button type="button" class="pt-btn" id="filer-form-cancel">Cancel</button>
+      </form>
       <div class="filer-crumbs quiet" id="filer-crumbs" hidden></div>
-      <div class="dock-body quiet" id="filer-body">No filer available</div>
+      <div class="dock-body dock-empty quiet" id="filer-body">No filer available</div>
     </section>
   </aside>
   <div class="center" id="center">
@@ -45,13 +74,16 @@
         </div>
       </nav>
       <div class="ctx-row">
-        <span id="ctx-chip" class="ctx-chip">—</span>
-        <span class="ctx-sep">▸</span>
-        <span id="ctx-target" class="ctx-target">no session</span>
-        <span class="ctx-spacer"></span>
-        <button type="button" id="btn-reconnect" class="ctx-btn" title="Reconnect" disabled>Reconnect</button>
-        <button type="button" id="btn-split" class="ctx-btn" aria-pressed="false" title="Split view">Split</button>
-        <button type="button" id="btn-find2" class="ctx-btn" title="Find">Find</button>
+        <button type="button" id="btn-ctx-new" class="ctx-btn" title="New Session" aria-label="New Session">+</button>
+        <button type="button" id="btn-find2" class="ctx-btn" title="Find" aria-label="Find">⌕</button>
+        <button type="button" id="btn-split" class="ctx-btn" aria-pressed="false" title="Split view" aria-label="Split view">⧉</button>
+        <span class="ctx-rail">
+          <span id="ctx-chip" class="ctx-chip">—</span>
+          <span class="ctx-sep">▸</span>
+          <span id="ctx-target" class="ctx-target">no session</span>
+          <span class="ctx-spacer"></span>
+          <button type="button" id="btn-reconnect" class="ctx-btn" title="Reconnect" aria-label="Reconnect" disabled>↻</button>
+        </span>
       </div>
       <div id="search-bar" class="search-bar" hidden>
         <input id="search-input" type="text" placeholder="Search terminal" aria-label="Search terminal">
@@ -80,6 +112,12 @@
     </section>
   </aside>
 </div>
+<div class="quickbar" id="quickbar" hidden>
+  <select id="qb-group" class="qb-group" aria-label="Quick command group"></select>
+  <div id="qb-buttons" class="qb-buttons" role="toolbar" aria-label="Quick commands"></div>
+  <span class="qb-target quiet" id="qb-target"></span>
+  <button type="button" id="qb-gear" class="pt-btn" title="Quick Commands…" aria-label="Quick Commands manager">…</button>
+</div>
 <div class="dock-bottom" id="dock-bottom">
   <header class="pane-head bottom-head">
     <span class="sq sq-green"></span><button type="button" id="dock-tab-sender" class="dock-tab">Sender</button><button type="button" id="dock-tab-shell" class="dock-tab active">Shell</button>
@@ -90,10 +128,24 @@
     <div id="bottom-area" class="terminal-area bottom-area" role="region" aria-label="Shell terminal"></div>
   </div>
   <div id="sender-view" class="sender-view" hidden>
-    <label class="sender-target">Send to: <span id="sender-target">(no target)</span></label>
-    <input id="sender-input" type="text" maxlength="2048" placeholder="Text to send…" aria-label="Text to send">
-    <label class="sender-enter"><input id="sender-enter" type="checkbox"> ⏎ append Enter</label>
-    <button type="button" id="sender-send" class="btn btn-primary" disabled>Send</button>
+    <div class="sender-controls">
+      <label class="sender-target">Send to: <span id="sender-target">(no target)</span></label>
+      <select id="sender-mode" title="Pacing" aria-label="Send pacing">
+        <option value="all">All at once</option>
+        <option value="line">Line by line</option>
+        <option value="char">Character by character</option>
+      </select>
+      <label class="sender-int" title="Delay between units">ms <input id="sender-delay" type="number" min="20" max="5000" step="10" value="100" aria-label="Interval milliseconds"></label>
+      <label class="sender-enter"><input id="sender-enter" type="checkbox"> ⏎ append Enter</label>
+      <label class="sender-opt"><input id="sender-escapes" type="checkbox" title="Interpret strict backslash escapes (\n \xHH \cX …)"> \esc</label>
+      <button type="button" id="sender-suggest" class="pt-btn" title="Suggestions: system-scoped Quick Commands plus Sender history (opt-in). Fills the editor only — never sends.">Suggest…</button>
+      <label class="sender-opt"><input id="sender-history" type="checkbox" title="Keep up to 30 sent entries for this window only — never persisted"> history</label>
+      <button type="button" id="sender-hclear" class="pt-btn" title="Clear Sender history">Clear</button>
+      <span class="sender-spacer"></span>
+      <button type="button" id="sender-send" class="btn btn-primary" disabled>Send</button>
+      <button type="button" id="sender-cancel" class="btn" disabled>Cancel</button>
+    </div>
+    <textarea id="sender-input" rows="3" maxlength="8192" placeholder="Text to send — Ctrl/Cmd+Enter sends, Enter inserts a newline" aria-label="Text to send" spellcheck="false"></textarea>
   </div>
 </div>
 <footer class="status-strip">
@@ -102,19 +154,30 @@
     <span id="st-session" class="st">—</span>
     <span id="st-size" class="st"></span>
     <span id="st-cursor" class="st"></span>
+    <button type="button" id="st-lock" class="st st-icon" title="Screen Lock (Ctrl+Alt+L)" aria-label="Screen Lock"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M5 7V5a3 3 0 0 1 6 0v2" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="3.5" y="7" width="9" height="6.5" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>
     <span id="st-clock" class="st"></span>
     <span class="st st-brand">Harbor Terminal</span>
   </span>
 </footer>
 <div id="tunnels-overlay" class="modal-overlay" hidden>
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="tunnels-title">
-    <header class="modal-head"><span id="tunnels-title">Tunnels — SSH Local Forwarding</span><button type="button" id="tunnels-close" class="pt-btn" aria-label="Close">×</button></header>
-    <div class="tunnel-note quiet">Local forwards only: binds <strong>127.0.0.1</strong> on this machine. The SSH
-      process runs in a terminal tab so password/key/host-key prompts stay visible. User
-      <code>ssh_config</code> is bypassed (<code>-F none</code>); no remote/dynamic forwarding.</div>
+    <header class="modal-head"><span id="tunnels-title">Tunnels — SSH Forwarding</span><button type="button" id="tunnels-close" class="pt-btn" aria-label="Close">×</button></header>
+    <div class="tunnel-note quiet" id="tunnel-note">The SSH process runs in a terminal tab so
+      password/key/host-key prompts stay visible. User <code>ssh_config</code> is bypassed
+      (<code>-F none</code>); binds are fixed to <strong>127.0.0.1</strong>. Remote forwards ask
+      sshd to bind its loopback — the server's <code>GatewayPorts</code> policy can override
+      that, so only use trusted servers.</div>
     <form id="tunnel-form" class="connect-form" autocomplete="off">
-      <label class="field"><span>SSH server</span>
-        <input id="tun-host" name="tunHost" type="text" placeholder="hostname, IPv4 or IPv6" spellcheck="false"></label>
+      <div class="field-row">
+        <label class="field"><span>Mode</span>
+          <select id="tun-mode" name="tunMode">
+            <option value="local">Local (listen here, → target from server)</option>
+            <option value="remote">Remote (listen on server, → target from here)</option>
+            <option value="dynamic">Dynamic (SOCKS proxy here)</option>
+          </select></label>
+        <label class="field"><span>SSH server</span>
+          <input id="tun-host" name="tunHost" type="text" placeholder="hostname, IPv4 or IPv6" spellcheck="false"></label>
+      </div>
       <div class="field-row">
         <label class="field"><span>User <em>(optional)</em></span>
           <input id="tun-user" name="tunUser" type="text" placeholder="login name" spellcheck="false"></label>
@@ -122,13 +185,13 @@
           <input id="tun-port" name="tunPort" type="text" inputmode="numeric" placeholder="22"></label>
       </div>
       <div class="field-row">
-        <label class="field"><span>Local bind</span>
+        <label class="field"><span id="tun-bind-label">Bind (this machine)</span>
           <input id="tun-bind" type="text" value="127.0.0.1" disabled></label>
-        <label class="field field-port"><span>Local port</span>
+        <label class="field field-port"><span>Bind port</span>
           <input id="tun-lport" name="tunLport" type="text" inputmode="numeric" placeholder="required"></label>
       </div>
-      <div class="field-row">
-        <label class="field"><span>Target host <em>(server side)</em></span>
+      <div class="field-row" id="tun-target-row">
+        <label class="field"><span id="tun-rhost-label">Target host <em>(from SSH server)</em></span>
           <input id="tun-rhost" name="tunRhost" type="text" placeholder="reachable from SSH server" spellcheck="false"></label>
         <label class="field field-port"><span>Target port</span>
           <input id="tun-rport" name="tunRport" type="text" inputmode="numeric" placeholder="required"></label>
@@ -143,55 +206,400 @@
     </div>
   </div>
 </div>
-<div id="modal-overlay" class="modal-overlay" hidden>
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-    <header class="modal-head"><span id="modal-title">New Session</span><button type="button" id="modal-close" class="pt-btn" aria-label="Close">×</button></header>
+<dialog id="palette-dialog" class="modal palette" aria-labelledby="palette-title">
+  <header class="modal-head"><span id="palette-title">Command Palette</span></header>
+  <input type="text" id="palette-input" class="filter" maxlength="128" autocomplete="off" spellcheck="false" placeholder="Type to filter…" aria-label="Filter">
+  <ul id="palette-list" class="dock-list palette-list" role="listbox"></ul>
+  <div class="quiet palette-hint">↑/↓ move · Enter select · Esc close</div>
+</dialog>
+<dialog id="scp-dialog" class="modal" aria-labelledby="scp-title">
+  <header class="modal-head"><span id="scp-title">SCP Transfer</span><button type="button" id="scp-close" class="pt-btn" aria-label="Close">×</button></header>
+  <div class="quiet" id="scp-target"></div>
+  <input type="text" id="scp-path" class="filter" maxlength="512" autocomplete="off" spellcheck="false" placeholder="/absolute/remote/path">
+  <select id="scp-action" class="filter">
+    <option value="download">Download remote file</option>
+    <option value="upload">Upload local file</option>
+  </select>
+  <div class="quiet">Absolute POSIX path only — ASCII letters, digits, dots, underscores, hyphens per component. Single file; no recursion or metadata. Upload can overwrite the remote file.</div>
+  <div class="modal-actions">
+    <button type="button" id="scp-cancel" class="pt-btn">Cancel</button>
+    <button type="button" id="scp-ok" class="btn btn-primary">Transfer</button>
+  </div>
+</dialog>
+<dialog id="prompt-dialog" class="modal" aria-labelledby="prompt-title">
+  <header class="modal-head"><span id="prompt-title"></span><button type="button" id="prompt-close" class="pt-btn" aria-label="Close">×</button></header>
+  <div class="quiet" id="prompt-note" hidden></div>
+  <input type="text" id="prompt-input" class="filter" maxlength="64" autocomplete="off" spellcheck="false" hidden>
+  <select id="prompt-select" class="filter" hidden></select>
+  <div class="modal-actions">
+    <button type="button" id="prompt-cancel" class="pt-btn">Cancel</button>
+    <button type="button" id="prompt-ok" class="btn btn-primary">OK</button>
+  </div>
+</dialog>
+<dialog id="modal-overlay" class="modal connect-dlg" aria-labelledby="modal-title">
+  <header class="modal-head"><span id="modal-title">New Session</span><button type="button" id="modal-close" class="pt-btn" aria-label="Close">×</button></header>
+  <form id="connect-form" class="connect-form" autocomplete="off">
+    <fieldset class="field proto-field proto-tabs" id="proto-group">
+      <legend class="proto-legend">Protocol</legend>
+      <div class="proto-group" role="radiogroup" aria-label="Protocol">
+        <label class="proto-opt"><input type="radio" name="proto" value="local">Shell</label>
+        <label class="proto-opt"><input type="radio" name="proto" value="ssh" checked>SSH</label>
+        <label class="proto-opt"><input type="radio" name="proto" value="telnet">Telnet</label>
+        <label class="proto-opt"><input type="radio" name="proto" value="tcp">Tcp</label>
+        <label class="proto-opt"><input type="radio" name="proto" value="serial">Serial</label>
+      </div>
+      <!-- protocolEl state seam: hidden select kept in sync both ways so all
+           existing visibility/profile/buildRequest plumbing is unchanged -->
+      <select id="protocol" name="protocol" hidden aria-hidden="true" tabindex="-1">
+        <option value="local">Local shell</option>
+        <option value="ssh">SSH</option>
+        <option value="sftp">SFTP</option>
+        <option value="tcp">Raw TCP</option>
+        <option value="telnet">Telnet</option>
+        <option value="serial">Serial</option>
+        <option value="tmux">tmux (macOS)</option>
+      </select>
+    </fieldset>
     <div id="plaintext-warning" class="plaintext-warning" hidden>
       ⚠ TCP and Telnet sessions are <strong>unencrypted plaintext</strong> — credentials and data are visible on the network.
     </div>
-    <form id="connect-form" class="connect-form" autocomplete="off">
-      <label class="field"><span>Protocol</span>
-        <select id="protocol" name="protocol">
-          <option value="local">Local shell</option>
-          <option value="ssh">SSH</option>
-          <option value="sftp">SFTP</option>
-          <option value="tcp">Raw TCP</option>
-          <option value="telnet">Telnet</option>
-          <option value="serial">Serial</option>
-        </select></label>
-      <label class="field" data-for="host"><span>Host</span>
-        <input id="host" name="host" type="text" placeholder="hostname, IPv4 or IPv6" spellcheck="false"></label>
-      <div class="field-row">
-        <label class="field" data-for="user"><span>User <em>(optional)</em></span>
-          <input id="user" name="user" type="text" placeholder="login name" spellcheck="false"></label>
-        <label class="field field-port" data-for="port"><span>Port</span>
-          <input id="port" name="port" type="text" inputmode="numeric" placeholder="22"></label>
-      </div>
-      <div class="field-row">
-        <label class="field" data-for="device" hidden><span>Device</span>
-          <span class="device-row"><select id="device" name="device"></select>
-          <button type="button" id="btn-refresh-devices" class="pt-btn" aria-label="Refresh serial device list">R</button></span></label>
-        <label class="field" data-for="baud" hidden><span>Baud</span>
-          <select id="baud" name="baud"></select></label>
-      </div>
-      <fieldset class="profile-box">
-        <legend>Profiles</legend>
-        <div class="field-row">
-          <select id="profile-select" name="profile"><option value="">— saved connections —</option></select>
-          <input id="profile-name" name="profileName" type="text" maxlength="64" placeholder="profile name">
+    <div class="ns-body">
+      <nav class="ns-nav" aria-label="New Session sections">
+        <button type="button" class="ns-navbtn active" data-nspage="session">Session</button>
+        <button type="button" class="ns-navbtn" data-nspage="connection">Connection</button>
+        <button type="button" class="ns-navbtn" data-nspage="proxy">Proxy</button>
+        <button type="button" class="ns-navbtn" data-nspage="profiles">Profiles</button>
+        <div class="ns-more" role="radiogroup" aria-label="More protocols">
+          <span class="ns-more-label">More</span>
+          <label class="ns-opt"><input type="radio" name="proto" value="sftp">SFTP</label>
+          <label class="ns-opt"><input type="radio" name="proto" value="tmux">tmux</label>
         </div>
-        <div class="field-row">
-          <button type="button" id="btn-profile-load" class="pt-btn">Load</button>
-          <button type="button" id="btn-profile-save" class="pt-btn">Save</button>
-          <button type="button" id="btn-profile-delete" class="pt-btn btn-danger">Delete</button>
+      </nav>
+      <div class="ns-pages">
+        <div class="ns-page active" data-nspage="session">
+          <label class="field" data-for="host"><span>Host:</span>
+            <input id="host" name="host" type="text" placeholder="hostname, IPv4 or IPv6" spellcheck="false"></label>
+          <label class="field field-port" data-for="port"><span>Port:</span>
+            <input id="port" name="port" type="text" inputmode="numeric" placeholder="22"></label>
+          <label class="field" data-for="onekey" hidden title="Optional — applies to the next connection only"><span>OneKey:</span>
+            <span class="device-row"><select id="f-onekey" name="fOnekey" title="A saved SSH OneKey username and identity file take precedence over the fields above."><option value="">(none)</option></select>
+            <button type="button" id="btn-onekey-manager" class="pt-btn" title="OneKey Manager" aria-label="Open OneKey Manager">…</button></span></label>
+          <label class="field" title="Optional tab title"><span>Label:</span>
+            <input id="f-label" name="fLabel" type="text" maxlength="64" spellcheck="false"></label>
+          <label class="field" title="Optional group for saved profiles"><span>Group:</span>
+            <input id="f-group" name="fGroup" type="text" maxlength="64" spellcheck="false"></label>
+          <label class="field" data-for="shell"><span>Shell:</span>
+            <select id="f-shell" name="fShell" title="Local shell from a fixed list of built-in paths — no arbitrary binaries. 'Auto' uses the platform default."></select></label>
+          <label class="field" data-for="term"><span>Term:</span>
+            <select id="f-term" name="fTerm" title="Remote terminal type — PTY TERM for local/SSH/SFTP/tmux, TTYPE negotiation for Telnet. Advertises a TERM name only; raw TCP/serial have none."></select></label>
+          <label class="field" data-for="system"><span>System:</span>
+            <select id="f-system" name="fSystem" title="Recorded system hint for this endpoint — scopes Quick Commands and Sender suggestions. 'Auto' means local shell → this OS, remote → generic; it never changes what runs remotely.">
+              <option value="auto">Auto</option>
+              <option value="linux">Linux</option>
+              <option value="macos">macOS</option>
+              <option value="cmd">Windows cmd</option>
+              <option value="powershell">PowerShell</option>
+              <option value="generic">Generic/other</option>
+            </select></label>
+          <label class="field" data-for="encoding"><span>Charset:</span>
+            <select id="f-encoding" name="fEncoding" title="Bidirectional session text encoding. Legacy encodings need a byte transport (TCP/Telnet/serial) or a Unix PTY; Windows ConPTY and SFTP are UTF-8 only."></select></label>
+          <label class="field field-desc" title="Optional note"><span>Description:</span>
+            <textarea id="f-desc" name="fDesc" rows="3" maxlength="512" spellcheck="false"></textarea></label>
         </div>
-      </fieldset>
-      <div class="modal-actions">
-        <button type="submit" id="btn-open" class="btn btn-primary">Open</button>
+        <div class="ns-page" data-nspage="connection">
+          <label class="field" data-for="user"><span>User <em>(optional)</em></span>
+            <input id="user" name="user" type="text" placeholder="login name" spellcheck="false"></label>
+          <div class="field-row" data-for="tmuxrow" id="tmux-row" hidden>
+            <label class="field"><span>tmux session name</span>
+              <input id="tmux-name" name="tmuxName" type="text" maxlength="64" placeholder="existing session name" spellcheck="false"></label>
+            <label class="field"><span>Action</span>
+              <select id="tmux-action" name="tmuxAction">
+                <option value="attach">Attach (existing only)</option>
+                <option value="create-or-attach">Create or attach</option>
+              </select></label>
+          </div>
+          <div class="field-row">
+            <label class="field" data-for="device" hidden><span>Device</span>
+              <span class="device-row"><select id="device" name="device"></select>
+              <button type="button" id="btn-refresh-devices" class="pt-btn" aria-label="Refresh serial device list">R</button></span></label>
+            <label class="field" data-for="baud" hidden><span>Baud</span>
+              <select id="baud" name="baud"></select></label>
+          </div>
+          <div class="field-row" data-for="serialopts" id="serial-opts" hidden>
+            <label class="field"><span>Data bits</span>
+              <select id="ser-db"><option>8</option><option>7</option><option>6</option><option>5</option></select></label>
+            <label class="field"><span>Stop bits</span>
+              <select id="ser-sb"><option>1</option><option>2</option></select></label>
+            <label class="field"><span>Parity</span>
+              <select id="ser-par"><option value="none">None</option><option value="even">Even</option><option value="odd">Odd</option></select></label>
+            <label class="field"><span>Flow</span>
+              <select id="ser-flow"><option value="none">None</option><option value="hardware">RTS/CTS</option><option value="software">XON/XOFF</option></select></label>
+          </div>
+        </div>
+        <div class="ns-page" data-nspage="proxy">
+          <div class="field-row" data-for="jump" id="jump-row" hidden>
+            <label class="field"><span>Jump host <em>(ProxyJump, SSH only)</em></span>
+              <input id="jump-host" name="jumpHost" type="text" placeholder="bastion host (optional)" spellcheck="false"></label>
+          </div>
+          <div class="field-row" data-for="jump2" id="jump-row2" hidden>
+            <label class="field"><span>Jump user <em>(optional)</em></span>
+              <input id="jump-user" name="jumpUser" type="text" placeholder="bastion login" spellcheck="false"></label>
+            <label class="field field-port"><span>Jump port</span>
+              <input id="jump-port" name="jumpPort" type="text" inputmode="numeric" placeholder="22"></label>
+          </div>
+          <p class="quiet ns-note">ProxyJump is only used by SSH sessions.</p>
+        </div>
+        <div class="ns-page" data-nspage="profiles">
+          <fieldset class="profile-box">
+            <legend>Profiles</legend>
+            <div class="field-row">
+              <select id="profile-select" name="profile"><option value="">— saved connections —</option></select>
+              <input id="profile-name" name="profileName" type="text" maxlength="64" placeholder="profile name">
+            </div>
+            <div class="field-row">
+              <button type="button" id="btn-profile-load" class="pt-btn">Load</button>
+              <button type="button" id="btn-profile-save" class="pt-btn">Save</button>
+              <button type="button" id="btn-profile-delete" class="pt-btn btn-danger">Delete</button>
+            </div>
+          </fieldset>
+        </div>
       </div>
-    </form>
+    </div>
+    <div class="connect-error" id="connect-error" hidden role="alert"></div>
+    <div class="modal-actions">
+      <button type="button" id="btn-modal-cancel" class="btn">Cancel</button>
+      <button type="submit" id="btn-open" class="btn btn-primary">Connect</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="onekey-manager" class="modal okm" aria-labelledby="okm-title">
+  <span id="okm-title" class="sr-only">OneKey Manager</span>
+  <nav class="okm-tabs" aria-label="OneKey pages">
+    <button type="button" class="okm-tab active" data-okm="ssh">SSH</button>
+    <button type="button" class="okm-tab" data-okm="account">Account</button>
+    <button type="button" class="okm-tab" data-okm="sessions">Sessions</button>
+  </nav>
+  <div class="okm-body">
+    <div class="okm-left">
+      <ul id="okm-list" class="dock-list"></ul>
+      <div class="okm-listbar">
+        <button type="button" class="pt-btn" id="okm-add">Add</button>
+        <button type="button" class="pt-btn" id="okm-remove">Remove</button>
+        <button type="button" class="pt-btn" id="okm-dup">Duplicate</button>
+        <button type="button" class="pt-btn" id="okm-rename">Rename</button>
+      </div>
+    </div>
+    <div class="okm-right" id="okm-right"></div>
   </div>
-</div>
+  <div id="okm-error" class="okm-error" role="alert" hidden></div>
+  <div class="okm-footer">
+    <button type="button" id="okm-cancel" class="btn">Cancel</button>
+    <button type="button" id="okm-ok" class="btn btn-primary">OK</button>
+  </div>
+</dialog>
+<dialog id="account-dialog" class="modal accdlg" aria-labelledby="acc-title">
+  <header class="modal-head"><span id="acc-title">Account OneKey</span><button type="button" id="acc-close" class="pt-btn" aria-label="Close">×</button></header>
+  <div class="plaintext-warning">Plaintext TCP/Telnet/serial — only use trusted endpoints.
+    Replies can be echoed in the terminal; Harbor never persists them, but terminal
+    output and session logging can capture echoes — do not enter passwords or secrets.
+    Endpoint: <strong id="acc-endpoint"></strong></div>
+  <div id="acc-rules" class="connect-form"></div>
+  <div class="modal-actions">
+    <button type="button" id="acc-cancel" class="btn">Cancel</button>
+    <button type="button" id="acc-ok" class="btn btn-primary">Connect &amp; Arm</button>
+  </div>
+</dialog>
+<dialog id="qb-manager" class="modal qbm" aria-labelledby="qbm-title">
+  <header class="modal-head"><span id="qbm-title">Quick Commands</span><button type="button" id="qbm-close" class="pt-btn" aria-label="Close">×</button></header>
+  <div class="qbm-top">
+    <label class="qbm-grouplab">Group: <select id="qbm-group" aria-label="Command group"></select></label>
+    <button type="button" id="qbm-gadd" class="pt-btn" title="Add group">+</button>
+    <button type="button" id="qbm-gremove" class="pt-btn" title="Remove group">−</button>
+    <button type="button" id="qbm-gdup" class="pt-btn" title="Duplicate group">⧉</button>
+  </div>
+  <div class="qbm-body">
+    <div class="qbm-left">
+      <ul id="qbm-list" class="qbm-list" aria-label="Commands in group"></ul>
+      <div class="qbm-listbar">
+        <button type="button" id="qbm-add" class="pt-btn">Add</button>
+        <button type="button" id="qbm-remove" class="pt-btn">Remove</button>
+        <button type="button" id="qbm-dup" class="pt-btn" title="Duplicate command">⧉</button>
+        <button type="button" id="qbm-down" class="pt-btn" title="Move down">↓</button>
+        <button type="button" id="qbm-up" class="pt-btn" title="Move up">↑</button>
+      </div>
+    </div>
+    <div class="qbm-right">
+      <label class="qbm-field"><span>Label:</span><span class="qbm-labelrow"><input id="qbm-label" type="text" maxlength="64" spellcheck="false"><select id="qbm-icon" title="Icon glyph"></select></span></label>
+      <label class="qbm-field"><span>Type:</span><select id="qbm-type" disabled title="Only Send Text is supported"><option>Send Text</option></select></label>
+      <label class="qbm-field qbm-text"><span>Text:</span><textarea id="qbm-text" rows="6" maxlength="4096" spellcheck="false"></textarea></label>
+      <label class="qbm-opt"><input type="checkbox" id="qbm-enter"> Append Enter — sends \r after the text (always prompts for review)</label>
+      <label class="qbm-opt"><input type="checkbox" id="qbm-escapes" checked> Interpret backslash escapes (\n \xHH \uHHHH \cX \mX \NNN)</label>
+      <label class="qbm-field"><span>System:</span><select id="qbm-scope" title="Which endpoint system this command applies to"></select></label>
+      <p class="qbm-note quiet">Commands are sent to the single focused target terminal — never broadcast,
+        never recorded, never executed automatically. Do not save passwords or secrets here.</p>
+    </div>
+  </div>
+  <div id="qbm-error" class="okm-error" role="alert" hidden></div>
+  <div class="qbm-foot">
+    <label class="qbm-opt"><input type="checkbox" id="qbm-multi"> Show multiple groups</label>
+    <label class="qbm-opt"><input type="checkbox" id="qbm-gtitle" checked> Show group title</label>
+    <label class="qbm-opt"><input type="checkbox" id="qbm-alpha"> Show commands in alphabetical order</label>
+    <span class="qbm-spacer"></span>
+    <button type="button" id="qbm-ok" class="btn btn-primary">OK</button>
+    <button type="button" id="qbm-cancel" class="btn">Cancel</button>
+  </div>
+</dialog>
+<dialog id="sync-dialog" class="modal syncdlg" aria-labelledby="sync-title">
+  <header class="modal-head"><span id="sync-title">Sync Input</span><button type="button" id="sync-close" class="pt-btn" aria-label="Close">×</button></header>
+  <p class="sync-warn">Typed keys — <strong>including passwords</strong> — are copied to every session
+    in the same channel. Leave the channel before signing in anywhere sensitive.</p>
+  <p class="sync-sub quiet">Keyboard input only (including arrow/function keys); paste, IME,
+    protocol replies, OneKeys, Quick Bar and Sender text are never mirrored.</p>
+  <div class="sync-rows" id="sync-rows"></div>
+  <div class="sync-foot">
+    <button type="button" id="sync-stop" class="btn">Stop All</button>
+    <span class="sync-spacer"></span>
+    <button type="button" id="sync-apply" class="btn btn-primary">Apply</button>
+    <button type="button" id="sync-cancel" class="btn">Cancel</button>
+  </div>
+</dialog>
+<dialog id="paste-dialog" class="modal pastemodal" aria-labelledby="paste-title">
+  <header class="modal-head"><span id="paste-title">Paste</span><button type="button" id="paste-close" class="pt-btn" aria-label="Close">×</button></header>
+  <div class="paste-meta"><span class="quiet" id="paste-count">0 characters</span><span id="paste-target" class="paste-target quiet"></span></div>
+  <textarea id="paste-text" class="paste-text" spellcheck="false" aria-label="Clipboard text to paste"></textarea>
+  <div class="paste-opts">
+    <label><input type="checkbox" id="paste-tabs"> Convert tabs to</label>
+    <input type="number" id="paste-tabwidth" min="1" max="16" value="8" aria-label="Spaces per tab">
+    <span>spaces</span>
+    <label><input type="checkbox" id="paste-eol" checked> Convert CRLF/LF to CR</label>
+  </div>
+  <div id="paste-error" class="okm-error" role="alert" hidden></div>
+  <div class="paste-foot">
+    <button type="button" id="paste-lines" class="btn" title="Stage into the Sender for line-by-line sending — never sends from here">Send Line by Line</button>
+    <span class="paste-spacer"></span>
+    <button type="button" id="paste-send" class="btn btn-primary">Paste</button>
+    <button type="button" id="paste-cancel" class="btn">Cancel</button>
+  </div>
+</dialog>
+<dialog id="trigger-dialog" class="modal" aria-labelledby="trigger-title">
+  <header class="modal-head"><span id="trigger-title">Send Text Trigger</span><button type="button" id="trigger-close" class="pt-btn" aria-label="Close">×</button></header>
+  <div class="trig-body">
+    <p class="quiet trig-note">Armed once on the current terminal tab for up to 60 seconds. Watches decoded output only — nothing is typed or recorded from input. Shell-prompt matching requires shell OSC 133 markers.</p>
+    <label class="field"><span>Match text:</span>
+      <input id="trigger-pattern" type="text" maxlength="128" spellcheck="false" placeholder="literal text to watch for"></label>
+    <label class="field"><span>Send when:</span>
+      <select id="trigger-mode">
+        <option value="match">Pattern appears</option>
+        <option value="line">Next line break after match</option>
+        <option value="prompt">Next shell prompt (OSC 133 ;B)</option>
+      </select></label>
+    <label class="field"><span>Reply:</span>
+      <textarea id="trigger-reply" rows="2" maxlength="2048" spellcheck="false" placeholder="text sent on match"></textarea></label>
+    <div class="trig-opts">
+      <label><input type="checkbox" id="trigger-escapes"> interpret \escapes</label>
+      <label><input type="checkbox" id="trigger-enter"> append Enter</label>
+    </div>
+    <div id="trigger-error" class="okm-error" role="alert" hidden></div>
+  </div>
+  <div class="modal-foot">
+    <button type="button" id="trigger-arm" class="btn btn-primary">Arm</button>
+    <button type="button" id="trigger-cancel" class="btn">Cancel</button>
+  </div>
+</dialog>
+<dialog id="modem-dialog" class="modal" aria-labelledby="modem-title">
+  <header class="modal-head"><span id="modem-title">Modem Transfer</span><button type="button" id="modem-close" class="pt-btn" aria-label="Close">×</button></header>
+  <div class="trig-body">
+    <p class="quiet trig-note" id="modem-note">Binary file transfer over the pinned terminal session (one regular file, up to 8 MiB). Start the remote counterpart FIRST — e.g. <code>rx &lt;file&gt;</code>/<code>rb</code>/<code>rz</code> on the peer to receive what you send, <code>sx &lt;file&gt;</code>/<code>sb</code>/<code>sz</code> to have it send. XMODEM pads to 128-byte blocks. Harbor never types these commands for you.</p>
+    <p class="quiet" id="modem-target">Target: —</p>
+    <label class="field"><span>Protocol:</span>
+      <select id="modem-protocol">
+        <option value="xmodem">XMODEM</option>
+        <option value="ymodem">YMODEM</option>
+        <option value="zmodem">ZMODEM</option>
+      </select></label>
+    <div class="trig-opts">
+      <label><input type="radio" name="modem-dir" id="modem-send" value="send"> Send a file to the peer</label>
+      <label><input type="radio" name="modem-dir" id="modem-recv" value="receive" checked> Receive a file from the peer</label>
+    </div>
+    <p class="quiet" id="modem-progress">Idle — choose protocol and direction, then Start.</p>
+    <div id="modem-error" class="okm-error" role="alert" hidden></div>
+  </div>
+  <div class="modal-foot">
+    <button type="button" id="modem-start" class="btn btn-primary">Start…</button>
+    <button type="button" id="modem-cancel" class="btn" disabled>Cancel Transfer</button>
+    <button type="button" id="modem-done-close" class="btn">Close</button>
+  </div>
+</dialog>
+
+<dialog id="screen-lock" class="modal lock-dlg" aria-labelledby="lock-unlock-title">
+  <div class="lock-panel-wrap">
+    <div id="lock-panel-options" class="lock-panel" hidden>
+      <div class="lock-title" id="lock-options-title">Screen Lock</div>
+      <button type="button" id="lock-opt-lock" class="lock-btn">Lock Screen</button>
+      <button type="button" id="lock-opt-change" class="lock-btn">Set Master Password</button>
+      <button type="button" id="lock-opt-cancel" class="lock-btn">Cancel</button>
+    </div>
+    <div id="lock-panel-setup" class="lock-panel" hidden>
+      <div class="lock-title" id="lock-setup-title">Set Master Password</div>
+      <input type="password" id="lock-setup-new" maxlength="256" spellcheck="false" autocomplete="off" aria-label="New master password" placeholder="New password (12+ characters)">
+      <input type="password" id="lock-setup-confirm" maxlength="256" spellcheck="false" autocomplete="off" aria-label="Confirm new master password" placeholder="Confirm new password">
+      <button type="button" id="lock-setup-go" class="lock-btn">Set &amp; Lock</button>
+      <button type="button" id="lock-setup-cancel" class="lock-btn">Back</button>
+    </div>
+    <div id="lock-panel-unlock" class="lock-panel" hidden>
+      <div class="lock-title" id="lock-unlock-title">Screen Locked</div>
+      <input type="password" id="lock-unlock-pw" maxlength="256" spellcheck="false" autocomplete="off" aria-label="Master password" placeholder="Master password">
+      <button type="button" id="lock-unlock-go" class="lock-btn">Unlock</button>
+    </div>
+    <div id="lock-panel-change" class="lock-panel" hidden>
+      <div class="lock-title" id="lock-change-title">Change Master Password</div>
+      <input type="password" id="lock-chg-current" maxlength="256" spellcheck="false" autocomplete="off" aria-label="Current master password" placeholder="Current password">
+      <input type="password" id="lock-chg-new" maxlength="256" spellcheck="false" autocomplete="off" aria-label="New master password" placeholder="New password (12+ characters)">
+      <input type="password" id="lock-chg-confirm" maxlength="256" spellcheck="false" autocomplete="off" aria-label="Confirm new master password" placeholder="Confirm new password">
+      <button type="button" id="lock-chg-go" class="lock-btn">Change Password</button>
+      <button type="button" id="lock-chg-cancel" class="lock-btn">Back</button>
+    </div>
+    <div id="lock-status" class="lock-status" role="alert"></div>
+  </div>
+</dialog>
+
+<dialog id="mouse-dialog" class="modal pt-modal" aria-labelledby="mouse-dlg-title">
+  <header class="modal-head"><span id="mouse-dlg-title">Terminal Mouse</span><button type="button" id="mouse-close" class="pt-btn" aria-label="Close">×</button></header>
+  <div class="modal-body">
+    <label class="check"><input type="checkbox" id="mouse-copyOnSelect"> Copy selection to clipboard on left-drag select</label>
+    <label class="check"><input type="checkbox" id="mouse-pasteOnRight"> Right-click pastes (single-line sends directly)</label>
+    <label class="check"><input type="checkbox" id="mouse-pasteOnMiddle"> Middle-click pastes (single-line sends directly)</label>
+    <label class="check"><input type="checkbox" id="mouse-hideWhileTyping"> Hide pointer while typing</label>
+    <div class="note">All options are off by default and apply to terminal panes only. Paste never adds Enter; multi-line text still opens the review dialog.</div>
+    <div class="pt-actions">
+      <button type="button" id="mouse-apply" class="pt-btn accent">Apply</button>
+      <button type="button" id="mouse-cancel" class="pt-btn">Cancel</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="search-dialog" class="modal pt-modal" aria-labelledby="search-dlg-title">
+  <header class="modal-head"><span id="search-dlg-title">Search Online</span><button type="button" id="search-dlg-close" class="pt-btn" aria-label="Close">×</button></header>
+  <form id="search-online-form" class="search-online-body" autocomplete="off">
+    <label class="field"><span>Query</span><input type="text" id="search-query" maxlength="2048" spellcheck="false"></label>
+    <label class="field"><span>Provider</span>
+      <select id="search-engine">
+        <option value="google" selected>Google</option>
+        <option value="bing">Bing</option>
+        <option value="github">GitHub</option>
+        <option value="stackoverflow">Stack Overflow</option>
+        <option value="wikipedia">Wikipedia</option>
+        <option value="duckduckgo">DuckDuckGo</option>
+      </select>
+    </label>
+    <div class="note">The query text is sent to the selected provider in your default browser.</div>
+    <div id="search-error" class="form-err" role="alert"></div>
+    <div class="pt-actions">
+      <button type="submit" id="search-go" class="pt-btn accent">Search</button>
+      <button type="button" id="search-cancel" class="pt-btn">Cancel</button>
+    </div>
+  </form>
+</dialog>
 <script src="bundle.js"></script>
 </body>
 </html>

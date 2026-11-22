@@ -18,35 +18,123 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
 - Saved connection profiles (localStorage; hosts/ports/users/paths/baud
   only — never passwords, keys, or commands)
 - In-terminal search (Ctrl/Cmd+F, previous/next)
-- Outline bookmarks: mark the active buffer line and jump back to it
+- Outline bookmarks: mark the active buffer line and jump back to it;
+  semantic shell commands appear automatically when the shell emits
+  OSC 133 markers (local/SSH/tmux)
+- Screen lock: opaque in-app cover with a scrypt master-password verifier
+  (app privacy only — not an OS lock, no encryption; Ctrl+Alt+L)
+- Search Online: send the query or terminal selection to a fixed provider
+  in the default browser (gesture-gated, nothing stored)
+- Terminal Mouse (opt-in, off by default): copy-on-select, right/middle
+  click quick-paste (single-line only, no Enter, review dialog for
+  controls/multi-line), hide pointer while typing
 - Sender panel: sends explicit typed text to the active terminal (optional
   Enter suffix), disabled with no live target
 - Focus Mode and per-dock View toggles
 - Disconnect banner with manual Enter/button reconnect per session
+- Local Filer: native folder chooser, directory-first listing of one
+  chosen folder (enter subdirectories, up, refresh, filter, select), capped
+  at 500 entries. Current-directory CRUD only: new folder, new empty file
+  (create-exclusive), copy a file to a new exclusive name, and move a file
+  or *empty* folder to the system Trash after a native confirmation —
+  symlinks are refused, no rename/move, no recursion, files are never
+  opened or launched
+- Remote SFTP Filer: graphical browse/download/upload bound to a live SSH
+  or SFTP tab, via the OpenSSH `sftp` subsystem (`ssh -s sftp`, binary
+  stdio, SFTP v3). Uses existing agent/keys/known_hosts in BatchMode — no
+  prompts, nothing stored, and it can only connect to the session the user
+  already opened. Listings capped at 500 entries, files at 64 MiB; upload
+  is create-exclusive and download is write-exclusive (nothing
+  overwrites); remote entries of kind `link` are refused. Current-directory
+  CRUD: new folder, touch (create-exclusive empty file), standard v3
+  rename (never overwrites an existing target), and remove/rmdir of a
+  single file or empty folder — always after an explicit native
+  confirmation naming host + path; no recursion. One remote browser per
+  window, torn down with its session
+- Session management: rename a tab's display name, duplicate an active
+  session (tunnels excluded — each would rebind the same port), and an
+  explicit Save/Restore Workspace that snapshots whitelisted session
+  descriptors (no credentials, output, or tunnels) plus split/pane
+  preferences to localStorage. Restore is manual-only and starts remote
+  sessions on confirmation (a spawned tab may still be connecting) —
+  nothing auto-opens on startup
+- SSH forwarding manager: local (`-L`), remote (`-R`, server-side bind —
+  sshd `GatewayPorts` policy applies, trusted servers only), and dynamic
+  (`-D` SOCKS) modes; all binds fixed to 127.0.0.1, `ssh_config` bypassed
+  via `-F none`, forwards run in visible PTY tabs
+- Structured ProxyJump on SSH sessions (`-J`), carried into that tab's
+  remote SFTP browser; saved in SSH profiles and workspaces
+- tmux attach on macOS: `tmux attach-session -t =<name>` or
+  create-or-attach (`new-session -A -s`) from the fixed trusted binary
+  paths; closing the tab detaches the client only — no server management.
+  Workspace restore always attaches, never creates
+- Workbench themes: Workbench Dark (default), Harbor Light, and Harbor
+  Contrast applied to docks/dialogs and every live terminal without a
+  restart; choice persists in localStorage
+- Command Palette (⌘⇧P) over a safe action subset and an Open Tabs
+  switcher (⌘⇧O) filtering live tabs by title/endpoint; Close Tabs to
+  Right terminates the tabs after the active one with an explicit confirm
+- OneKeys (Tool > OneKeys…, ⌘T/⌘K): SSH presets (username + identity
+  *file path* — OpenSSH still handles the key itself) and Account presets
+  (literal sequential prompts + per-connection replies); bindings attach
+  to exact profile+endpoint fingerprints (incl. serial path and SSH
+  jump endpoint) via the Manager's Sessions page.
+  No credentials, key bytes, or replies are ever stored
+- Quick Bar (View ▸ Quick Bar) + Quick Commands manager (Tool menu): named
+  groups of send-text commands with labels, fixed icon glyphs, optional
+  backslash escapes (strict set: \\ \0 \a \b \t \n \v \f \r,
+  octal \NNN, \xHH, \uHHHH, \cX, \mX), append-Enter, and per-command
+  system scope. Sends go to the focused Sender target only — control-code
+  payloads are reviewed before sending, never broadcast or auto-run.
+- Sync Input (Tool ▸ Sync Input…): mirror trusted keyboard input to up to
+  four runtime channels (A–D). Keyboard only — paste, IME, protocol
+  replies, OneKey replies, Quick Bar and Sender text are never mirrored;
+  per-pane banner offers Leave Channel / Stop All, and >2-member channels
+  require confirmation.
+- System hint per session (auto/linux/macos/cmd/powershell/generic): scopes
+  Quick Commands and Sender suggestions only; "auto" maps local shell to
+  the host OS and remotes to generic — it never changes remote behavior.
+- Terminal type + bidirectional encoding: New Session TERM row advertises
+  PTY `TERM` (local/SSH/SFTP/tmux) or Telnet `TTYPE`; byte transports
+  (TCP/Telnet/serial) and Unix PTYs support utf8 plus iso-8859-1,
+  windows-1252, gb18030, shift_jis, big5, euc-kr both directions.
+  Windows ConPTY and interactive SFTP stay UTF-8; unsupported choices are
+  rejected at session resolve, never silently reinterpreted
+- Serial line settings: data bits 5-8, stop bits 1-2, parity none/even/odd,
+  flow none/RTS-CTS/XON-XOFF (defaults 8-N-1); saved in serial profiles and
+  workspaces (hardware itself untested in CI)
+- Manual session output logging: native pickers + warning, exclusive `wx`
+  file, output-only capture after enable (never typed input), 16 MiB cap,
+  stops on backpressure instead of stalling the terminal
 - Separate native packages per platform (ZIP artifacts)
 
-Harbor Terminal is an original implementation. It is **not** a fork,
-repackaging, or derivative of WindTerm or any other terminal project, and it
-does not include features beyond those listed above.
+Harbor Terminal is an original implementation. Its docked workbench layout
+was inspired by a WindTerm reference **screenshot** (visual inspiration
+only). It is **not** a fork, repackaging, or derivative of WindTerm or any
+other terminal project — no upstream code, assets, branding, or UI
+resources were copied — and it does not include features beyond those
+listed above.
 
 ### Compatibility gaps vs. WindTerm
 
 This is **not** a WindTerm clone and does not claim parity. Notable gaps:
 
-- SFTP is the interactive system `sftp` CLI, not a dual-pane GUI file
-  manager / drag-and-drop transfer view (the Filer dock browses local
-  folders read-only and links to live SFTP command-line tabs; there is no
-  remote file browser)
-- Tunnels are loopback-bound local forwards only: no remote (`-R`),
-  dynamic (`-D`), or non-localhost binds; `ssh_config` is bypassed so
-  user-defined forwards/proxies do not apply; no tunnel manager beyond
-  start/stop on its own terminal tab
-- No tab/remote session restore, no synchronized input
-- No remote (`-R`) or dynamic (`-D`) forwarding, jump hosts, ProxyJump
-  UI, agent-forwarding controls, or SSH key management — tunnels are
-  loopback local forwards only and bypass `ssh_config`
+- The remote Filer is deliberately minimal: browse, single-file
+  download/upload, and current-directory mkdir/touch/rename/remove/rmdir
+  only — no recursive transfers or deletes, no resume, no chmod or
+  multi-select
+- Local Filer has no rename/move (no safe cross-platform no-replace)
+- Tunnels: loopback-bound local forwards, remote (`-R`) server-side
+  binds (sshd `GatewayPorts` policy may override), and dynamic (`-D`)
+  SOCKS on 127.0.0.1; `ssh_config` is bypassed so user-defined
+  forwards/proxies do not apply
+- Workspace restore is manual and descriptors-only — no output/history/credential/PTY restoration, no startup auto-reconnect, no synchronized input
+- No jump-hosts/ProxyJump UI, agent-forwarding controls, or SSH key
+  management — all binds are loopback-local and bypass `ssh_config`
 - No tmux/screen integration, no session restore
-- No modem file-transfer protocols (X/Y/ZMODEM, Kermit)
+- Modem transfer (Tool → Modem Transfer…): X/Y/ZMODEM, one file ≤ 8 MiB,
+  explicit start only, over local/SSH/tmux PTY (macOS/Linux), raw TCP, or
+  8-bit serial without XON/XOFF — not Telnet/ConPTY; no Kermit
 - No themes beyond the built-in dark palette, no font/ligature settings,
   no snippets, no synchronize-input, no SSH GUI config dialogs
 - Raw TCP/Telnet are byte terminals, not binary file-transfer tools
@@ -123,6 +211,8 @@ trigger, non-cancelling `harbor-release` concurrency group):
    creates the GitHub Release with both ZIPs and the sums file via
    `gh release create` (draft-then-publish; nothing is clobbered or
    deleted).
+
+The CI workflow's `publish_release` input defaults to a real release on manual dispatch; `publish_release=false` runs the build + extracted-package smoke only (validation/test-only).
 
 To ship a release: bump `version` in `package.json` (and lockfile) to a new
 numeric `x.y.z`, push to `main`, then dispatch the workflow. If a release

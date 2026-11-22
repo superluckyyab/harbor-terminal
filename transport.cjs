@@ -5,8 +5,8 @@
 // onExit fires exactly once with { exitCode, signal }.
 
 const net = require('node:net');
-const { StringDecoder } = require('node:string_decoder');
 const { TelnetProtocol } = require('./telnet.cjs');
+const { makeDecoder, encodeText } = require('./terminal-codec.cjs');
 
 const CONNECT_TIMEOUT_MS = 10_000;
 
@@ -48,10 +48,17 @@ function makeAdapter() {
 function createSocketTransport(descriptor) {
   const adapter = makeAdapter();
   const isTelnet = descriptor.kind === 'telnet';
-  const proto = isTelnet ? new TelnetProtocol() : null;
-  const decoder = new StringDecoder('utf8');
+  const proto = isTelnet ? new TelnetProtocol({ terminalType: descriptor.terminalType }) : null;
+  // Session encoding: charset-decode inbound AFTER Telnet negotiation has
+  // stripped control bytes; charset-encode outbound BEFORE Telnet escaping.
+  const encoding = descriptor.encoding || 'utf8';
+  let decoder = makeDecoder(encoding);
   let finished = false;
   let timer = null;
+  // Binary receiver (modem transfer): while set, inbound bytes bypass the
+  // text decoder entirely and go to the callback — a fragmented multibyte
+  // char is flushed first so no partial char is lost to binary mode.
+  let binaryReceiver = null;
 
   const socket = net.connect({ host: descriptor.host, port: descriptor.port });
   socket.setNoDelay(true);
@@ -66,7 +73,10 @@ function createSocketTransport(descriptor) {
     if (timer) clearTimeout(timer);
     if (proto) {
       const trailing = proto.end();
-      if (trailing.length > 0) adapter.emitData(decoder.write(trailing));
+      if (trailing.length > 0) {
+        const text = decoder.write(trailing);
+        if (text) adapter.emitData(text);
+      }
     }
     const tail = decoder.end();
     if (tail) adapter.emitData(tail);
@@ -77,14 +87,22 @@ function createSocketTransport(descriptor) {
 
   socket.on('data', (chunk) => {
     if (finished) return;
+    if (binaryReceiver) {
+      try { binaryReceiver(chunk); } catch { /* modem handler error */ }
+      return;
+    }
     if (proto) {
       const { data, reply } = proto.processInbound(chunk);
       if (reply.length > 0) {
         try { socket.write(reply); } catch { /* closed */ }
       }
-      if (data.length > 0) adapter.emitData(decoder.write(data));
+      if (data.length > 0) {
+        const text = decoder.write(data);
+        if (text) adapter.emitData(text);
+      }
     } else {
-      adapter.emitData(decoder.write(chunk));
+      const text = decoder.write(chunk);
+      if (text) adapter.emitData(text);
     }
   });
   socket.once('error', (err) => {
@@ -94,11 +112,15 @@ function createSocketTransport(descriptor) {
     finish(0, null, '\r\n\x1b[90m[connection closed]\x1b[0m\r\n');
   });
 
+  // True only when the payload was accepted/enqueued; socket.write()==false
+  // is backpressure (still accepted), a closed/finished transport is false.
   adapter.write = (text) => {
-    if (finished || socket.destroyed) return;
+    if (finished || socket.destroyed) return false;
     try {
-      socket.write(proto ? proto.encodeOutbound(text) : text);
-    } catch { /* closed */ }
+      socket.write(proto ? proto.encodeOutbound(encodeText(text, encoding))
+        : encodeText(text, encoding));
+      return true;
+    } catch { return false; }
   };
   adapter.resize = (cols, rows) => {
     if (!proto || finished || socket.destroyed) return;
@@ -111,6 +133,28 @@ function createSocketTransport(descriptor) {
     finish(0, 'SIGTERM');
   };
 
+  // Binary transfer hooks — raw TCP only (Telnet NVT translates bytes and
+  // is deliberately not modem-capable this slice): hooks exist only when
+  // no TelnetProtocol is in the path.
+  if (!proto) {
+    adapter.setBinaryReceiver = (cb) => {
+      // Entering/leaving binary mode flushes the decoder tail and installs
+      // a fresh decoder so binary bytes can never corrupt later text.
+      const tail = decoder.end();
+      if (tail) adapter.emitData(tail);
+      decoder = makeDecoder(encoding);
+      binaryReceiver = typeof cb === 'function' ? cb : null;
+    };
+    adapter.writeRaw = (buf) => {
+      if (finished || socket.destroyed || !socket.writable) return false;
+      // Refuse to pile up more than 256 KiB of queued output — a peer
+      // sending wrong ACKs cannot balloon the local write buffer.
+      if ((socket.writableLength || 0) + buf.length > 256 * 1024) return false;
+      try { socket.write(buf); return true; }
+      catch { return false; }
+    };
+  }
+
   return adapter;
 }
 
@@ -121,7 +165,8 @@ function createSocketTransport(descriptor) {
 // constructor failure propagates (IPC rejection).
 function createSerialTransport(descriptor, openFactory) {
   const adapter = makeAdapter();
-  const decoder = new StringDecoder('utf8');
+  const encoding = descriptor.encoding || 'utf8';
+  let decoder = makeDecoder(encoding);
   let finished = false;
 
   const makePort = openFactory || ((opts) => {
@@ -130,18 +175,26 @@ function createSerialTransport(descriptor, openFactory) {
   });
 
   // May throw synchronously -> IPC rejection before any session exists.
+  let binaryReceiver = null;
   const port = makePort({
     path: descriptor.path,
     baudRate: descriptor.baudRate,
     dataBits: descriptor.dataBits,
     stopBits: descriptor.stopBits,
     parity: descriptor.parity,
+    rtscts: descriptor.rtscts === true,
+    xon: descriptor.xon === true,
+    xoff: descriptor.xoff === true,
     autoOpen: false,
   });
 
   const finish = (exitCode, signal, prefix) => {
     if (finished) return;
     finished = true;
+    // Flush the codec at every termination path (error/kill included —
+    // `finished` already guards the close handler from a second flush).
+    const tail = decoder.end();
+    if (tail) adapter.emitData(tail);
     if (prefix) adapter.emitData(prefix);
     try {
       if (port.isOpen) port.close(() => {});
@@ -150,7 +203,13 @@ function createSerialTransport(descriptor, openFactory) {
   };
 
   port.on('data', (chunk) => {
-    if (!finished) adapter.emitData(decoder.write(chunk));
+    if (finished) return;
+    if (binaryReceiver) {
+      try { binaryReceiver(chunk); } catch { /* modem handler error */ }
+      return;
+    }
+    const text = decoder.write(chunk);
+    if (text) adapter.emitData(text);
   });
   // Non-throwing error listener: reports once before finish, swallows after.
   port.on('error', (err) => {
@@ -158,18 +217,35 @@ function createSerialTransport(descriptor, openFactory) {
     finish(1, null, `\r\n\x1b[31m[serial error: ${sanitizeError(err)}]\x1b[0m\r\n`);
   });
   port.on('close', () => {
-    if (finished) return;
-    const tail = decoder.end();
-    finish(0, null, (tail || '') + '\r\n\x1b[90m[serial port closed]\x1b[0m\r\n');
+    finish(0, null, '\r\n\x1b[90m[serial port closed]\x1b[0m\r\n');
   });
 
+  // A not-yet-open (or closed) port cannot receive — honest false.
   adapter.write = (text) => {
-    if (finished || !port.isOpen) return;
-    try { port.write(text); } catch { /* closed */ }
+    if (finished || !port.isOpen) return false;
+    try { port.write(encodeText(text, encoding)); return true; }
+    catch { return false; }
   };
   adapter.resize = () => { /* no NAWS equivalent on serial */ };
   adapter.kill = () => {
     finish(0, 'SIGTERM');
+  };
+
+  adapter.setBinaryReceiver = (cb) => {
+    // Fresh decoder on enter AND exit: a fragmented char is flushed first,
+    // and binary wire bytes can never corrupt later text.
+    const tail = decoder.end();
+    if (tail) adapter.emitData(tail);
+    decoder = makeDecoder(encoding);
+    binaryReceiver = typeof cb === 'function' ? cb : null;
+  };
+  // An unopened port cannot receive bytes — honest false, same rule as
+  // text writes. Same 256 KiB queued bound applies where observable.
+  adapter.writeRaw = (buf) => {
+    if (finished || !port.isOpen) return false;
+    if ((port.writableLength || 0) + buf.length > 256 * 1024) return false;
+    try { port.write(buf); return true; }
+    catch { return false; }
   };
 
   queueMicrotask(() => {

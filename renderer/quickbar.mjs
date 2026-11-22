@@ -1,0 +1,251 @@
+import { interpretEscapes } from './terminal-text.mjs';
+// Quick Commands — pure data model and bounded storage sanitize for the
+// Quick Bar. No DOM. Commands carry a label, a fixed icon glyph, authored
+// text, an append-Enter flag, and a system scope; nothing is recorded from
+// terminals and no secret is ever auto-saved or auto-sent.
+
+export const QUICKBAR_STORAGE_KEY = 'harbor.quickbar.v1';
+export const QUICKBAR_VERSION = 1;
+export const MAX_GROUPS = 12;
+export const MAX_COMMANDS = 80;      // total across all groups
+export const MAX_GROUP_NAME = 64;
+export const MAX_LABEL = 64;
+export const MAX_TEXT = 4096;        // serialized authored text per command
+export const MAX_STORE_CHARS = 128 * 1024; // aggregate serialized cap
+
+// Fixed set of original safe glyphs; '' means no icon.
+export const ICONS = Object.freeze(['', '▶', '★', '⚙', '⏎', '↻', '⌘', '⚡', '✎', '☰']);
+
+// Command system scope: 'any' applies to every endpoint; otherwise the
+// command matches only sessions whose effective system equals this value.
+export const COMMAND_SCOPES = Object.freeze(
+  ['any', 'linux', 'macos', 'cmd', 'powershell', 'generic']);
+
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function hasControls(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) return true;
+  }
+  return false;
+}
+
+export function cleanGroupName(v) {
+  if (typeof v !== 'string') throw new Error('Group name must be text');
+  const s = v.trim();
+  if (s.length < 1 || s.length > MAX_GROUP_NAME || hasControls(s)) {
+    throw new Error(`Group name must be 1–${MAX_GROUP_NAME} printable characters`);
+  }
+  return s;
+}
+
+export function cleanLabel(v) {
+  if (typeof v !== 'string') throw new Error('Label must be text');
+  const s = v.trim();
+  if (s.length < 1 || s.length > MAX_LABEL || hasControls(s)) {
+    throw new Error(`Label must be 1–${MAX_LABEL} printable characters`);
+  }
+  return s;
+}
+
+// Authored command text: allows backslash escapes and newlines the user
+// typed deliberately; disallows only NUL (use \0) and overlength.
+export function cleanText(v) {
+  if (typeof v !== 'string') throw new Error('Command text must be text');
+  if (v.length > MAX_TEXT || v.includes('\x00')) {
+    throw new Error(`Command text must be at most ${MAX_TEXT} characters without NUL`);
+  }
+  return v;
+}
+
+export function cleanIcon(v) {
+  if (v === undefined || v === null || v === '') return '';
+  if (!ICONS.includes(v)) throw new Error('Unknown icon');
+  return v;
+}
+
+export function cleanScope(v) {
+  if (v === undefined || v === null || v === '') return 'any';
+  if (!COMMAND_SCOPES.includes(v)) throw new Error('Unknown system scope');
+  return v;
+}
+
+function cleanId(v) {
+  return typeof v === 'string' && /^[0-9a-zA-Z_-]{1,64}$/.test(v) ? v : null;
+}
+
+export function makeGroup(name) {
+  return { id: crypto.randomUUID(), name: cleanGroupName(name), commands: [] };
+}
+
+export function makeCommand(fields = {}) {
+  return {
+    id: fields.id && cleanId(fields.id) ? fields.id : crypto.randomUUID(),
+    label: cleanLabel(fields.label || 'command'),
+    icon: cleanIcon(fields.icon),
+    text: cleanText(fields.text || ''),
+    appendEnter: fields.appendEnter === true,
+    escapes: fields.escapes === true,
+    scope: cleanScope(fields.scope),
+  };
+}
+
+export function commandCount(store) {
+  let n = 0;
+  for (const g of store.groups) n += g.commands.length;
+  return n;
+}
+
+// Throws on invalid draft; returns a clean store (new object).
+export function validateQuickBar(draft) {
+  if (!isPlainObject(draft) || !Array.isArray(draft.groups)) {
+    throw new Error('Quick Commands data must contain groups');
+  }
+  if (draft.groups.length > MAX_GROUPS) {
+    throw new Error(`At most ${MAX_GROUPS} groups`);
+  }
+  const groups = [];
+  const names = new Set();
+  const ids = new Set();
+  const prefs = cleanPrefs(draft.prefs);
+  let total = 0;
+  for (const g of draft.groups) {
+    const name = cleanGroupName(isPlainObject(g) ? g.name : '');
+    if (names.has(name)) throw new Error(`Duplicate group name: ${name}`);
+    names.add(name);
+    if (!Array.isArray(g.commands)) throw new Error('Group must contain commands');
+    total += g.commands.length;
+    if (total > MAX_COMMANDS) throw new Error(`At most ${MAX_COMMANDS} commands total`);
+    const commands = [];
+    for (const c of g.commands) {
+      const cmd = makeCommand(isPlainObject(c) ? c : {});
+      if (ids.has(cmd.id)) cmd.id = crypto.randomUUID();
+      ids.add(cmd.id);
+      // Draft validation catches unusable commands at OK time (the draft
+      // stays open on error — nothing is silently dropped or saved).
+      if (!cmd.appendEnter && cmd.text.trim() === '') {
+        throw new Error(`Command "${cmd.label}" needs text or Append Enter`);
+      }
+      if (cmd.escapes) {
+        try { interpretEscapes(cmd.text); } catch (e) {
+          throw new Error(`Command "${cmd.label}": ${e.message}`);
+        }
+      }
+      commands.push(cmd);
+    }
+    groups.push({ id: cleanId(g.id) || crypto.randomUUID(), name, commands });
+  }
+  return { version: QUICKBAR_VERSION, groups, prefs };
+}
+
+// Bar/manager display prefs — strict booleans with documented defaults.
+export function cleanPrefs(v) {
+  const p = isPlainObject(v) ? v : {};
+  return {
+    multi: p.multi === true,
+    groupTitle: p.groupTitle !== false,
+    alpha: p.alpha === true,
+  };
+}
+
+// Lenient load: malformed fields are dropped/defaulted, never thrown.
+export function sanitizeQuickBar(raw) {
+  const store = { version: QUICKBAR_VERSION, groups: [], prefs: cleanPrefs(null) };
+  if (!isPlainObject(raw) || raw.version !== QUICKBAR_VERSION
+    || !Array.isArray(raw.groups)) return store;
+  store.prefs = cleanPrefs(raw.prefs);
+  const ids = new Set();
+  let total = 0;
+  const names = new Set();
+  for (const g of raw.groups) {
+    if (store.groups.length >= MAX_GROUPS) break;
+    if (!isPlainObject(g)) continue;
+    let name;
+    try { name = cleanGroupName(g.name); } catch { continue; }
+    // Duplicate stored group names are renamed deterministically — a
+    // corrupt file should never merge or drop groups silently.
+    if (names.has(name)) {
+      let suffix = 2;
+      while (names.has(`${name.slice(0, MAX_GROUP_NAME - 4)} (${suffix})`)) suffix += 1;
+      name = `${name.slice(0, MAX_GROUP_NAME - 4)} (${suffix})`;
+    }
+    names.add(name);
+    const commands = [];
+    if (Array.isArray(g.commands)) {
+      for (const c of g.commands) {
+        if (total >= MAX_COMMANDS) break;
+        if (!isPlainObject(c)) continue;
+        try {
+          // Field-tolerant: a bad icon/scope defaults rather than dropping
+          // an otherwise valid command; label/text stay required.
+          const cmd = {
+            id: cleanId(c.id) || crypto.randomUUID(),
+            label: cleanLabel(c.label),
+            icon: ICONS.includes(c.icon) ? c.icon : '',
+            text: cleanText(c.text),
+            appendEnter: c.appendEnter === true,
+            escapes: c.escapes === true,
+            scope: COMMAND_SCOPES.includes(c.scope) ? c.scope : 'any',
+          };
+          if (ids.has(cmd.id)) cmd.id = crypto.randomUUID();
+          ids.add(cmd.id);
+          commands.push(cmd);
+          total += 1;
+        } catch { /* drop malformed command */ }
+      }
+    }
+    store.groups.push({ id: cleanId(g.id) || crypto.randomUUID(), name, commands });
+  }
+  return store;
+}
+
+export function emptyQuickBar() {
+  return { version: QUICKBAR_VERSION, groups: [], prefs: cleanPrefs(null) };
+}
+
+export function loadQuickBar(storage) {
+  const st = storage || (typeof localStorage !== 'undefined' ? localStorage : null);
+  if (!st) return emptyQuickBar();
+  try {
+    const raw = st.getItem(QUICKBAR_STORAGE_KEY);
+    if (!raw || raw.length > MAX_STORE_CHARS) return emptyQuickBar();
+    return sanitizeQuickBar(JSON.parse(raw));
+  } catch {
+    return emptyQuickBar();
+  }
+}
+
+// Returns true only when the previous value was fully replaced. A refused
+// write (oversized payload, quota error) leaves the old data intact.
+export function saveQuickBar(draft, storage) {
+  const st = storage || (typeof localStorage !== 'undefined' ? localStorage : null);
+  if (!st) return false;
+  let serialized;
+  try {
+    serialized = JSON.stringify(validateQuickBar(draft));
+  } catch {
+    return false;
+  }
+  if (serialized.length > MAX_STORE_CHARS) return false;
+  try {
+    st.setItem(QUICKBAR_STORAGE_KEY, serialized);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Commands visible for a session's effective system, in group order;
+// alphabetical presentation is a UI choice handled by the caller.
+export function commandsForSystem(store, system) {
+  const out = [];
+  for (const g of store.groups) {
+    for (const c of g.commands) {
+      if (c.scope === 'any' || c.scope === system) out.push({ group: g.name, command: c });
+    }
+  }
+  return out;
+}

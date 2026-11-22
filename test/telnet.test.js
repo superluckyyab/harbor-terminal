@@ -156,3 +156,22 @@ test('escaped IAC IAC yields literal 0xff byte', () => {
   const r = t.processInbound(cmd(0x61, IAC, IAC, 0x62));
   assert.deepEqual([...r.data], [0x61, 0xff, 0x62]);
 });
+
+test('custom terminalType answers TTYPE with its own bytes; invalid rejected', () => {
+  const t = new TelnetProtocol({ terminalType: 'vt100' });
+  t.processInbound(cmd(IAC, DO, OPT_TTYPE));
+  const r = t.processInbound(cmd(IAC, SB, OPT_TTYPE, TTYPE_SEND, IAC, SE));
+  assert.deepEqual(
+    [...r.reply],
+    [IAC, SB, OPT_TTYPE, 0, ...Buffer.from('vt100'), IAC, SE],
+  );
+  assert.throws(() => new TelnetProtocol({ terminalType: 'ansi' }), /terminal type/i);
+  assert.throws(() => new TelnetProtocol({ terminalType: 'xterm;evil' }), /terminal type/i);
+});
+
+test('encodeOutbound accepts a pre-encoded Buffer (CR/IAC rules still apply)', () => {
+  const t = new TelnetProtocol();
+  // iso-8859-1 'é' (0xE9) + literal 0xff byte + lone CR — escaping still runs.
+  const out = t.encodeOutbound(Buffer.from([0x41, 0xe9, 0xff, 0x0d, 0x42]));
+  assert.deepEqual([...out], [0x41, 0xe9, 0xff, 0xff, 0x0d, 0x0a, 0x42]);
+});

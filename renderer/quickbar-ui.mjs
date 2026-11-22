@@ -1,0 +1,523 @@
+// Quick Bar UI — the hidden-by-default command row plus the Quick
+// Commands manager dialog. Authored commands are sent to exactly the
+// currently captured Sender target (one live terminal, never a broadcast);
+// dangerous payloads (control codes / append Enter) get a review prompt.
+
+import {
+  QUICKBAR_STORAGE_KEY, MAX_GROUPS, MAX_COMMANDS, MAX_LABEL, MAX_TEXT,
+  ICONS, COMMAND_SCOPES,
+  loadQuickBar, saveQuickBar, sanitizeQuickBar, validateQuickBar,
+  makeGroup, makeCommand, commandCount, commandsForSystem,
+} from './quickbar.mjs';
+import { interpretEscapes, needsSendReview } from './terminal-text.mjs';
+
+const VISIBLE_KEY = 'harbor.quickbar.visible';
+const SCOPE_LABELS = {
+  any: 'Any system', linux: 'Linux', macos: 'macOS',
+  cmd: 'Windows cmd', powershell: 'PowerShell', generic: 'Generic/other',
+};
+
+export function createQuickBar(deps) {
+  const { $, setStatus, promptDialog, target, effectiveSystem, write } = deps;
+  const bar = $('quickbar');
+  const groupSel = $('qb-group');
+  const buttonsHost = $('qb-buttons');
+  const targetEl = $('qb-target');
+  const dlg = $('qb-manager');
+  const errEl = $('qbm-error');
+
+  let store = loadQuickBar();
+  let draft = null;          // deep copy while the manager is open
+  let draftGroup = 0;        // selected group index in draft
+  let draftCmd = -1;         // selected command index in draftGroup
+
+  // ---------- visibility ----------
+
+  function setVisible(v, { announce = true } = {}) {
+    bar.hidden = !v;
+    try { localStorage.setItem(VISIBLE_KEY, v ? '1' : '0'); } catch { /* private mode */ }
+    if (v) renderBar();
+    if (announce) setStatus(v ? 'Quick Bar shown.' : 'Quick Bar hidden.');
+  }
+  function visible() { return !bar.hidden; }
+
+  // ---------- the bar ----------
+
+  let lastTargetKey = null;
+  function updateTarget() {
+    const t = target();
+    const key = t ? `${t.id}:${deps.effectiveSystem ? deps.effectiveSystem(t) : ''}` : '';
+    targetEl.textContent = t ? `→ ${t.nameSpan.textContent}` : '';
+    targetEl.title = 'Commands go to the terminal you last focused (the Sender target)';
+    // Re-render only when the target (or its effective system scope)
+    // changed — an unchanged focus hop must not rebuild the buttons
+    // underneath the user or steal focus.
+    if (key !== lastTargetKey) {
+      lastTargetKey = key;
+      if (!bar.hidden) renderBar();
+    }
+  }
+
+  function orderedCommands(group) {
+    const cmds = [...group.commands];
+    if (store.prefs.alpha) {
+      cmds.sort((a, b) => a.label.localeCompare(b.label) || a.text.localeCompare(b.text));
+    }
+    return cmds;
+  }
+
+  function renderBar() {
+    if (bar.hidden) return;
+    {
+      const t = target();
+      lastTargetKey = t ? `${t.id}:${deps.effectiveSystem ? deps.effectiveSystem(t) : ''}` : '';
+      targetEl.textContent = t ? `→ ${t.nameSpan.textContent}` : '';
+    }
+    const prev = groupSel.value;
+    groupSel.innerHTML = '';
+    for (const g of store.groups) {
+      const o = document.createElement('option');
+      o.value = g.id; o.textContent = g.name;
+      groupSel.appendChild(o);
+    }
+    const multi = store.prefs.multi && store.groups.length > 0;
+    groupSel.hidden = multi;
+    if (!multi) {
+      if (![...groupSel.options].some((o) => o.value === prev)) {
+        groupSel.value = store.groups[0] ? store.groups[0].id : '';
+      } else groupSel.value = prev;
+    }
+    buttonsHost.innerHTML = '';
+    const groups = multi ? store.groups
+      : store.groups.filter((g) => g.id === groupSel.value);
+    for (const g of groups) {
+      if (multi && store.prefs.groupTitle) {
+        const h = document.createElement('span');
+        h.className = 'qb-heading';
+        h.textContent = g.name;
+        buttonsHost.appendChild(h);
+      }
+      const sys = currentSystem();
+      for (const cmd of orderedCommands(g)) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'qb-cmd';
+        b.dataset.cmdId = cmd.id;
+        b.textContent = `${cmd.icon ? `${cmd.icon} ` : ''}${cmd.label}`;
+        const scoped = cmd.scope === 'any' || cmd.scope === sys;
+        b.title = `${cmd.text.length > 80 ? `${cmd.text.slice(0, 80)}…` : cmd.text}`
+          + `\n(scope: ${SCOPE_LABELS[cmd.scope] || cmd.scope})`
+          + (scoped ? '' : `\nUnavailable for the target system (${sys})`);
+        b.disabled = !scoped;
+        b.addEventListener('click', () => { void sendCommand(cmd.id); });
+        buttonsHost.appendChild(b);
+      }
+    }
+    if (buttonsHost.childElementCount === 0) {
+      const s = document.createElement('span');
+      s.className = 'quiet';
+      s.textContent = 'No quick commands — Tool ▸ Quick Commands… to add some.';
+      buttonsHost.appendChild(s);
+    }
+  }
+
+  groupSel.addEventListener('change', renderBar);
+  $('qb-gear').addEventListener('click', () => openManager());
+
+  // ---------- sending ----------
+
+  function currentSystem() {
+    const t = target();
+    return (t && deps.effectiveSystem) ? deps.effectiveSystem(t) : 'generic';
+  }
+
+  function scopeOk(cmd) {
+    const sys = currentSystem();
+    return cmd.scope === 'any' || cmd.scope === sys;
+  }
+
+  function findCommand(id) {
+    for (const g of store.groups) {
+      const c = g.commands.find((x) => x.id === id);
+      if (c) return c;
+    }
+    return null;
+  }
+
+  async function sendCommand(id) {
+    const cmd = findCommand(id);
+    if (!cmd) return;
+    const t = target();
+    if (!t || t.disposed || t.exited || !t.sessionReady || t.kind === 'tunnel'
+      || t.localMode || t.readOnly) {
+      setStatus('Quick Bar: focus a live terminal first — commands go to the Sender target.', true);
+      return;
+    }
+    if (!scopeOk(cmd)) {
+      setStatus(`Quick Bar: "${cmd.label}" is scoped to ${SCOPE_LABELS[cmd.scope] || cmd.scope}.`, true);
+      return;
+    }
+    let text;
+    try {
+      text = cmd.escapes ? interpretEscapes(cmd.text) : cmd.text;
+    } catch (err) {
+      setStatus(`Quick Bar: ${err.message}`, true);
+      return;
+    }
+    if (cmd.appendEnter) text += '\r';
+    const targetId = t.id;
+    const targetName = t.nameSpan.textContent;
+    // Any payload that can submit/run (line break or control code) is
+    // reviewed before it leaves the renderer.
+    if (needsSendReview(text)) {
+      const preview = text.length > 120 ? `${text.slice(0, 120)}…` : text;
+      const go = await promptDialog({
+        title: 'Send Command',
+        note: `Send to ${targetName}:\n${JSON.stringify(preview)}`,
+        okLabel: 'Send',
+      });
+      if (go === null) return;
+      const now = target();
+      if (!now || now.id !== targetId || now.disposed || now.exited
+        || now.localMode || now.readOnly) {
+        setStatus('Quick Bar: target changed or closed — nothing sent.', true);
+        return;
+      }
+      // Re-check scope after the review dialog — the target's system could
+      // have changed underneath the open prompt.
+      if (!scopeOk(cmd)) {
+        setStatus(`Quick Bar: "${cmd.label}" is now out of scope — nothing sent.`, true);
+        return;
+      }
+    }
+    try {
+      const ok = await (write ? write(targetId, text) : window.harbor.write(targetId, text));
+      if (ok === true) {
+        setStatus(`Sent "${cmd.label}" to ${targetName}.`);
+      } else {
+        setStatus(`Quick Bar: ${targetName} is no longer live.`, true);
+      }
+    } catch (err) {
+      setStatus(`Quick Bar send failed: ${err.message || err}`, true);
+    }
+  }
+
+  // ---------- manager dialog ----------
+
+  function err(msg) {
+    errEl.textContent = msg || '';
+    errEl.hidden = !msg;
+  }
+
+  function currentGroup() { return draft ? draft.groups[draftGroup] || null : null; }
+  function currentCommand() {
+    const g = currentGroup();
+    return g && g.commands[draftCmd] ? g.commands[draftCmd] : null;
+  }
+
+  function renderGroupPicker() {
+    const sel = $('qbm-group');
+    sel.innerHTML = '';
+    for (const g of draft.groups) {
+      const o = document.createElement('option');
+      o.value = g.id; o.textContent = g.name;
+      sel.appendChild(o);
+    }
+    const g = currentGroup();
+    sel.value = g ? g.id : '';
+    $('qbm-gremove').disabled = draft.groups.length <= 0;
+    $('qbm-gadd').disabled = draft.groups.length >= MAX_GROUPS;
+    $('qbm-gdup').disabled = !g;
+  }
+
+  function renderList() {
+    const list = $('qbm-list');
+    list.innerHTML = '';
+    const multi = $('qbm-multi').checked && draft.groups.length > 1;
+    const showTitle = $('qbm-gtitle').checked;
+    const groups = multi ? draft.groups
+      : [currentGroup()].filter(Boolean);
+    for (const g of groups) {
+      if (multi && showTitle) {
+        const h = document.createElement('li');
+        h.className = 'qbm-heading';
+        h.textContent = g.name;
+        list.appendChild(h);
+      }
+      let cmds = g.commands.map((c, i) => ({ c, i }));
+      if ($('qbm-alpha').checked) {
+        cmds = [...cmds].sort((a, b) => a.c.label.localeCompare(b.c.label));
+      }
+      for (const { c, i } of cmds) {
+        const li = document.createElement('li');
+        li.className = 'qbm-item';
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'qbm-item-btn';
+        b.textContent = `${c.icon ? `${c.icon} ` : ''}${c.label}`;
+        b.title = c.text;
+        if (g === currentGroup() && i === draftCmd) li.classList.add('active');
+        b.addEventListener('click', () => {
+          commitEditor();
+          draftGroup = draft.groups.indexOf(g);
+          draftCmd = i;
+          renderAll();
+        });
+        li.appendChild(b);
+        list.appendChild(li);
+      }
+    }
+    if (list.childElementCount === 0) {
+      const li = document.createElement('li');
+      li.className = 'qbm-empty quiet';
+      li.textContent = 'No commands — Add creates one in the selected group.';
+      list.appendChild(li);
+    }
+    const g = currentGroup();
+    $('qbm-remove').disabled = draftCmd < 0;
+    $('qbm-dup').disabled = draftCmd < 0;
+    $('qbm-up').disabled = !(g && draftCmd > 0);
+    $('qbm-down').disabled = !(g && draftCmd >= 0 && draftCmd < g.commands.length - 1);
+    $('qbm-add').disabled = !g || commandCount(draft) >= MAX_COMMANDS;
+  }
+
+  function fillEditor() {
+    const c = currentCommand();
+    $('qbm-label').value = c ? c.label : '';
+    $('qbm-icon').value = c ? c.icon : '';
+    $('qbm-text').value = c ? c.text : '';
+    $('qbm-enter').checked = c ? c.appendEnter : false;
+    $('qbm-escapes').checked = c ? c.escapes : false;
+    $('qbm-scope').value = c ? c.scope : 'any';
+    const dis = !c;
+    for (const id of ['qbm-label', 'qbm-icon', 'qbm-text', 'qbm-enter', 'qbm-escapes', 'qbm-scope']) {
+      $(id).disabled = dis;
+    }
+  }
+
+  function renderAll() {
+    renderGroupPicker();
+    renderList();
+    fillEditor();
+    err('');
+  }
+
+  // Write editor fields back into the selected draft command.
+  function commitEditor() {
+    const c = currentCommand();
+    if (!draft || !c) return;
+    c.label = $('qbm-label').value;
+    c.icon = $('qbm-icon').value;
+    c.text = $('qbm-text').value;
+    c.appendEnter = $('qbm-enter').checked;
+    c.escapes = $('qbm-escapes').checked;
+    c.scope = $('qbm-scope').value;
+  }
+
+  // Friendly validation on top of the storage validator: catch the
+  // common draft mistakes before the generic schema error.
+  function validateDraft(d) {
+    for (const g of d.groups) {
+      for (const c of g.commands) {
+        if (!c.label || !c.label.trim()) throw new Error('Every command needs a nonblank label.');
+        if (!c.appendEnter && (!c.text || c.text.length === 0)) {
+          throw new Error(`"${c.label}" has no send text — add text or enable Append Enter.`);
+        }
+        if (c.escapes && c.text) {
+          try { interpretEscapes(c.text); }
+          catch (e2) { throw new Error(`"${c.label}": ${e2.message}`); }
+        }
+      }
+    }
+  }
+
+  async function askName(title, prefill, what) {
+    const v = await promptDialog({ title, input: true, prefill, okLabel: 'OK' });
+    if (v === null) return null;
+    const name = v.trim();
+    if (!name) { err(`${what} requires a name.`); return null; }
+    if (name.length > 64 || /[\x00-\x1f\x7f]/.test(name)) {
+      err(`${what} name must be 1–64 printable characters.`);
+      return null;
+    }
+    if (!draft) return null;
+    if (draft.groups.some((g) => g.name === name)) {
+      err(`A group named "${name}" already exists.`);
+      return null;
+    }
+    return name;
+  }
+
+  function openManager() {
+    if (dlg.open) return;
+    store = loadQuickBar(); // freshest copy
+    draft = sanitizeQuickBar(JSON.parse(JSON.stringify(store)));
+    draft.prefs = { ...store.prefs };
+    draftGroup = 0;
+    draftCmd = draft.groups[0] && draft.groups[0].commands.length ? 0 : -1;
+    $('qbm-multi').checked = store.prefs.multi;
+    $('qbm-gtitle').checked = store.prefs.groupTitle;
+    $('qbm-alpha').checked = store.prefs.alpha;
+    err('');
+    renderAll();
+    dlg.showModal();
+  }
+
+  function closeManager(commit) {
+    if (!dlg.open) return;
+    if (commit) {
+      commitEditor();
+      draft.prefs = {
+        multi: $('qbm-multi').checked,
+        groupTitle: $('qbm-gtitle').checked,
+        alpha: $('qbm-alpha').checked,
+      };
+      try {
+        validateDraft(draft); // user-facing: label/text/escape checks
+        validateQuickBar(draft);
+      } catch (e2) {
+        err(e2.message);
+        return; // draft preserved so the user can fix and retry
+      }
+      if (!saveQuickBar(draft)) {
+        err('Save failed — stored data kept unchanged (check total size).');
+        return;
+      }
+      store = loadQuickBar();
+      renderBar();
+      setStatus(`Quick Commands saved (${commandCount(store)} command(s)).`);
+    }
+    draft = null;
+    dlg.close();
+  }
+
+  $('qbm-ok').addEventListener('click', () => closeManager(true));
+  $('qbm-cancel').addEventListener('click', () => closeManager(false));
+  $('qbm-close').addEventListener('click', () => closeManager(false));
+  dlg.addEventListener('close', () => { draft = null; });
+  dlg.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeManager(false); });
+  for (const id of ['qbm-multi', 'qbm-gtitle', 'qbm-alpha']) {
+    $(id).addEventListener('change', renderList);
+  }
+  $('qbm-group').addEventListener('change', () => {
+    if (!draft) return;
+    commitEditor();
+    const i = draft.groups.findIndex((g) => g.id === $('qbm-group').value);
+    if (i >= 0) { draftGroup = i; draftCmd = -1; }
+    renderAll();
+  });
+  $('qbm-gadd').addEventListener('click', async () => {
+    const name = await askName('New Group', '', 'Group');
+    if (name === null || !draft) return;
+    if (draft.groups.length >= MAX_GROUPS) { err(`At most ${MAX_GROUPS} groups.`); return; }
+    draft.groups.push(makeGroup(name));
+    draftGroup = draft.groups.length - 1;
+    draftCmd = -1;
+    renderAll();
+  });
+  $('qbm-gdup').addEventListener('click', async () => {
+    const g = currentGroup();
+    if (!g) return;
+    const name = await askName('Duplicate Group', `${g.name} copy`, 'Group');
+    if (name === null || !draft) return;
+    if (draft.groups.length >= MAX_GROUPS) { err(`At most ${MAX_GROUPS} groups.`); return; }
+    if (commandCount(draft) + g.commands.length > MAX_COMMANDS) {
+      err(`At most ${MAX_COMMANDS} commands total.`);
+      return;
+    }
+    const copy = makeGroup(name);
+    copy.commands = g.commands.map((c) => makeCommand({ ...c, id: null }));
+    draft.groups.push(copy);
+    draftGroup = draft.groups.length - 1;
+    renderAll();
+  });
+  $('qbm-gremove').addEventListener('click', () => {
+    if (!draft || !currentGroup()) return;
+    draft.groups.splice(draftGroup, 1);
+    draftGroup = Math.min(draftGroup, draft.groups.length - 1);
+    draftCmd = -1;
+    renderAll();
+  });
+  $('qbm-add').addEventListener('click', () => {
+    if (!draft) return;
+    const g = currentGroup();
+    if (!g || commandCount(draft) >= MAX_COMMANDS) return;
+    commitEditor();
+    g.commands.push(makeCommand({ label: 'command', text: '', escapes: true }));
+    draftCmd = g.commands.length - 1;
+    renderAll();
+    $('qbm-label').focus();
+  });
+  $('qbm-remove').addEventListener('click', () => {
+    if (!draft) return;
+    const g = currentGroup();
+    if (!g || draftCmd < 0) return;
+    g.commands.splice(draftCmd, 1);
+    draftCmd = Math.min(draftCmd, g.commands.length - 1);
+    renderAll();
+  });
+  $('qbm-dup').addEventListener('click', () => {
+    if (!draft) return;
+    const g = currentGroup();
+    const c = currentCommand();
+    if (!g || !c || commandCount(draft) >= MAX_COMMANDS) return;
+    g.commands.splice(draftCmd + 1, 0, makeCommand({ ...c, id: null, label: `${c.label} copy`.slice(0, MAX_LABEL) }));
+    draftCmd += 1;
+    renderAll();
+  });
+  $('qbm-up').addEventListener('click', () => {
+    if (!draft) return;
+    const g = currentGroup();
+    if (!g || draftCmd <= 0) return;
+    commitEditor();
+    [g.commands[draftCmd - 1], g.commands[draftCmd]] = [g.commands[draftCmd], g.commands[draftCmd - 1]];
+    draftCmd -= 1;
+    renderAll();
+  });
+  $('qbm-down').addEventListener('click', () => {
+    if (!draft) return;
+    const g = currentGroup();
+    if (!g || draftCmd < 0 || draftCmd >= g.commands.length - 1) return;
+    commitEditor();
+    [g.commands[draftCmd], g.commands[draftCmd + 1]] = [g.commands[draftCmd + 1], g.commands[draftCmd]];
+    draftCmd += 1;
+    renderAll();
+  });
+
+  // Editor inputs mutate the draft immediately (still discardable via Cancel
+  // because draft is a copy).
+  for (const id of ['qbm-label', 'qbm-text']) {
+    $(id).addEventListener('input', commitEditor);
+  }
+  for (const id of ['qbm-icon', 'qbm-enter', 'qbm-escapes', 'qbm-scope']) {
+    $(id).addEventListener('change', commitEditor);
+  }
+  // populate fixed option sets
+  {
+    const iconSel = $('qbm-icon');
+    for (const ic of ICONS) {
+      const o = document.createElement('option');
+      o.value = ic; o.textContent = ic === '' ? '(none)' : ic;
+      iconSel.appendChild(o);
+    }
+    const scopeSel = $('qbm-scope');
+    for (const sc of COMMAND_SCOPES) {
+      const o = document.createElement('option');
+      o.value = sc; o.textContent = SCOPE_LABELS[sc];
+      scopeSel.appendChild(o);
+    }
+  }
+
+  return {
+    setVisible,
+    visible,
+    openManager,
+    renderBar,
+    updateTarget,
+    reload() { store = loadQuickBar(); renderBar(); },
+    store() { return store; },
+    commandsFor(system) { return commandsForSystem(store, system); },
+    maxText: MAX_TEXT,
+    storageKey: QUICKBAR_STORAGE_KEY,
+  };
+}

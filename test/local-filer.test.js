@@ -6,6 +6,7 @@ const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const filer = require('../local-filer.cjs');
+const { mutate } = filer;
 
 async function makeFixture(t) {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ht-filer-'));
@@ -148,4 +149,117 @@ test('relative path reaching outside root is refused', async (t) => {
   const root = await filer.canonicalRoot(dir);
   const rel = path.relative(root, sibling);
   await assert.rejects(() => filer.resolveInside(root, rel), /Invalid relative path/);
+});
+
+test('mutate: mkdir, create exclusive, copy exclusive, trash file/empty dir', async (t) => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'ht-filer-mut-'));
+  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+  const real = await fsp.realpath(root);
+  const trashed = [];
+  const trash = async (p) => { trashed.push(p); await fsp.rm(p, { recursive: true, force: true }); };
+
+  await mutate(real, '', 'mkdir', 'sub');
+  assert.ok((await fsp.stat(path.join(real, 'sub'))).isDirectory());
+  await fsp.writeFile(path.join(real, 'sub', 'x'), '');
+  await mutate(real, '', 'create', 'a.txt');
+  assert.equal((await fsp.readFile(path.join(real, 'a.txt'))).length, 0);
+  await assert.rejects(mutate(real, '', 'create', 'a.txt')); // exists: no overwrite
+
+  await fsp.writeFile(path.join(real, 'a.txt'), 'hello');
+  await mutate(real, '', 'copy', 'a.txt', 'b.txt');
+  assert.equal(await fsp.readFile(path.join(real, 'b.txt'), 'utf8'), 'hello');
+  await assert.rejects(mutate(real, '', 'copy', 'a.txt', 'b.txt')); // dest exists
+  await assert.rejects(mutate(real, '', 'copy', 'a.txt', 'a.txt')); // same name
+
+  await mutate(real, '', 'trash', 'b.txt', undefined, { trash });
+  assert.deepEqual(trashed, [path.join(real, 'b.txt')]);
+
+  await mutate(real, '', 'mkdir', 'emptydir');
+  await mutate(real, '', 'trash', 'emptydir', undefined, { trash });
+  assert.ok(trashed.includes(path.join(real, 'emptydir')));
+
+  // non-empty dir is refused (no recursive trash)
+  await assert.rejects(mutate(real, '', 'trash', 'sub', undefined, { trash }), /not empty/i);
+  // regular file copy only
+  await assert.rejects(mutate(real, '', 'copy', 'sub', 'subcopy'));
+  // traversal / bad names
+  await assert.rejects(mutate(real, '', 'mkdir', '../esc'));
+  await assert.rejects(mutate(real, '', 'create', 'a/b'));
+  await assert.rejects(mutate(real, '', 'trash', 'nope', undefined, { trash })); // ENOENT
+  // unknown action
+  await assert.rejects(mutate(real, '', 'unlink', 'a.txt', undefined, { trash }), /Unknown filer action/);
+});
+
+test('mutations reject symbolic links', async (t) => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ht-filer-'));
+  const real = await fsp.realpath(dir);
+  await fsp.writeFile(path.join(real, 'a.txt'), 'hello');
+  try {
+    await fsp.symlink(path.join(real, 'a.txt'), path.join(real, 'link.txt'), 'file');
+  } catch (err) {
+    if (process.platform === 'win32' && ['EPERM', 'EACCES', 'ENOTSUP'].includes(err.code)) {
+      t.skip('File symlinks unavailable on this runner');
+      return;
+    }
+    throw err;
+  }
+  const trashed = [];
+  const trash = async (p) => { trashed.push(p); };
+  await assert.rejects(mutate(real, '', 'trash', 'link.txt', undefined, { trash }), /symbolic link/);
+  await assert.rejects(mutate(real, '', 'copy', 'link.txt', 'c.txt'), /symbolic link/);
+  assert.deepEqual(trashed, []);
+});
+
+test('validateChildName: Windows rejects trailing dot/space, win punctuation, device names', () => {
+  const { validateChildName } = filer;
+  // platform-agnostic rules still apply everywhere
+  for (const n of ['a', 'file.txt', 'name with spaces', '..notes', 'a.b ']) {
+    if (n === 'a.b ') continue;
+    validateChildName(n, 'darwin');
+  }
+  // win32-only rules
+  for (const bad of [
+    'name.', 'name ', '.. ', 'a<b', 'a>b', 'a|b', 'a?b', 'a*b', 'a"b',
+    'NUL', 'nul.txt', 'CON', 'PRN', 'AUX', 'COM1', 'LPT9', 'COM¹', 'LPT²', 'lpt³',
+  ]) {
+    assert.throws(() => validateChildName(bad, 'win32'), bad);
+  }
+  // legal on win32 and everywhere else (trailing dot IS allowed off-Windows)
+  validateChildName('name.', 'darwin');
+  validateChildName('name ', 'darwin');
+  validateChildName('NUL', 'darwin');
+  validateChildName('COM¹', 'darwin');
+  validateChildName('com10', 'win32');
+  validateChildName('nulx', 'win32');
+  // traversal still rejected on both
+  assert.throws(() => validateChildName('..', 'win32'));
+  assert.throws(() => validateChildName('../x', 'win32'));
+});
+
+test('trash snapshot/verify pins dev+ino: replacement or emptied dir is refused', async (t) => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'ht-filer-snap-'));
+  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+  const real = await fsp.realpath(root);
+  const { trashSnapshot, trashVerify } = filer;
+
+  await fsp.writeFile(path.join(real, 'victim.txt'), 'v1');
+  const snap = await trashSnapshot(real, '', 'victim.txt');
+  assert.equal(snap.kind, 'file');
+  // same entry verifies
+  assert.equal(await trashVerify(real, '', 'victim.txt', snap), snap.abs);
+  // replaced entry (same name, new inode) is refused
+  await fsp.unlink(snap.abs);
+  await fsp.writeFile(snap.abs, 'v2');
+  await assert.rejects(trashVerify(real, '', 'victim.txt', snap), /changed/);
+
+  // dir emptied->refilled between snapshot and verify is refused
+  await fsp.mkdir(path.join(real, 'd'));
+  const dsnap = await trashSnapshot(real, '', 'd');
+  assert.equal(dsnap.kind, 'dir');
+  await fsp.writeFile(path.join(real, 'd', 'new'), '');
+  await assert.rejects(trashVerify(real, '', 'd', dsnap), /no longer empty/);
+  // non-empty dir rejected at snapshot time too
+  await fsp.mkdir(path.join(real, 'full'));
+  await fsp.writeFile(path.join(real, 'full', 'x'), '');
+  await assert.rejects(trashSnapshot(real, '', 'full'), /not empty/);
 });
