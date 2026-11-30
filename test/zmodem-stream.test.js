@@ -54,15 +54,19 @@ function memSink(store, name, { offset = 0, prefix } = {}) {
 
 // Paired streaming endpoints; receiver ctor emits its own ZRINIT which
 // lands on the sender through the write→feed wire.
-function pair({ files = [], policy = 'skip', txPolicy, receiveFile, rxWrite, txWrite, rxCorked } = {}) {
+function pair({ files = [], policy = 'skip', txPolicy, receiveFile, rxWrite, txWrite, fragment = false } = {}) {
   const st = { txDone: null, rxDone: null, rxTail: [], txTail: [], txOut: [], rxOut: [] };
+  const forward = (to, b) => {
+    if (fragment) { for (let i = 0; i < b.length; i++) to.feed(b.subarray(i, i + 1)); }
+    else to.feed(b);
+    return true;
+  };
   const tx = createStreamingZmodem({
     direction: 'send', files, policy: txPolicy ?? policy,
     write: (b) => {
       st.txOut.push(Buffer.from(b));
       if (txWrite) return txWrite(b, st);
-      rx.feed(Buffer.from(b));
-      return true;
+      return forward(rx, Buffer.from(b));
     },
     onDone: (r) => { st.txDone = r; },
     onTail: (c, hex) => st.txTail.push([Buffer.from(c), hex]),
@@ -73,8 +77,7 @@ function pair({ files = [], policy = 'skip', txPolicy, receiveFile, rxWrite, txW
     write: (b) => {
       st.rxOut.push(Buffer.from(b));
       if (rxWrite) return rxWrite(b, st);
-      tx.feed(Buffer.from(b));
-      return true;
+      return forward(tx, Buffer.from(b));
     },
     onDone: (r) => { st.rxDone = r; },
     onTail: (c, hex) => st.rxTail.push([Buffer.from(c), hex]),
@@ -89,6 +92,17 @@ function soloRx(write, onDone, receiveFile) {
     receiveFile: receiveFile || (async () => null),
     write, onDone,
   });
+}
+
+// ZBIN32 data subpacket: escaped payload, ZDLE end byte, escaped CRC32.
+function subpacket(data, end) {
+  const crc = new Crc32();
+  crc.update(data);
+  crc.updateByte(end);
+  const tail = Buffer.alloc(4);
+  tail.writeUInt32LE(crc.finalize() >>> 0);
+  return Buffer.concat([Buffer.from(writeSliceEscaped(data)), Buffer.of(0x18, end),
+    Buffer.from(writeSliceEscaped(tail))]);
 }
 
 function blob(n, mul = 1) {
@@ -131,13 +145,11 @@ test('send→receive round trip: byte equality, count, tail text', async () => {
 test('fragment=1: byte-by-byte wire still completes', async () => {
   const data = blob(1500, 3);
   const store = {};
-  const { st, rx } = pair({
+  const { st } = pair({
+    fragment: true,
     files: [memSource('f.bin', data)],
     receiveFile: async (meta) => memSink(store, meta.name),
   });
-  // Rebuild: feed tx output to rx one byte at a time instead.
-  // (Simpler: already connected; this test validates parser robustness
-  // by re-feeding via 1-byte chunks on a second pair.)
   await until(() => st.rxDone, 10000, 'transfer');
   assert.ok(st.rxDone.ok, JSON.stringify(st.rxDone));
   assert.deepEqual(store['f.bin'], data);
@@ -229,11 +241,12 @@ test('unverified positive ZRPOS is refused', async () => {
 
 test('resume offset >2 GiB: synthetic CRC answer, integer offsets', async () => {
   // Receiver-side resume proof at >2 GiB without hashing real data: the
-  // sink starts at a near-uint32 offset and the hostile-but-well-formed
-  // peer answers ZCRC with our known crc32, then ZDATA-delivers a tiny
-  // tail. Assert integer offsets end-to-end (no 32-bit truncation).
-  const offset = (2 << 30) - 17;
-  const size = (2 << 30) + 1234;
+  // sink starts beyond the signed-int32 range, the peer answers ZCRC with
+  // our known crc32, then ZDATA-delivers a tiny tail. Assert exact integer
+  // offsets end-to-end (no 32-bit truncation).
+  const offset = 2 ** 31 + 17;
+  const data = Buffer.from('tail!');
+  const size = offset + data.length;
   const sink = {
     offset, crc32: 0x12345678, aborted: 0, committed: false, writes: [],
     async write(pos, b) { this.writes.push([pos, Buffer.from(b)]); },
@@ -248,31 +261,34 @@ test('resume offset >2 GiB: synthetic CRC answer, integer offsets', async () => 
     onDone: (r) => { st.done = r; },
   });
   await until(() => st.out.length > 0, 5000, 'zrinit');
-  const last = () => st.out[st.out.length - 1];
-  // Feed a ZFILE for huge.bin with correct policy fields.
-  const mkFile = () => {
-    const hdr = Buffer.from(new Header(Encoding.ZBIN32, Frame.ZFILE,
-      Uint8Array.of(0, 0, 2, 3)).encode()); // resume-ish management
-    const info = Buffer.from(`huge.bin\0${size}\0`, 'latin1');
-    const crc = new Crc32(); crc.update(info); crc.updateByte(0x6b);
-    const t = Buffer.alloc(4); t.writeUInt32LE(crc.finalize() >>> 0);
-    return Buffer.concat([hdr, Buffer.from(writeSliceEscaped(info)),
-      Buffer.from([0x18, 0x6b]), Buffer.from(writeSliceEscaped(t))]);
-  };
-  rx.feed(mkFile());
-  // Receiver should emit ZCRC(offset) — answer it with our known CRC.
-  await until(() => st.out.some((b) => b.length >= 7
-    && b.subarray(0, 4).equals(Buffer.from('2a184310', 'hex')) || true),
+  const zfile = Buffer.from(new Header(Encoding.ZBIN32, Frame.ZFILE,
+    Uint8Array.of(0, 0, 2, 3)).encode());
+  const info = Buffer.from(`huge.bin\0${size}\0`, 'latin1');
+  rx.feed(Buffer.concat([zfile, subpacket(info, 0x6b)]));
+  // Receiver proves the prefix via ZCRC(offset) — answer with known crc.
+  await until(() => st.out.some((b) => b.equals(
+    Buffer.from(new Header(Encoding.ZBIN32, Frame.ZCRC).withCount(offset).encode()))),
     5000, 'crc request');
-  const zcrcReply = Buffer.from(new Header(Encoding.ZBIN32, Frame.ZCRC)
-    .withCount(sink.crc32).encode());
-  rx.feed(zcrcReply);
-  // Now ZRPOS(offset) should have gone out; send ZDATA(offset) + a small
-  // subpacket stream is complex — instead assert the accepted offset by
-  // watching for our ZRPOS request bytes and then cancel cleanly.
-  await until(() => st.out.length >= 3 || st.done, 5000, 'zrpos');
-  assert.ok(Number.isSafeInteger(sink.offset) && sink.offset === offset);
-  rx.cancel('done');
+  rx.feed(Buffer.from(new Header(Encoding.ZBIN32, Frame.ZCRC)
+    .withCount(sink.crc32).encode()));
+  // Verified prefix → ZRPOS(offset) carries the exact >2 GiB position.
+  await until(() => st.out.some((b) => b.equals(
+    Buffer.from(new Header(Encoding.ZHEX, Frame.ZRPOS).withCount(offset).encode()))),
+    5000, 'zrpos');
+  rx.feed(Buffer.concat([
+    Buffer.from(new Header(Encoding.ZBIN32, Frame.ZDATA).withCount(offset).encode()),
+    subpacket(data, 0x68),
+    Buffer.from(new Header(Encoding.ZBIN32, Frame.ZEOF).withCount(size).encode()),
+    Buffer.from(new Header(Encoding.ZBIN32, Frame.ZFIN).encode()),
+    Buffer.from('OO', 'ascii'),
+  ]));
+  await until(() => st.done, 8000, 'done');
+  assert.equal(st.done.ok, true, JSON.stringify(st.done));
+  assert.equal(st.done.resumed, 1);
+  assert.equal(st.done.size, size);
+  assert.equal(sink.committed, true);
+  assert.equal(sink.aborted, 0);
+  assert.deepEqual(sink.writes, [[offset, data]]);
 });
 
 test('cancel during pending sink write: no later commit, abort once', async () => {
@@ -449,3 +465,79 @@ test('streams a batch larger than the former 32-file limit', async () => {
   assert.equal(st.txDone.count, 33);
   assert.deepEqual(Object.keys(store), files.map((f) => f.name));
 });
+
+for (const cancel of [false, true]) {
+  test(`receive backpressure: high water pauses input, drain resumes${cancel ? ' (cancel while paused)' : ''}`, async (t) => {
+    // A legitimate multi-MiB burst must not hit the 8 MiB hard cap while
+    // an async sink write is in flight: the codec asks the transport to
+    // pause above 1 MiB and resumes once drained below 256 KiB.
+    const size = 256 * 8192;
+    const chunk = Buffer.alloc(8192, 'a');
+    let written = 0; let committed = 0; let aborted = 0;
+    let blocked = false;
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    t.after(release);
+    const sink = {
+      offset: 0,
+      async write(pos, data) {
+        assert.equal(pos, written);
+        assert.deepEqual(data, chunk);
+        if (written === 0) { blocked = true; await gate; }
+        written += data.length;
+      },
+      async commit() { committed += 1; },
+      async abort() { aborted += 1; },
+    };
+    const pauses = [];
+    let done = null;
+    const rx = createStreamingZmodem({
+      direction: 'receive',
+      receiveFile: async () => sink,
+      write: () => true,
+      setInputPaused: (p) => pauses.push(p),
+      onDone: (r) => { done = r; },
+    });
+    const zfile = Buffer.from(new Header(Encoding.ZBIN32, Frame.ZFILE,
+      Uint8Array.of(0, 0, 4, 1)).encode());
+    const info = Buffer.from(`burst.bin\0${size}\0`, 'latin1');
+    rx.feed(Buffer.concat([
+      zfile,
+      subpacket(info, 0x6b),
+      Buffer.from(new Header(Encoding.ZBIN32, Frame.ZDATA).withCount(0).encode()),
+      subpacket(chunk, 0x69),
+    ]));
+    await until(() => blocked, 8000, 'first sink write');
+    // 255 more subpackets (last one ends the frame) — >1 MiB queued.
+    const rest = [];
+    for (let i = 0; i < 255; i++) rest.push(subpacket(chunk, i === 254 ? 0x68 : 0x69));
+    for (const p of rest) rx.feed(p);
+    await until(() => pauses.length === 1, 5000, 'pause');
+    assert.deepEqual(pauses, [true]);
+    assert.equal(written, 0);
+    if (cancel) {
+      rx.cancel('canceled');
+      await until(() => pauses.length === 2, 5000, 'resume after cancel');
+      assert.deepEqual(pauses, [true, false]);
+      assert.equal(done.ok, false);
+      release();
+      await until(() => aborted === 1, 5000, 'sink abort');
+      assert.equal(committed, 0);
+      return;
+    }
+    release();
+    await until(() => pauses.length === 2, 8000, 'resume after drain');
+    assert.deepEqual(pauses, [true, false]);
+    rx.feed(Buffer.concat([
+      Buffer.from(new Header(Encoding.ZBIN32, Frame.ZEOF).withCount(size).encode()),
+      Buffer.from(new Header(Encoding.ZBIN32, Frame.ZFIN).encode()),
+      Buffer.from('OO', 'ascii'),
+    ]));
+    await until(() => done, 8000, 'done');
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.equal(done.size, size);
+    assert.equal(written, size);
+    assert.equal(committed, 1);
+    assert.equal(aborted, 0);
+  });
+}

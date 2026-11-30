@@ -126,7 +126,10 @@ function createZStartScanner({ onText, onStart, tailMs = 100 }) {
 // or ZRINIT (peer wants to receive → we send). While an offer is pending
 // consent, wire bytes are consumed in constant space (CAN-burst detection
 // only); after consent the streaming codec owns the stream.
-function createSshZmodem({ write, onText, onOffer, onProgress, onDone, offerMs = 45000 }) {
+function createSshZmodem({
+  write, onText, onOffer, onProgress, onDone, setInputPaused,
+  offerMs = 45000,
+}) {
   let wire = null, trailer = 0, quietUntil = 0, ignoreOfferUntil = 0, disposed = false;
 
   const scan = createZStartScanner({
@@ -170,7 +173,7 @@ function createSshZmodem({ write, onText, onOffer, onProgress, onDone, offerMs =
     const start = st.lastInput = performance.now();
     try {
       st.codec = createStreamingZmodem({
-        direction, ...options, write, onProgress,
+        direction, ...options, write, onProgress, setInputPaused,
         onDone: (r) => stop(st, r),
         onTail: (chunk, hex) => { trailer = hex ? 1 : 0; feed(chunk); },
       });

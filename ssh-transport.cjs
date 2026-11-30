@@ -362,6 +362,18 @@ function createSshTransport(remote, { term, home, localUser, agent, verifyHost, 
     onData: (fn) => emitter.on('data', fn),
     onSshError: (fn) => emitter.on('sshError', fn),
     onExit: (fn) => emitter.on('exit', fn),
+    // Pausing both channel streams is deliberate: ssh2's flow-control window
+    // is shared, so stdout+stderr must stop together for real backpressure.
+    pause() {
+      if (!stream || closed) return;
+      stream.pause();
+      stream.stderr?.pause();
+    },
+    resume() {
+      if (!stream || closed) return;
+      stream.resume();
+      stream.stderr?.resume();
+    },
     write(buf) {
       const b = typeof buf === 'string' ? Buffer.from(buf, 'utf8') : Buffer.from(buf);
       if (!writable(b, MAX_TEXT_QUEUE)) return false;

@@ -17,6 +17,8 @@ const MAX_Z_SIZE = 0xffffffff;            // highest representable ZMODEM offset
 const MAX_Z_FILES = 4096;
 const CHUNK = 256 * 1024;                 // bounded read/write slice
 const RX_CAP = 8 * 1024 * 1024;           // retained unprocessed wire input
+const RX_HIGH_WATER = 1024 * 1024;        // pause transport above this backlog
+const RX_LOW_WATER = 256 * 1024;          // resume once drained below it
 const CRC_REQ_MAX = 3;                    // repeated ZCRC requests per file
 const IDLE_TICKS = 10;                    // retry() ticks before giving up
 const OO_TICKS = 4;                       // retries waiting for peer 'OO'
@@ -279,6 +281,7 @@ class StreamingReceiver extends Receiver {
 function createStreamingZmodem({
   direction, files, policy = 'skip', receiveFile, write,
   onProgress = () => {}, onDone, onTail = () => {},
+  setInputPaused = () => {},
 }) {
   if (direction !== 'send' && direction !== 'receive') {
     throw new Error('direction must be send or receive');
@@ -330,6 +333,12 @@ function createStreamingZmodem({
   let busy = false, stopped = false, doneOk = false, tailHex = false;
   const chunks = [];             // FIFO of retained wire input
   let queuedBytes = 0;
+  let inputPaused = false;
+  function pauseInput(paused) {
+    if (inputPaused === paused) return;
+    inputPaused = paused;
+    try { setInputPaused(paused); } catch { /* the hard cap still applies */ }
+  }
   let canRun = 0;                // consecutive CAN count across feed() calls
 
   // Wire accounting — completion bytes are file lengths, never sums of
@@ -380,6 +389,9 @@ function createStreamingZmodem({
     chunks.length = 0; queuedBytes = 0;
     if (notifyPeer) { try { write(Z_CANCEL); } catch { /* gone */ } }
     try { onDone(r); } catch { /* caller */ }
+    // Resume after onDone so the arbiter can release the wire and a success
+    // tail flushes first; deferred so an in-flight sink write still settles.
+    if (inputPaused) queueMicrotask(() => pauseInput(false));
     if (!busy) void abortSink();
   }
 
@@ -722,7 +734,7 @@ function createStreamingZmodem({
         if (stopped) return;
       }
       const buf = chunks.shift();
-      if (!buf) return;
+      if (!buf) { pauseInput(false); return; }
       queuedBytes -= buf.length;
       if (ooWait) { consumeOO(buf); continue; }
       // Do not advance the machine while its queued output or an in-flight
@@ -747,6 +759,7 @@ function createStreamingZmodem({
         const rest = buf.subarray(n);
         chunks.unshift(rest); queuedBytes += rest.length;
       }
+      if (queuedBytes <= RX_LOW_WATER) pauseInput(false);
     }
   }
 
@@ -783,6 +796,7 @@ function createStreamingZmodem({
     }
     chunks.push(Buffer.from(chunk));
     queuedBytes += chunk.length;
+    if (!isSend && queuedBytes >= RX_HIGH_WATER) pauseInput(true);
     idleTicks = 0;
     kick();
   }

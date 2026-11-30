@@ -375,6 +375,10 @@ ipcMain.handle('session:create', async (event, id, request) => {
           return true;
         } catch { return false; }
       },
+      setInputPaused: (paused) => {
+        if (paused) child.pause?.();
+        else child.resume?.();
+      },
       onText: (b) => emitText(b),
       onOffer: (direction) => offerAutoZ(createEvent, entry, id, direction),
       onProgress: (ev) => progressAutoZ(entry, ev),

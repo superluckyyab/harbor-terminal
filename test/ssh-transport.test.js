@@ -264,3 +264,28 @@ test('shell close emits exit and releases connection resources', async (t) => {
   await assert.rejects(tr.openExec('x'), /not connected/);
   tr.kill();
 });
+
+test('pause and resume keep shell bytes ordered and leave SFTP responsive', { timeout: 10000 }, async (t) => {
+  let shell = null;
+  const { port } = await startServer(t, { onShell: (sh) => { shell = sh; } });
+  const { deps } = depsFor(t);
+  const tr = createSshTransport({ host: '127.0.0.1', port, user: 'u' }, deps);
+  const received = [];
+  await tr.start();
+  t.after(() => tr.kill());
+  assert.ok(shell);
+  const first = new Promise((resolve) => tr.onData((d) => {
+    received.push(d);
+    if (received.length === 1) { tr.pause(); resolve(); }
+  }));
+  shell.write('first');
+  await first;
+  shell.write('second');
+  const sftp = await tr.openSftp();
+  sftp.destroy();
+  assert.equal(Buffer.concat(received).toString(), 'first');
+  const second = new Promise((resolve) => tr.onData(() => resolve()));
+  tr.resume();
+  await second;
+  assert.equal(Buffer.concat(received).toString(), 'firstsecond');
+});
