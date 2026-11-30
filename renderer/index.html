@@ -124,9 +124,20 @@
   <button type="button" id="drop-upload-cancel" class="pt-btn">Cancel</button>
   <button type="button" id="drop-upload-dismiss" class="pt-btn" hidden>Dismiss</button>
 </div>
-<div id="zmodem-auto" class="drop-upload" hidden>
-  <span id="zmodem-auto-text" role="status"></span>
-  <progress id="zmodem-auto-progress" max="1"></progress>
+<div id="zmodem-auto" class="zmodem-bar" hidden>
+  <label id="zmodem-auto-policy-row" class="zmodem-policy" hidden>When destination file exists:
+    <select id="zmodem-auto-policy">
+      <option value="skip" selected>Skip (default)</option>
+      <option value="overwrite">Overwrite</option>
+      <option value="newer">Overwrite if newer</option>
+      <option value="newer-or-larger">Overwrite if newer or larger</option>
+      <option value="newer-and-larger" hidden disabled>Overwrite if newer and larger</option>
+      <option value="append">Append</option>
+      <option value="resume">Resume</option>
+      <option value="rename">Rename (keep both)</option>
+    </select>
+  </label>
+  <div class="zmodem-track"><progress id="zmodem-auto-progress" max="1" aria-label="ZMODEM progress"></progress><span id="zmodem-auto-text" role="status"></span></div>
   <button type="button" id="zmodem-auto-choose" class="pt-btn">Choose…</button>
   <button type="button" id="zmodem-auto-cancel" class="pt-btn">Cancel</button>
   <button type="button" id="zmodem-auto-dismiss" class="pt-btn" hidden>Dismiss</button>

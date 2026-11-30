@@ -44,17 +44,16 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
 - Remote SFTP Filer: graphical browse/download/upload bound to a live SSH
   or SFTP tab. The built-in SSH client reuses the authenticated connection;
   System OpenSSH uses a separate `ssh -s sftp` channel in BatchMode with
-  the configured keys or agent. Drop files into the Remote Filer or onto
-  an SSH pane to upload to its matching Filer directory (or SFTP home
-  when no matching Filer is connected) after a native confirmation —
-  up to 32 regular files ≤ 64 MiB each, 1 GiB total; nothing overwrites.
-  Listings capped at 500 entries, files at 64 MiB; upload
-  is create-exclusive and download is write-exclusive; remote entries of
+  the configured keys or agent. Drop files or entire folders into the
+  Remote Filer or onto an SSH pane after a native confirmation. Nested
+  and empty folders are preserved; existing files are not overwritten.
+  Listings are capped at 500 entries. Picker-based SFTP file transfers
+  remain single-file, capped at 64 MiB; remote entries of
   kind `link` are refused. Current-directory
   CRUD: new folder, touch (create-exclusive empty file), standard v3
   rename (never overwrites an existing target), and remove/rmdir of a
   single file or empty folder — always after an explicit native
-  confirmation naming host + path; no recursion. One remote browser per
+  confirmation naming host + path; no recursive delete. One remote browser per
   window, torn down with its session
 - Session management: rename a tab's display name, duplicate an active
   session (tunnels excluded — each would rebind the same port), and an
@@ -120,14 +119,41 @@ other terminal project — no upstream code, assets, branding, or UI
 resources were copied — and it does not include features beyond those
 listed above.
 
+### SSH file transfers
+
+- **SFTP drop:** Drop files and folders on an SSH pane or in Remote Filer.
+  The confirmation names the host and the matching Filer directory, or
+  the SFTP login directory if no matching Filer is connected. Harbor does
+  not guess the shell's current directory. Drop limits are 256 selected
+  paths, 4,096 total entries, 32 nested levels, and just under 4 GiB of
+  file data. Links and special files are not uploaded.
+- **ZMODEM upload:** Run `rz` (or `lrz`) on the SSH host. Drop regular
+  files onto the requesting terminal for the default **Skip** policy, or
+  set a policy and select **Choose files...**. A remote `rz` offer
+  accepts files, not directories. Use SFTP to upload directories.
+- **ZMODEM download:** Run `sz filename` (or `lsz filename`) on the SSH
+  host, select a conflict policy, and choose a local folder. To continue
+  an interrupted download, start `sz` with the same file again, select
+  **Resume**, and choose the same folder. Harbor verifies the partial
+  prefix with the sender before reusing it and does not publish a
+  partial file to the chosen folder.
+- **Limits and peer behavior:** Automatic transfers stream up to 4,096
+  files per batch (256 top-level paths per drop), with no total byte cap
+  and a per-file limit of 4 GiB minus one byte. Names must be safe ASCII
+  leaf names. On Windows use **Built-in SSH**; the System OpenSSH
+  ConPTY channel is not binary-safe. Upload conflict policies are requests
+  to the remote receiver, not guarantees: the standard `lrzsz` option is
+  **newer or larger**, while Harbor's local download policy supports
+  **newer and larger**. A receiver that cannot verify a resume prefix may
+  restart from byte zero. New downloads require a destination filesystem
+  that supports hard links for exclusive publication.
+
 ### Compatibility gaps vs. WindTerm
 
 This is **not** a WindTerm clone and does not claim parity. Notable gaps:
 
-- The remote Filer is deliberately minimal: browse, single-file
-  download/upload, and current-directory mkdir/touch/rename/remove/rmdir
-  only — no recursive transfers or deletes, no resume, no chmod or
-  multi-select
+- The remote Filer has recursive SFTP drop uploads, but no recursive
+  download/delete, SFTP resume, chmod, or list multi-select.
 - Local Filer has no rename/move (no safe cross-platform no-replace)
 - Tunnels: loopback-bound local forwards, remote (`-R`) server-side
   binds (sshd `GatewayPorts` policy may override), and dynamic (`-D`)
@@ -140,13 +166,7 @@ This is **not** a WindTerm clone and does not claim parity. Notable gaps:
 - Modem transfer (Tool → Modem Transfer…): X/Y/ZMODEM, explicit start,
   one file ≤ 8 MiB over local/SSH/tmux PTY (macOS/Linux), raw TCP, or
   8-bit serial without XON/XOFF — not Telnet/ConPTY; no Kermit.
-  On SSH, a remote `rz`/`sz` is detected automatically and shown as a
-  transfer bar — no command is ever typed. For `rz`/`lrz`, choose files or
-  drop them onto that pane; for `sz`/`lsz`, choose a receive folder.
-  Batches support 1–32 files, ≤ 64 MiB total, and safe ASCII names.
-  Downloads never overwrite; uploads follow the remote receiver's policy.
-  Resume is not supported. Windows ConPTY (System SSH) cannot carry
-  ZMODEM — the built-in client can
+  Automatic SSH ZMODEM is separate; see [SSH file transfers](#ssh-file-transfers).
 - No themes beyond the built-in dark palette, no font/ligature settings,
   no snippets, no synchronize-input, no SSH GUI config dialogs
 - Raw TCP/Telnet are byte terminals, not binary file-transfer tools

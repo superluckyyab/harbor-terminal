@@ -1159,8 +1159,8 @@ function refreshDropTargets() {
       t.termHost.dataset.fileDrop = 'pane';
       t.termHost.dataset.dropSession = t.id;
       t.termHost.title = t.modemCapable
-        ? 'Drop files to upload via SFTP, or ZMODEM while rz is waiting'
-        : 'Drop files here to upload via SFTP';
+        ? 'Drop files or folders; while rz is waiting, drop files only'
+        : 'Drop files or folders to upload via SFTP';
     } else if (t.termHost.dataset.fileDrop) {
       delete t.termHost.dataset.fileDrop;
       delete t.termHost.dataset.dropSession;
@@ -1258,6 +1258,7 @@ function disposeTab(id, zone = 'center') {
   t.resizeObserver.disconnect();
   t.term.dispose();
   t.li.remove();
+  if (zBar?.dataset?.owner === id) clearAutoZBar();
   t.pane.remove();
   map.delete(id);
   if (zone === 'bottom') {
@@ -1424,6 +1425,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       if (record.accountArm) record.accountArm.stop();
       record.exited = true;
       record.sessionReady = false;
+      if (zBar.dataset.owner === id) clearAutoZBar();
       refreshDropTargets();
       if (record.syncChannel) { record.syncChannel = null; updateSyncBadge(record); }
       cancelSendTrigger(record);
@@ -3493,7 +3495,7 @@ function renderRemoteFiler() {
   if (conn && !busy) {
     filerBody.dataset.fileDrop = 'filer';
     filerBody.dataset.dropSession = rf.sessionId;
-    filerBody.title = 'Drop files here to upload via SFTP';
+    filerBody.title = 'Drop files or folders to upload via SFTP';
   } else {
     delete filerBody.dataset.fileDrop;
     delete filerBody.dataset.dropSession;
@@ -3511,7 +3513,7 @@ function renderRemoteFiler() {
     return;
   }
 
-  $('rf-status').textContent = `${rf.label} — drop files here to upload via SFTP${rf.busy ? ' — busy…' : ''}`;
+  $('rf-status').textContent = `${rf.label} — drop files or folders here to upload via SFTP${rf.busy ? ' — busy…' : ''}`;
   filerCrumbs.hidden = false;
   filerCrumbs.textContent = rf.cwd;
   filerUp.disabled = busy || rf.atRoot;
@@ -3666,13 +3668,32 @@ const zBarProg = $('zmodem-auto-progress');
 const zBarChoose = $('zmodem-auto-choose');
 const zBarCancel = $('zmodem-auto-cancel');
 const zBarDismiss = $('zmodem-auto-dismiss');
+const zBarPolicyRow = $('zmodem-auto-policy-row');
+const zBarPolicy = $('zmodem-auto-policy');
+// Fixed English byte formatter for the transfer track (KiB/MiB/GiB, 2dp).
+function fmtBytes(n) {
+  if (n >= 1 << 30) return `${(n / (1 << 30)).toFixed(2)} GiB`;
+  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(2)} MiB`;
+  if (n >= 1 << 10) return `${(n / (1 << 10)).toFixed(2)} KiB`;
+  return `${n} B`;
+}
+const dockBottom = $('dock-bottom');
 let autoZState = null; // {token, sessionId, direction}
 
 function clearAutoZBar() {
   autoZState = null;
   zBar.hidden = true;
+  delete zBar.dataset.phase;
+  delete zBar.dataset.owner;
+  // The bar may have been appended inside a pane; park it back at its
+  // fixed DOM position above the bottom dock.
+  if (zBar.parentElement !== document.body) {
+    document.body.insertBefore(zBar, dockBottom);
+  }
   zBarText.textContent = '';
   zBarProg.removeAttribute('value');
+  zBarPolicyRow.hidden = true;
+  zBarPolicy.value = 'skip';
 }
 
 function autoZRecord(id) {
@@ -3691,8 +3712,8 @@ function autoZOfferable(id) {
 
 function setZProgress(bytes, total) {
   if (typeof total === 'number') {
-    zBarProg.max = total;
-    zBarProg.value = typeof bytes === 'number' ? bytes : 0;
+    zBarProg.max = Math.max(total, 1);
+    zBarProg.value = total === 0 ? 1 : (typeof bytes === 'number' ? bytes : 0);
   } else {
     zBarProg.removeAttribute('value');
   }
@@ -3705,12 +3726,12 @@ zBarChoose.addEventListener('click', (e) => {
   if (typeof navigator !== 'undefined' && navigator.userActivation
     && navigator.userActivation.isActive === false) return; // real gesture only
   zBarChoose.disabled = true;
-  window.harbor.chooseAutoZ(st.sessionId, st.token).then((ok) => {
+  window.harbor.chooseAutoZ(st.sessionId, st.token, zBarPolicy.value).then((ok) => {
     if (ok === false && autoZState === st) {
       zBarChoose.disabled = false;
       setStatus('Transfer no longer waiting for a selection.', true);
     }
-  }).catch(() => { zBarChoose.disabled = false; });
+  }).catch(() => { if (autoZState === st) zBarChoose.disabled = false; });
 });
 zBarCancel.addEventListener('click', () => {
   const st = autoZState;
@@ -3732,7 +3753,7 @@ window.harbor.onAutoZ((m) => {
     if (t.syncChannel) { t.syncChannel = null; updateSyncBadge(t); }
     autoZState = { token: m.token, sessionId: m.sessionId, direction: m.direction };
     zBarText.textContent = m.direction === 'send'
-      ? `${m.endpoint} requests a ZMODEM upload: drop files on that terminal or choose files.`
+      ? `${m.endpoint} requests a ZMODEM upload: drop files (Skip) or choose files.`
       : `${m.endpoint} offers a ZMODEM download: choose a folder.`;
     setZProgress(0, undefined);
     zBarChoose.hidden = false;
@@ -3741,6 +3762,19 @@ window.harbor.onAutoZ((m) => {
     zBarCancel.hidden = false;
     zBarCancel.disabled = false;
     zBarDismiss.hidden = true;
+    zBarPolicyRow.hidden = false;
+    zBarPolicy.value = 'skip';
+    // 'newer-or-larger' is a wire (send) policy; 'newer-and-larger' is a
+    // local receive-only policy — the other direction never sees it.
+    for (const option of zBarPolicy.options) {
+      const off = (option.value === 'newer-or-larger' && m.direction === 'receive')
+        || (option.value === 'newer-and-larger' && m.direction === 'send');
+      option.hidden = option.disabled = off;
+    }
+    zBar.dataset.phase = 'offer';
+    // The track lives at the bottom of the offering pane, not the window.
+    zBar.dataset.owner = m.sessionId;
+    t.pane.append(zBar);
     zBar.hidden = false;
     return;
   }
@@ -3748,28 +3782,36 @@ window.harbor.onAutoZ((m) => {
     if (!autoZState) return;
     const n = m.sent !== undefined ? m.sent : (m.received !== undefined ? m.received : null);
     const verb = m.direction === 'send' ? 'Uploading' : 'Downloading';
-    zBarText.textContent = `${verb} ${m.file ? `${m.file} ` : ''}${n !== null ? `${n} bytes` : '…'}${m.index !== undefined ? ` (file ${m.index + 1})` : ''}`;
+    const pct = typeof n === 'number' && typeof m.of === 'number' && m.of > 0
+      ? `${Math.min(100, Math.round((n / m.of) * 100))}% ` : '';
+    const detail = typeof n === 'number' && typeof m.of === 'number'
+      ? `${fmtBytes(n)} / ${fmtBytes(m.of)}`
+      : (n !== null ? `${n} bytes` : '…');
+    const fileNo = m.index !== undefined ? `file ${m.index + 1}` : null;
+    zBarText.textContent = `${pct}${verb}`
+      + `${m.file || fileNo || detail ? ` (${[m.file ? `${m.file}: ${detail}` : detail, fileNo].filter(Boolean).join(', ')})` : ''}`;
     setZProgress(n, m.of);
     zBarChoose.hidden = true;
     zBarDismiss.hidden = true;
     zBarCancel.hidden = false;
-    zBarCancel.disabled = false;
-    zBar.hidden = false;
-    return;
-  }
-  if (m.phase === 'saving') {
-    if (!autoZState) return;
-    zBarText.textContent = m.text || 'Saving downloaded files…';
-    zBarChoose.hidden = true;
-    zBarCancel.hidden = true;
-    zBarDismiss.hidden = true;
+    // Do NOT re-enable Cancel here — the user may already have clicked it.
+    zBarPolicyRow.hidden = true;
+    zBar.dataset.phase = 'wire';
     zBar.hidden = false;
     return;
   }
   if (m.phase === 'done') {
     autoZState = null;
+    delete zBar.dataset.phase;
+    // dataset.owner stays until clearAutoZBar so disposeTab can find it.
+    zBarPolicyRow.hidden = true;
+    const extras = [
+      m.skipped ? `${m.skipped} skipped` : null,
+      m.resumed ? `${m.resumed} resumed` : null,
+      m.warning ? `${m.warning}` : null,
+    ].filter(Boolean);
     zBarText.textContent = m.ok
-      ? `ZMODEM complete — ${m.count != null ? `${m.count} file(s), ` : ''}${m.bytes ?? 0} bytes.${m.warning ? ` (${m.warning})` : ''}`
+      ? `ZMODEM complete — ${m.count != null ? `${m.count} file(s), ` : ''}${m.bytes ?? 0} bytes.${extras.length ? ` (${extras.join(', ')})` : ''}`
       : `ZMODEM failed: ${m.error || 'transfer failed'}`;
     zBarChoose.hidden = true;
     zBarCancel.hidden = true;

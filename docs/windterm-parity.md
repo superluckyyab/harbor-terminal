@@ -21,7 +21,7 @@ Legend: **yes** implemented · **partial** implemented with stated limits ·
 | Shell | yes | Local PTY (`zsh`/`sh`, `powershell.exe`/`cmd.exe`) — center tabs plus one dedicated bottom shell. |
 | Serial | partial | `serialport` with configurable data bits (5-8), stop bits (1-2), parity (none/even/odd), flow (none/RTS-CTS/XON-XOFF), standard bauds, device refresh; defaults 8-N-1. Real hardware untested. |
 | tmux integration | partial | macOS only: attach (`attach-session -t =name`) or create-or-attach (`new-session -A -s name`) from fixed trusted binary paths; closing detaches the client only. Workspace restore is attach-only (never creates). No control mode or server management. |
-| X/Y/ZMODEM, Kermit | partial | Tool → Modem Transfer…: XMODEM, YMODEM, ZMODEM (via pinned `zmodem2` 1.4.1), explicit Send/Receive on one pinned session, native pickers only; manual ZMODEM one file ≤ 8 MiB. **Automatic ZMODEM on SSH**: a remote `rz`/`sz` ZHEX start registers an offer bar — never auto-consents and never types a command; consent is a Choose… click or a file drop on that exact pane. `rz` → drop or pick 1–32 regular files, each ≤ 64 MiB, batch ≤ 64 MiB, ASCII-safe leaf names, no local reads before consent; `sz` → a user-picked folder, create-exclusive saves (no overwrite, nothing deleted or opened). Cancellation, ZCAN echo-free teardown, and post-transfer shell text recovery are handled; no resume/overwrite presets, no recursion, no automatic shell commands. Transports: local/SSH/tmux PTY (macOS), raw TCP, serial (8-bit, no XON/XOFF), and SSH automatic mode (built-in client; System SSH on macOS works, Windows ConPTY cannot carry ZMODEM — use Built-in). Not on Telnet (NVT translation), SFTP, or tunnels. Kermit not implemented. |
+| X/Y/ZMODEM, Kermit | partial | Tool → Modem Transfer…: manual X/Y/ZMODEM, one file ≤ 8 MiB on an eligible 8-bit terminal. **Automatic SSH ZMODEM**: detects `rz`/`lrz` and `sz`/`lsz` without typing a command, then waits for a file drop or picker action. Streams batches up to 4,096 files, each ≤ 4 GiB minus one byte, with no aggregate byte cap. Supports safe ASCII names, cancel, CRC-verified resume, and local conflict policies. On Windows use Built-in SSH, not System OpenSSH/ConPTY. No directory transfers via ZMODEM, persisted default download folder, or Kermit. See [transfer policies](#zmodem-conflict-policies). |
 
 ## Forwarding / proxy
 
@@ -37,9 +37,28 @@ Legend: **yes** implemented · **partial** implemented with stated limits ·
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| Integrated SFTP | partial | Graphical SFTP v3 browser uses the built-in SSH connection or a separate `ssh -s sftp` process in System OpenSSH mode: list/navigate, bounded download/upload with no-overwrite, and current-directory mkdir / touch (create-exclusive) / v3 rename (never overwrites) / remove / rmdir with a native confirmation for deletes. **Drag-and-drop upload**: drop files in Remote Filer or on an SSH terminal pane to upload to the matching Filer's current directory (or SFTP home if no matching Filer is connected). Harbor does not guess the shell's cwd. A native confirmation is required before reading file bytes. Up to 32 regular files ≤ 64 MiB each, ≤ 1 GiB aggregate; no overwrite, symlinks or folder drops. Also interactive `sftp` CLI tab. Missing: recursive ops, chmod, multi-select, resume; listings capped at 500. |
+| Integrated SFTP | partial | Graphical SFTP v3 browser uses the built-in SSH connection or a separate `ssh -s sftp` process in System OpenSSH mode. Lists, navigates, downloads/uploads single files, and supports mkdir, touch, no-overwrite rename, and confirmed single-file/empty-folder deletion. **Drag-and-drop upload** on an SSH pane or Remote Filer streams regular files and directory trees, including empty folders. Requires native confirmation; lands in the matching Filer directory or the SFTP login directory, not a guessed shell cwd. No file overwrite or symlink traversal. Up to 256 drop roots, 4,096 entries, 32 levels, and just under 4 GiB aggregate. Also an interactive `sftp` CLI tab. Missing: recursive download/delete, chmod, multi-select and SFTP resume. Listings capped at 500. |
 | SCP client | partial | Single-file legacy SCP up/download pinned to a live SSH/SFTP tab (same authenticated connection under the built-in client); absolute ASCII remote paths only; downloads validate the full bounded payload before an exclusive local `wx` create; uploads warn about remote overwrite; 64 MiB cap, one transfer per window. No recursion, timestamps/metadata, rename, or arbitrary remote paths (no `..`, globs, tildes, metacharacters). |
 | Integrated local file manager | partial | Local Filer: folder picker + directory-first browse (500 cap) plus current-directory mkdir, exclusive empty-file create, exclusive file copy, and move-to-Trash for a file or *empty* folder (native confirm, symlinks refused). Missing: rename/move, recursive ops, file open/launch, cut/paste, multi-select. |
+
+### ZMODEM conflict policies
+
+For downloads Harbor supports Skip (default), Overwrite, Overwrite if
+newer, Overwrite if newer and larger, Append, Resume, and Rename. A
+download is staged and published only when complete. Resume reuses a
+previously interrupted download in the same folder only after the peer
+confirms its CRC prefix; it does not treat an ordinary visible file as
+a partial download.
+
+For uploads the native picker passes the policy as ZMODEM management
+flags. The receiver can override them. The [WindTerm reference][zmodem-ref]
+describes a conjunction ("newer and longer"); the `lrzsz` `ZMNEWL` flag
+actually means "newer or longer." The upload picker labels it accordingly.
+CRC-verified upload resume also depends on the receiver: some `lrz`
+builds with an LP64 CRC comparison issue resend from offset zero.
+Dropping directly onto a waiting `rz` offer uses the default Skip request.
+
+[zmodem-ref]: https://kingtoolbox.github.io/2021/05/27/modem-zmodem/
 
 ## Sessions & profiles
 

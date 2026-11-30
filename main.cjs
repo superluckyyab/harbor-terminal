@@ -18,6 +18,9 @@ const { createSshTransport, asChildChannel } = require('./ssh-transport.cjs');
 const { verifySshHost } = require('./ssh-hosts.cjs');
 const tf = require('./transfer-file.cjs');
 const { createSshZmodem } = require('./ssh-zmodem.cjs');
+const { validZPolicy, MAX_Z_FILES, MAX_Z_SIZE } = require('./zmodem-stream.cjs');
+const { pinDownloadFolder, createZDownload } = require('./zmodem-download.cjs');
+const { planSftpDrop, uploadSftpDrop } = require('./sftp-drop.cjs');
 const os = require('node:os');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -659,7 +662,7 @@ async function handleFileDrop(event, surface, id, paths) {
       return;
     }
     if (!Array.isArray(paths) || paths.length === 0 || paths.length > tf.DROP_MAX_FILES) {
-      report({ phase: 'rejected', text: `Drop needs 1-${tf.DROP_MAX_FILES} files.` });
+      report({ phase: 'rejected', text: `Drop needs 1-${tf.DROP_MAX_FILES} files or folders.` });
       return;
     }
     // A pending rz offer on THIS exact session claims a pane drop as the
@@ -668,8 +671,19 @@ async function handleFileDrop(event, surface, id, paths) {
     const zs = modemStates.get(wcId);
     if (surface === 'pane' && zs?.automatic && zs.entry === entry && entry.modem === zs) {
       if (zs.direction === 'send' && zs.phase === 'offer' && !zs.busy) {
+        // A waiting `rz` takes files only — folders go to the Filer.
+        // Rejecting must NOT consume or cancel the live offer.
         zs.busy = true;
         try {
+          for (const p of paths) {
+            const lst = await fsp.lstat(p).catch(() => null);
+            if (!lst || !lst.isFile()) {
+              report({ phase: 'rejected',
+                text: 'ZMODEM sends files only. Drop folders in the Remote Filer.' });
+              return;
+            }
+            if (!isOwnFrame(event) || !offerOpen(zs)) throw new Error('offer expired');
+          }
           await sendAutoZ(zs, paths, () => {
             if (!isOwnFrame(event) || !offerOpen(zs)) throw new Error('offer expired');
           });
@@ -725,35 +739,24 @@ async function handleFileDrop(event, surface, id, paths) {
         check();
       }
 
-      // Preflight every file before any bytes move: regular, bounded,
-      // leaf-safe, no duplicate names, 1 GiB total.
-      const sources = [];
-      const seen = new Set();
-      let total = 0;
-      for (const p of paths) {
-        const src = await tf.snapshotFile(p, sftp.MAX_FILE);
-        sftp.validateRemoteName(src.leaf);
-        if (seen.has(src.leaf)) throw new Error(`Duplicate file name: ${src.leaf}`);
-        seen.add(src.leaf);
-        total += src.size;
-        if (total > 1024 * 1024 * 1024) throw new Error('Drop exceeds 1 GiB total');
-        sources.push(src);
-        check();
-      }
+      // Preflight the whole drop (files + folders) with metadata only —
+      // no file bytes are read and nothing remote is touched yet.
+      const plan = await planSftpDrop(paths, check);
+      check();
 
       // Consent before any file data is read or sent.
-      check();
       const remote = entry.remote;
       const endpointText = sshEndpoint(remote);
-      const names = sources.slice(0, 8).map((x) => JSON.stringify(x.leaf)).join(', ');
+      const names = plan.items.slice(0, 8)
+        .map((x) => JSON.stringify(x.parts.join('/')).slice(0, 140)).join(', ');
       const res = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
         type: 'question',
         buttons: ['Cancel', 'Upload'],
         defaultId: 0,
         cancelId: 0,
         title: 'Upload files',
-        message: `Upload ${sources.length} file(s) to ${endpointText}?`,
-        detail: `${st.cwd}\n\n${names}${sources.length > 8 ? ', …' : ''}\n\nExisting files will not be overwritten.`,
+        message: `Upload ${plan.fileCount} file(s) and ${plan.dirCount} folder(s) to ${endpointText}?`,
+        detail: `${st.cwd}\n\n${names}${plan.items.length > 8 ? ', …' : ''}\n\nExisting files will not be overwritten.`,
         signal: st.abort.signal,
         noLink: true,
       });
@@ -765,33 +768,25 @@ async function handleFileDrop(event, surface, id, paths) {
       }
 
       st.phase = 'uploading';
-      let sent = 0;
-      let doneBytes = 0;
       let lastTick = 0;
-      const progress = (written, _size) => {
+      const progress = (doneBytes, total, filesDone, item) => {
         const now = performance.now();
-        if (now - lastTick < 100 && doneBytes + written < total) return;
+        if (now - lastTick < 100 && doneBytes < total) return;
         lastTick = now;
+        const label = item?.kind === 'dir'
+          ? 'Preparing remote folders…'
+          : `Uploading file ${Math.min(filesDone + 1, plan.fileCount)}/${plan.fileCount}…`;
         report({ phase: 'uploading', cwd: st.cwd,
-          text: `Uploading file ${sent + 1}/${sources.length}…`,
-          bytes: doneBytes + written, total });
+          text: label, bytes: doneBytes, total });
       };
-      for (const src of sources) {
-        check();
-        const data = await tf.readSnapshot(src, check);
-        check();
-        const remotePath = path.posix.join(st.cwd, src.leaf);
-        await st.client.upload(remotePath, data, { check, onProgress: progress });
-        check();
-        sent += 1;
-        doneBytes += data.length;
-        report({ phase: 'uploading', cwd: st.cwd,
-          text: `Uploaded ${src.leaf}`,
-          bytes: doneBytes, total });
-      }
+      const result = await uploadSftpDrop(st.client, st.cwd, plan,
+        { check, onProgress: progress });
+      check();
       st.doneReport = { phase: 'done', cwd: st.cwd,
-        text: `Uploaded ${sent}/${sources.length} file(s), ${doneBytes} bytes to ${st.cwd}.`,
-        bytes: doneBytes, total,
+        text: `Uploaded ${result.files}/${plan.fileCount} file(s)`
+          + (result.folders ? ` in ${result.folders} folder(s)` : '')
+          + `, ${result.bytes} bytes to ${st.cwd}.`,
+        bytes: result.bytes, total: plan.total,
         refreshFiler: Boolean(st.borrowed) };
     } finally {
       if (st.borrowed) remoteRelease(wcId, st.borrowed);
@@ -806,8 +801,11 @@ async function handleFileDrop(event, surface, id, paths) {
     // abort) tells the renderer to drop its stale view too.
     const disconnected = st?.borrowedDead === true
       || (st?.borrowed && remoteStates.get(wcId) !== st.borrowed);
+    // fs errors can embed absolute local paths — collapse them.
+    const why = err?.code ? 'Could not access a local file or folder'
+      : String(err?.message || 'transfer failed').slice(0, 180);
     report({ phase: 'rejected',
-      text: `Upload failed — a partial remote file may remain: ${err.message}`,
+      text: `Upload failed — a partial remote file may remain: ${why}`,
       disconnected });
   }
 }
@@ -1587,6 +1585,8 @@ function finishModem(wcId, st, result) {
         bytes: Number.isFinite(result.size) ? result.size
           : (Number.isFinite(result.sent) ? result.sent : null),
         count: Number.isFinite(result.count) ? result.count : null,
+        skipped: Number.isFinite(result.skipped) ? result.skipped : 0,
+        resumed: Number.isFinite(result.resumed) ? result.resumed : 0,
       });
     }
     return;
@@ -1920,7 +1920,13 @@ function progressAutoZ(entry, ev) {
   const st = modemStates.get(entry.webContentsId);
   if (!st?.automatic || st.entry !== entry) return;
   const now = performance.now();
-  if (!ev?.started && now - st.lastProgress < 100) return;
+  const hasBytes = Number.isFinite(ev?.sent ?? ev?.received);
+  const firstBytes = hasBytes && st.progressFile !== ev.file;
+  // The first byte-bearing event for a file is never throttled — a small
+  // transfer that completes inside one quiet window still shows progress.
+  if (!ev?.started && !firstBytes && ev?.count === undefined
+    && now - st.lastProgress < 100) return;
+  if (hasBytes) st.progressFile = ev.file;
   st.lastProgress = now;
   st.phase = 'wire';
   modemSendToOwner(st, 'zmodem:state', {
@@ -1932,98 +1938,87 @@ function progressAutoZ(entry, ev) {
 function doneAutoZ(entry, r) {
   const st = modemStates.get(entry.webContentsId);
   if (!st?.automatic || st.entry !== entry) return;
-  if (r && r.ok && st.direction === 'receive') {
-    // Release the modem wire first — ordinary shell traffic resumes —
-    // then save the validated buffers in order.
-    st.phase = 'saving';
-    releaseModemWire(st);
-    modemSendToOwner(st, 'zmodem:state', {
-      token: st.token, sessionId: st.sessionId, direction: st.direction,
-      phase: 'saving', text: 'Saving downloaded files…',
-    });
-    void saveAutoZ(st, r);
-    return;
-  }
-  finishModem(st.webContentsId, st,
-    r || { ok: false, error: 'transfer failed' });
+  finishModem(st.webContentsId, st, r || { ok: false, error: 'transfer failed' });
 }
 
-// Sequentially save the validated batch under the pinned directory grant —
-// exclusive create, no overwrite, no partial-success claims, and nothing is
-// ever unlinked or opened.
-async function saveAutoZ(st, result) {
-  const files = Array.isArray(result.files) ? result.files : [];
-  let saved = 0, bytes = 0, err = null;
-  for (const f of files) {
-    if (!modemLib.validZLeaf(f.name)) { err = 'unsafe file name'; break; }
-    try {
-      await saveModemFile({ ...st.saveDirectory, leaf: f.name }, f.data,
-        () => offerOpen(st));
-      saved += 1;
-      bytes += f.size;
-    } catch (e) {
-      err = (e && e.code === 'EEXIST') ? `File already exists: ${f.name}` : e.message;
-      break;
-    }
-  }
-  if (err === null) {
-    finishModem(st.webContentsId, st, {
-      ok: true, size: bytes, count: saved,
-      warning: typeof result.warning === 'string' ? result.warning : null,
-    });
-  } else {
-    finishModem(st.webContentsId, st, {
-      ok: false,
-      error: `${err} — saved ${saved}/${files.length} file(s); a partial file may remain`,
-      count: saved,
-    });
-  }
-}
-
-// Snapshot + read every picked local file (validated, pinned, bounded),
-// then hand the batch to the live arbiter. Callers pass a grant() that
-// throws when the offer/state is no longer exact.
+// Snapshot every picked local file (validated, pinned, bounded reads on
+// demand), then hand streaming descriptors to the live arbiter. A single
+// slab cache serves the whole batch so re-reads stay cheap. Callers pass
+// a grant() that throws when the offer/state is no longer exact.
 const Z_NAME_MSG = 'ZMODEM requires ASCII letters/digits/dot/underscore/hyphen in file names';
-async function sendAutoZ(st, paths, grant) {
+async function sendAutoZ(st, paths, grant, policy = 'skip') {
   if (!Array.isArray(paths) || paths.length === 0
-    || paths.length > modemLib.Z_MAX_FILES) {
-    throw new Error('Select 1–32 files');
+    || paths.length > MAX_Z_FILES) {
+    throw new Error(`Select 1-${MAX_Z_FILES} files`);
   }
   const sources = [];
   const seen = new Set();
-  let sum = 0;
   for (const p of paths) {
     grant();
-    const src = await tf.snapshotFile(p, modemLib.Z_MAX_BYTES);
+    const src = await tf.snapshotFile(p, MAX_Z_SIZE);
     if (!modemLib.validZLeaf(src.leaf)) throw new Error(Z_NAME_MSG);
     const lc = src.leaf.toLowerCase();
     if (seen.has(lc)) throw new Error('duplicate file name');
     seen.add(lc);
-    sum += src.size;
-    if (sum > modemLib.Z_MAX_BYTES) throw new Error('batch exceeds 64 MiB');
     sources.push(src);
-  }
-  const files = [];
-  for (const src of sources) {
     grant();
-    const data = await tf.readSnapshot(src, () => grant());
-    files.push({ name: src.leaf, data });
   }
+  let cache = null; // single cached slab for the entire batch
+  const files = sources.map((src) => ({
+    name: src.leaf,
+    size: src.size,
+    mtime: Math.max(0, src.mtime),
+    verify: () => tf.verifySnapshot(src, grant),
+    async read(offset, len) {
+      grant();
+      if (cache?.src === src && offset >= cache.start
+        && offset + len <= cache.start + cache.bytes.length) {
+        await tf.verifySnapshot(src, grant);
+        return cache.bytes.subarray(
+          offset - cache.start, offset - cache.start + len);
+      }
+      const n = Math.min(256 * 1024, src.size - offset);
+      const bytes = await tf.readSnapshotRange(src, offset, n, grant);
+      grant();
+      cache = { src, start: offset, bytes };
+      return bytes.subarray(0, len);
+    },
+  }));
   grant();
   st.phase = 'wire';
-  if (!st.entry.autoZ?.send(files)) throw new Error('offer expired');
+  if (!st.entry.autoZ?.send(files, policy)) throw new Error('offer expired');
 }
 
 // Native chooser for a pending offer: multi-file picker for 'send' (peer's
 // rz waits), a directory pin for 'receive' (peer's sz waits for our ZRINIT).
 // busy is marked synchronously before the first await; an explicit Cancel
 // in the dialog cancels the wire.
-async function chooseZ(st, event) {
+async function chooseZ(st, event, policy = 'skip') {
   st.busy = true;
   const grant = () => { if (!offerOpen(st) || !isOwnFrame(event)) throw new Error('offer expired'); };
   try {
     const win = BrowserWindow.fromWebContents(event.sender);
     const endpoint = sshEndpoint(st.entry.remote);
+    // Policies that can mutate existing files get an explicit native
+    // warning (same gesture chain as the picker, before any transfer).
+    if (['overwrite', 'newer', 'newer-or-larger', 'newer-and-larger', 'append'].includes(policy)) {
+      const warn = await dialog.showMessageBox(win, {
+        title: 'ZMODEM file conflicts',
+        type: 'warning',
+        buttons: ['Cancel', 'Continue'],
+        defaultId: 0,
+        cancelId: 0,
+        message: st.direction === 'send'
+          ? 'Allow the remote receiver to change existing files?'
+          : 'Allow this transfer to change existing local files?',
+        detail: 'The selected conflict policy can replace or append to files. '
+          + 'Existing symbolic links are not followed by Harbor.',
+        noLink: true,
+      });
+      if (!offerOpen(st)) return;
+      if (warn.response !== 1) { cancelModem(st.webContentsId, st, 'canceled'); return; }
+    }
+    grant();
     if (st.direction === 'send') {
       const res = await dialog.showOpenDialog(win, {
         title: `Send files to ${endpoint}`,
@@ -2034,7 +2029,7 @@ async function chooseZ(st, event) {
         cancelModem(st.webContentsId, st, 'canceled');
         return;
       }
-      try { await sendAutoZ(st, res.filePaths, grant); }
+      try { await sendAutoZ(st, res.filePaths, grant, policy); }
       catch (err) { cancelModem(st.webContentsId, st, zReason(err)); }
       return;
     }
@@ -2048,13 +2043,14 @@ async function chooseZ(st, event) {
       return;
     }
     try {
-      const rp = await fsp.realpath(res.filePaths[0]);
-      const pst = await fsp.stat(rp);
-      if (!pst.isDirectory()) throw new Error('Save location is not a folder');
-      st.saveDirectory = { directory: rp, dev: pst.dev, ino: pst.ino };
+      const folder = await pinDownloadFolder(res.filePaths[0]);
       grant();
       st.phase = 'wire';
-      if (!st.entry.autoZ?.receive()) throw new Error('offer expired');
+      const recv = st.entry.autoZ?.receive(createZDownload({
+        folder, policy,
+        namespace: endpoint, check: grant,
+      }));
+      if (!recv) throw new Error('offer expired');
     } catch (err) {
       cancelModem(st.webContentsId, st, zReason(err));
     }
@@ -2063,22 +2059,21 @@ async function chooseZ(st, event) {
   }
 }
 
-// Validation messages we wrote ourselves are safe to surface; fs errors
-// (which can embed absolute local paths) collapse to a generic reason.
 function zReason(err) {
   if (!err || err.code) return 'File selection could not be used';
   const m = String(err.message || '').slice(0, 160);
   return m || 'File selection could not be used';
 }
 
-ipcMain.handle('zmodem:choose', async (event, id, token) => {
+ipcMain.handle('zmodem:choose', async (event, id, token, policy) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   validateSessionId(id);
   const st = modemStates.get(event.sender.id);
   if (!st?.automatic || st.sessionId !== id || st.token !== token
     || st.owner !== event.senderFrame || st.epoch !== lockEpoch
     || st.phase !== 'offer' || st.busy) return false;
-  await chooseZ(st, event);
+  if (policy !== undefined && !validZPolicy(policy, st.direction)) return false;
+  await chooseZ(st, event, policy || 'skip');
   return true;
 });
 

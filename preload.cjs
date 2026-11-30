@@ -17,7 +17,7 @@ function subscribe(channel, id, callback) {
 // dropped File objects to paths via webUtils (the only safe source) and
 // sends a minimal {kind, sessionId, paths} tuple to main. No file- or
 // path-accepting function is ever exposed to the renderer.
-const DROP_MAX_FILES = 32; // same bound as transfer-file.cjs
+const DROP_MAX_FILES = 256; // same bound as transfer-file.cjs
 function hasFiles(event) { return Array.from(event.dataTransfer?.types || []).includes('Files'); }
 function dropTarget(event) { return event.target?.closest?.('[data-file-drop][data-drop-session]'); }
 window.addEventListener('dragover', (e) => {
@@ -126,6 +126,6 @@ contextBridge.exposeInMainWorld('harbor', {
     ipcRenderer.on('zmodem:state', receive);
     return () => ipcRenderer.removeListener('zmodem:state', receive);
   },
-  chooseAutoZ: (id, token) => ipcRenderer.invoke('zmodem:choose', id, token),
+  chooseAutoZ: (id, token, policy = 'skip') => ipcRenderer.invoke('zmodem:choose', id, token, policy),
   cancelAutoZ: (id, token) => ipcRenderer.invoke('zmodem:cancel-auto', id, token),
 });

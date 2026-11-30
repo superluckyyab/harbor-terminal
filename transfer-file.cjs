@@ -7,7 +7,8 @@ const fs = require('node:fs/promises');
 const fsConstants = require('node:fs').constants;
 const path = require('node:path');
 
-const DROP_MAX_FILES = 32;
+const DROP_MAX_FILES = 256;
+const RANGE_MAX = 256 * 1024;
 
 function validateLocalPath(p) {
   if (typeof p !== 'string' || p.length === 0 || p.length > 32767
@@ -37,12 +38,74 @@ async function snapshotFile(p, limit) {
     dev: st.dev,
     ino: st.ino,
     mtime: st.mtimeMs,
+    ctime: st.ctimeMs,
   };
 }
 
 function sameFile(st, source) {
   return st.isFile() && st.dev === source.dev && st.ino === source.ino
-    && st.size === source.size && st.mtimeMs === source.mtime;
+    && st.size === source.size && st.mtimeMs === source.mtime
+    && st.ctimeMs === source.ctime;
+}
+
+// Re-verify an unchanged snapshot without reading bytes. Throws if the
+// file moved, was replaced, or was modified; `check` runs before and
+// after the lstat so a revoked grant cannot leave a stale approval.
+async function verifySnapshot(source, check = () => {}) {
+  check();
+  let st;
+  try { st = await fs.lstat(source.path); }
+  catch { throw new Error('File could not be read'); }
+  check();
+  if (!sameFile(st, source)) throw new Error('File changed before read');
+  check();
+}
+
+// Bounded pinned-identity range read: exact offset+len (<=256 KiB) through
+// O_NOFOLLOW|O_NONBLOCK with fd.stat identity checks before and after.
+// Used by the streaming ZMODEM sender and by append staging in downloads.
+async function readSnapshotRange(source, offset, len, check = () => {}) {
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(len)
+    || offset < 0 || len < 0 || len > RANGE_MAX
+    || offset + len > source.size) {
+    throw new Error('File read out of bounds');
+  }
+  check();
+  let fh;
+  try {
+    fh = await fs.open(
+      source.path,
+      fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK || 0) | (fsConstants.O_NOFOLLOW || 0));
+  } catch { throw new Error('File could not be read'); } // no local paths in IPC
+  try {
+    check();
+    let st0;
+    try { st0 = await fh.stat(); }
+    catch { throw new Error('File could not be read'); }
+    check();
+    if (!sameFile(st0, source)) throw new Error('File changed before read');
+    const buf = Buffer.alloc(len);
+    let off = 0;
+    while (off < len) {
+      check();
+      let bytesRead;
+      try {
+        ({ bytesRead } = await fh.read(buf, off, len - off, offset + off));
+      } catch { throw new Error('File could not be read'); }
+      if (bytesRead === 0) break;
+      off += bytesRead;
+    }
+    if (off !== len) throw new Error('File changed while reading');
+    let st1;
+    try { st1 = await fh.stat(); }
+    catch { throw new Error('File could not be read'); }
+    check();
+    if (!sameFile(st1, source)) throw new Error('File changed during read');
+    check();
+    return buf;
+  } finally {
+    await fh.close().catch(() => {});
+  }
 }
 
 async function readSnapshot(source, check = () => {}) {
@@ -82,4 +145,7 @@ async function readSnapshot(source, check = () => {}) {
   }
 }
 
-module.exports = { DROP_MAX_FILES, snapshotFile, readSnapshot };
+module.exports = {
+  DROP_MAX_FILES, RANGE_MAX, snapshotFile, readSnapshot,
+  verifySnapshot, readSnapshotRange, sameFile, validateLocalPath,
+};

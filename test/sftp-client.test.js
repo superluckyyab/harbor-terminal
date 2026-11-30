@@ -197,6 +197,7 @@ test('upload cancel after first WRITE: exclusive flags, no further writes, still
   const handle = Buffer.from('CX');
   const seenTypes = [];
   const seenFlags = [];
+  let granted = true;
   const { client } = clientWith((t, id, payload) => {
     seenTypes.push(t);
     if (t === SSH_FXP.INIT) return [frame(Buffer.concat([Buffer.from([SSH_FXP.VERSION]), u32(3)]))];
@@ -204,22 +205,40 @@ test('upload cancel after first WRITE: exclusive flags, no further writes, still
       seenFlags.push(payload.readUInt32BE(payload.readUInt32BE(0) + 4));
       return [resp(SSH_FXP.HANDLE, id, sstr(handle.toString()))];
     }
+    if (t === SSH_FXP.WRITE) granted = false; // revoke after the first write
     return [okStatus(id)];
   });
   await client.init();
   const data = Buffer.alloc(40000, 7);
-  let calls = 0;
-  const check = () => {
-    calls += 1;
-    // check fires before OPEN, before each WRITE, after CLOSE — revoke the
-    // grant the moment the second WRITE would be authorized.
-    if (calls > 2) throw new Error('grant revoked');
-  };
+  const check = () => { if (!granted) throw new Error('grant revoked'); };
   await assert.rejects(
     client.upload('/r/new.bin', data, { check }),
     /grant revoked/);
   assert.equal(seenFlags[0], SSH_FXF.WRITE | SSH_FXF.CREAT | SSH_FXF.EXCL);
   assert.equal(seenTypes.filter((t) => t === SSH_FXP.WRITE).length, 1);
+  assert.equal(seenTypes.at(-1), SSH_FXP.CLOSE);
+  client.disconnect();
+});
+
+test('streaming upload rechecks the grant after the asynchronous read', async () => {
+  const handle = Buffer.from('SR');
+  const seenTypes = [];
+  const { client } = clientWith((t, id) => {
+    seenTypes.push(t);
+    if (t === SSH_FXP.INIT) return [frame(Buffer.concat([Buffer.from([SSH_FXP.VERSION]), u32(3)]))];
+    if (t === SSH_FXP.OPEN) return [resp(SSH_FXP.HANDLE, id, sstr(handle.toString()))];
+    return [okStatus(id)];
+  });
+  await client.init();
+  let granted = true;
+  const check = () => { if (!granted) throw new Error('grant revoked'); };
+  await assert.rejects(
+    client.uploadSource('/r/new.bin', {
+      size: 1,
+      async read() { granted = false; return Buffer.of(1); },
+    }, { check }),
+    /grant revoked/);
+  assert.equal(seenTypes.filter((t) => t === SSH_FXP.WRITE).length, 0);
   assert.equal(seenTypes.at(-1), SSH_FXP.CLOSE);
   client.disconnect();
 });

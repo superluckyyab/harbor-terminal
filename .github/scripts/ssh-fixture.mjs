@@ -11,9 +11,8 @@ export const FIXTURE_USER = 'harbor-fixture';
 export const FIXTURE_PASSWORD = 'harbor-fixture-loopback-only';
 export const REMOTE_HOME = '/home/fixture';
 export const REMOTE_INBOX = `${REMOTE_HOME}/inbox`;
-const REMOTE_DIRS = new Set([REMOTE_HOME, REMOTE_INBOX]);
 
-function serveSftp(sftp, files) {
+function serveSftp(sftp, files, directories) {
   const handles = new Map();
   let nextHandle = 0;
   const openHandle = (id, value) => {
@@ -28,18 +27,19 @@ function serveSftp(sftp, files) {
     return entry?.type === type ? entry : null;
   };
   const attrs = (dir, size = 0) => ({ mode: dir ? 0o40700 : 0o100600, size });
+  const validLeaf = (name) => /^[\w .-]+$/.test(name) && name !== '.' && name !== '..';
   sftp.on('REALPATH', (id, p) => {
-    if (p !== '.' && !REMOTE_DIRS.has(p)) return sftp.status(id, status.NO_SUCH_FILE);
+    if (p !== '.' && !directories.has(p)) return sftp.status(id, status.NO_SUCH_FILE);
     sftp.name(id, { filename: p === '.' ? REMOTE_HOME : p, attrs: attrs(true) });
   });
   sftp.on('LSTAT', (id, p) => {
-    if (REMOTE_DIRS.has(p)) return sftp.attrs(id, attrs(true));
+    if (directories.has(p)) return sftp.attrs(id, attrs(true));
     const data = files.get(p);
     if (data) return sftp.attrs(id, attrs(false, data.length));
     sftp.status(id, status.NO_SUCH_FILE);
   });
   sftp.on('OPENDIR', (id, p) => {
-    if (!REMOTE_DIRS.has(p)) return sftp.status(id, status.NO_SUCH_FILE);
+    if (!directories.has(p)) return sftp.status(id, status.NO_SUCH_FILE);
     openHandle(id, { type: 'dir', path: p, listed: false });
   });
   sftp.on('READDIR', (id, h) => {
@@ -47,7 +47,14 @@ function serveSftp(sftp, files) {
     if (!dir) return sftp.status(id, status.FAILURE);
     if (dir.listed) return sftp.status(id, status.EOF);
     dir.listed = true;
-    const entries = dir.path === REMOTE_HOME ? [{ filename: 'inbox', attrs: attrs(true) }] : [];
+    const entries = [];
+    for (const p of directories) {
+      if (p === dir.path) continue;
+      const slash = p.lastIndexOf('/');
+      if (p.slice(0, slash) === dir.path) {
+        entries.push({ filename: p.slice(slash + 1), attrs: attrs(true) });
+      }
+    }
     for (const [p, data] of files) {
       const slash = p.lastIndexOf('/');
       if (p.slice(0, slash) === dir.path) {
@@ -57,15 +64,30 @@ function serveSftp(sftp, files) {
     if (entries.length) return sftp.name(id, entries);
     sftp.status(id, status.EOF);
   });
+  sftp.on('MKDIR', (id, p) => {
+    const slash = p.lastIndexOf('/');
+    const parent = p.slice(0, slash);
+    const leaf = p.slice(slash + 1);
+    if (!directories.has(parent) || !validLeaf(leaf)) {
+      return sftp.status(id, status.PERMISSION_DENIED);
+    }
+    if (directories.has(p) || files.has(p)) {
+      return sftp.status(id, status.FAILURE, 'Name already exists');
+    }
+    directories.add(p);
+    sftp.status(id, status.OK);
+  });
   sftp.on('OPEN', (id, p, flags) => {
     if (flags !== (mode.WRITE | mode.CREAT | mode.EXCL)) {
       return sftp.status(id, status.PERMISSION_DENIED, 'Fixture requires exclusive creation');
     }
     const slash = p.lastIndexOf('/');
-    if (!REMOTE_DIRS.has(p.slice(0, slash)) || !/^[\w .-]+$/.test(p.slice(slash + 1))) {
+    if (!directories.has(p.slice(0, slash)) || !validLeaf(p.slice(slash + 1))) {
       return sftp.status(id, status.PERMISSION_DENIED);
     }
-    if (files.has(p)) return sftp.status(id, status.FAILURE, 'File already exists');
+    if (directories.has(p) || files.has(p)) {
+      return sftp.status(id, status.FAILURE, 'File already exists');
+    }
     files.set(p, Buffer.alloc(0));
     openHandle(id, { type: 'file', path: p });
   });
@@ -85,8 +107,8 @@ function serveSftp(sftp, files) {
 }
 
 // No access to external endpoints or command execution from strings. The
-// loopback shell recognizes exactly three fixture commands.
-export async function startSshFixture({ rz, sz, serverDir, downloadNames }) {
+// loopback shell recognizes exactly four fixture commands.
+export async function startSshFixture({ rz, sz, serverDir, downloadNames, resumeName }) {
   if (![rz, sz, serverDir].every((p) => typeof p === 'string' && isAbsolute(p))) {
     throw new Error('Pass absolute paths for the lrzsz test binaries and fixture directory');
   }
@@ -95,6 +117,7 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames }) {
     privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
   }).privateKey;
   const files = new Map();
+  const directories = new Set([REMOTE_HOME, REMOTE_INBOX]);
   const connections = new Set();
   const peers = new Set();
   const peerRuns = [];
@@ -121,14 +144,31 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames }) {
         let input = '';
         let peer = null;
         let gone = false;
+        let resumeRuns = 0;
+        let held = null; // { child, canRun } while a resume peer is paused
         shell.on('error', () => {});
         shell.on('close', () => {
           gone = true;
+          held = null;
           peer?.kill();
         });
         shell.write('__fixture_ssh_ready__\r\n');
         shell.on('data', (chunk) => {
           if (peer) {
+            // While a resume peer's stdout is held, watch inbound bytes for
+            // the receiver's CAN burst and release the pipe once it lands —
+            // mirrors a real canceled lsz draining its pending output.
+            if (held?.child === peer) {
+              for (const b of chunk) {
+                held.canRun = b === 0x18 ? held.canRun + 1 : 0;
+                if (held.canRun >= 5) {
+                  const child = held.child;
+                  held = null;
+                  if (!shell.writableNeedDrain) child.stdout.resume();
+                  break;
+                }
+              }
+            }
             peer.stdin.write(chunk);
             return;
           }
@@ -141,19 +181,46 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames }) {
             shell.write('__fixture_shell_resumed__\r\n');
             return;
           }
-          if (cmd !== 'rz' && cmd !== 'sz') return;
+          if (cmd !== 'rz' && cmd !== 'sz' && cmd !== 'sz-resume') return;
+          if (cmd === 'sz-resume' && typeof resumeName !== 'string') return;
           // rz/lrz and sz/lsz default to ZMODEM; older sz lacks -Z.
+          const isResume = cmd === 'sz-resume';
           peer = spawn(cmd === 'rz' ? rz : sz,
-            cmd === 'rz' ? ['-q', '-b'] : ['-q', '-b', ...downloadNames],
+            cmd === 'rz' ? ['-q', '-b']
+              : isResume ? ['-q', '-b', resumeName]
+                : ['-q', '-b', ...downloadNames],
             { cwd: serverDir, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
           const child = peer;
           peers.add(child);
           const run = { cmd, code: undefined, signal: undefined, diagnostic: '' };
           peerRuns.push(run);
+          resumeRuns += isResume ? 1 : 0;
+          // The first 'sz-resume' run holds its stdout once ≥512 KiB has
+          // streamed, so the receiver stages a sizable partial before the
+          // cancel — a byte gate, not a timer.
+          let holdArmed = isResume && resumeRuns === 1;
+          let forwarded = 0;
+          const drainHandler = () => {
+            if (held?.child === child) return; // stay paused while held
+            child.stdout.resume();
+          };
           child.stdout.on('data', (data) => {
-            if (!gone && !shell.write(data)) child.stdout.pause();
+            if (gone) return;
+            forwarded += data.length;
+            const wantsPause = !shell.write(data);
+            if (holdArmed && forwarded >= 512 * 1024) {
+              holdArmed = false;
+              held = { child, canRun: 0 };
+              child.stdout.pause();
+            } else if (wantsPause) {
+              child.stdout.pause();
+            }
           });
-          shell.on('drain', () => child.stdout.resume());
+          shell.on('drain', drainHandler);
+          child.on('close', () => {
+            shell.removeListener('drain', drainHandler);
+            if (held?.child === child) held = null;
+          });
           child.stderr.on('data', (data) => {
             run.diagnostic = (run.diagnostic + data.toString('utf8')).slice(-2000);
           });
@@ -168,7 +235,7 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames }) {
           });
         });
       });
-      session.on('sftp', (a) => serveSftp(a(), files));
+      session.on('sftp', (a) => serveSftp(a(), files, directories));
     }));
   });
   await new Promise((resolve, reject) => {
@@ -179,6 +246,7 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames }) {
     port: server.address().port,
     hostKey: utils.parseKey(hostKey).getPublicSSH(),
     files,
+    directories,
     peerRuns,
     get authentications() { return authentications; },
     async close() {

@@ -6,6 +6,24 @@ Observed directly against a running WindTerm instance via macOS Accessibility
 This page records exactly what was seen; Harbor Terminal borrows the
 observable interaction shape only.
 
+## Transfer UI reference
+
+The official [ZMODEM demos](https://kingtoolbox.github.io/2021/05/27/modem-zmodem/)
+show an in-terminal progress strip, centered progress text, and a Cancel
+button on the right. Sampling the painted blue fill at an unobstructed
+column gives `#028efc` to `#007adb` in upload frame 42 and `#028dfc` to
+`#0079d9` in download frame 42 (zero-based indices in the multi-file GIFs).
+Both samples span 36 raster rows. The old [SFTP upload demo](https://kingtoolbox.github.io/2020/06/21/transfer-upload/)
+shows a separate Transfer dock; its blue fill spans 18 raster rows in
+frame 16. These demos are not matched 2.7.0 renders at a known device scale.
+
+Harbor's ZMODEM progress is scoped to the requesting terminal pane, above
+its bottom edge, with a blue fill and a Cancel button. SFTP drops use a
+separate status bar, not WindTerm's Transfer dock. Native pickers, font
+rasterization, and other child windows have not been pixel-matched. The
+current macOS session could not capture live WindTerm window pixels, so
+the public frames are a visual reference, not whole-window acceptance.
+
 ## New Session dialog
 
 - Invoked via AXPress on `Session → New Session`. Opens a modal dialog

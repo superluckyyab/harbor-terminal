@@ -1,6 +1,6 @@
 {
   "name": "harbor-terminal",
-  "version": "0.6.0-dev.1",
+  "version": "0.6.0-dev.2",
   "private": true,
   "description": "Independent tabbed local/SSH terminal for macOS and Windows. Not a fork or repackaging of any existing terminal project.",
   "main": "main.cjs",
@@ -44,6 +44,9 @@
       "ssh-hosts.cjs",
       "transfer-file.cjs",
       "ssh-zmodem.cjs",
+      "zmodem-stream.cjs",
+      "zmodem-download.cjs",
+      "sftp-drop.cjs",
       "sftp-client.cjs",
       "scp-client.cjs",
       "local-filer.cjs",

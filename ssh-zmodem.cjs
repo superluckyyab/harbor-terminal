@@ -3,11 +3,13 @@
 // ZMODEM auto-detection for SSH terminal streams (rz/sz on the remote).
 // createZStartScanner picks a ZRQINIT/ZRINIT hex header out of raw PTY
 // output; createSshZmodem arbitrates a bounded offer→consent→wire
-// lifecycle around createZModem. Nothing is written to the wire and no
-// file paths exist until the user consents — untrusted output alone can
-// never trigger an upload or a dialog.
+// lifecycle around the streaming codec in zmodem-stream.cjs. Nothing is
+// written to the wire and no file paths exist until the user consents —
+// untrusted output alone can never trigger an upload or a dialog.
 
-const { crc16, createZModem, RETRY_MS, LIFETIME_MS, Z_CANCEL } = require('./modem.cjs');
+const { crc16, RETRY_MS, Z_CANCEL } = require('./modem.cjs');
+const AUTO_LIFETIME_MS = 24 * 60 * 60 * 1000;
+const { createStreamingZmodem } = require('./zmodem-stream.cjs');
 
 const START = Buffer.from([0x2a, 0x2a, 0x18, 0x42]); // "**\x18B" ZHEX
 const HEADER_LEN = 20; // 4 start + 14 hex + CR + LF|0x8a
@@ -123,7 +125,7 @@ function createZStartScanner({ onText, onStart, tailMs = 100 }) {
 // Arbiter: scan idle output for ZRQINIT (peer wants to send → we receive)
 // or ZRINIT (peer wants to receive → we send). While an offer is pending
 // consent, wire bytes are consumed in constant space (CAN-burst detection
-// only); after consent the codec owns the stream.
+// only); after consent the streaming codec owns the stream.
 function createSshZmodem({ write, onText, onOffer, onProgress, onDone, offerMs = 45000 }) {
   let wire = null, trailer = 0, quietUntil = 0, ignoreOfferUntil = 0, disposed = false;
 
@@ -138,11 +140,12 @@ function createSshZmodem({ write, onText, onOffer, onProgress, onDone, offerMs =
         return;
       }
       const st = { direction, header: Buffer.from(header), codec: null,
-        lastInput: 0, timer: null, cans: 0, arming: false, held: [],
-        heldBytes: 0 };
+        lastInput: 0, timer: null, cans: 0 };
       wire = st;
       st.timer = setTimeout(() => {
-        if (wire === st) cancel('ZMODEM offer expired');
+        // An unanswered offer must never write a CAN burst — only the
+        // user's own cancel may touch the wire.
+        if (wire === st) stop(st, { ok: false, error: 'ZMODEM offer expired' });
       }, offerMs);
       st.timer.unref();
       if (_rest.length) feed(_rest); // catch CAN, discard wire tail
@@ -160,47 +163,29 @@ function createSshZmodem({ write, onText, onOffer, onProgress, onDone, offerMs =
     onDone(result);
   }
 
-  function begin(direction, files) {
+  function begin(direction, options) {
     const st = wire;
     if (!st || st.direction !== direction || st.codec) return false;
     clearTimeout(st.timer);
-    const start = performance.now();
-    st.lastInput = start;
-    st.arming = true; // the codec's own handshake may pull peer bytes
+    const start = st.lastInput = performance.now();
     try {
-      st.codec = createZModem({ batch: true, direction, files, initiator: false,
-        write, onProgress,
-        onDone: (r) => {
-          st.result = st.cancelReason ? { ok: false, error: st.cancelReason } : r;
-          stop(st, st.result);
-        },
+      st.codec = createStreamingZmodem({
+        direction, ...options, write, onProgress,
+        onDone: (r) => stop(st, r),
         onTail: (chunk, hex) => { trailer = hex ? 1 : 0; feed(chunk); },
       });
-    } catch (err) {
+      // Sender answers the already-received ZRINIT; the receiver ctor
+      // emits its own ZRINIT so the peer ZRQINIT is not replayed.
+      if (direction === 'send') st.codec.feed(st.header);
+    } catch {
       cancel('ZMODEM protocol error');
       return false;
     }
     if (wire !== st) return false;
-    // Sender answers the already received ZRINIT. Receiver ctor sends one
-    // ZRINIT; don't replay the peer ZRQINIT (would send a duplicate init).
-    if (direction === 'send') {
-      try { st.codec.feed(st.header); }
-      catch { cancel('ZMODEM protocol error'); return false; }
-    }
-    // The whole transfer may legitimately finish inside the first feed —
-    // a clean completion still counts as a started send.
-    if (wire !== st) return st.result?.ok === true;
-    st.arming = false;
-    for (const c of st.held) {
-      try { st.codec.feed(c); } catch { cancel('ZMODEM protocol error'); }
-      if (wire !== st) return st.result?.ok === true;
-    }
-    st.held.length = 0;
-    if (wire !== st) return st.result?.ok === true;
     st.timer = setInterval(() => {
       if (wire !== st) return;
       const now = performance.now();
-      if (now - start >= LIFETIME_MS) cancel('ZMODEM transfer timed out');
+      if (now - start >= AUTO_LIFETIME_MS) cancel('ZMODEM transfer timed out');
       else if (now - st.lastInput >= RETRY_MS) {
         try { st.codec.retry(); } catch { cancel('ZMODEM protocol error'); }
       }
@@ -229,15 +214,6 @@ function createSshZmodem({ write, onText, onOffer, onProgress, onDone, offerMs =
         try { wire.codec.feed(chunk); } catch { cancel('ZMODEM protocol error'); }
         return;
       }
-      if (wire.arming) {
-        wire.heldBytes += chunk.length;
-        if (wire.heldBytes > 64 * 1024) {
-          cancel('ZMODEM handshake exceeded receive limit');
-          return;
-        }
-        wire.held.push(Buffer.from(chunk)); // mid-ctor: codec coming
-        return;
-      }
       // Offered, awaiting consent: consume in constant space; >=5
       // consecutive CAN bytes is a remote cancel — do not echo it.
       for (const b of chunk) {
@@ -259,8 +235,7 @@ function createSshZmodem({ write, onText, onOffer, onProgress, onDone, offerMs =
     const st = wire;
     if (!st) return;
     if (st.codec) {
-      st.cancelReason = reason || 'canceled';
-      st.codec.cancel(); // emits the CAN burst once, then stops via onDone
+      st.codec.cancel(reason || 'canceled'); // CAN burst once, stops via onDone
     } else {
       try { write(Z_CANCEL); } catch { /* gone */ }
       stop(st, { ok: false, error: reason || 'canceled' });
@@ -270,8 +245,8 @@ function createSshZmodem({ write, onText, onOffer, onProgress, onDone, offerMs =
   return {
     feed,
     flush() { scan.flush(); },
-    send(files) { return begin('send', files); },
-    receive() { return begin('receive'); },
+    send(files, policy = 'skip') { return begin('send', { files, policy }); },
+    receive(receiveFile) { return begin('receive', { receiveFile }); },
     cancel,
     // Test/debug introspection, no behavior change.
     get offering() { return wire && !wire.codec ? wire.direction : null; },
@@ -280,7 +255,10 @@ function createSshZmodem({ write, onText, onOffer, onProgress, onDone, offerMs =
       disposed = true;
       const st = wire;
       wire = null;
-      if (st) { clearTimeout(st.timer); clearInterval(st.timer); }
+      if (st) {
+        clearTimeout(st.timer); clearInterval(st.timer);
+        try { st.codec?.cancel('session closed', false); } catch { /* */ }
+      }
       scan.dispose();
     },
   };

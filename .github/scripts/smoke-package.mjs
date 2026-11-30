@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -79,6 +79,17 @@ async function evaluate(expression) {
   return reply.result.value;
 }
 
+// Optional visual evidence: set HARBOR_CAPTURE_DIR to an absolute path (the
+// caller precreates it) and each named capture lands as a PNG there.
+const captureDir = process.env.HARBOR_CAPTURE_DIR;
+const capture = typeof captureDir === 'string' && path.isAbsolute(captureDir)
+  ? async (name) => {
+    if (!/^[a-z0-9-]+$/i.test(name)) throw new Error(`Bad capture name: ${name}`);
+    const shot = await cdp('Page.captureScreenshot', { format: 'png' });
+    await writeFile(path.join(captureDir, `${name}.png`), Buffer.from(shot.data, 'base64'));
+  }
+  : async () => {};
+
 try {
   const port = await waitFor('loopback CDP port', async () => {
     try {
@@ -121,10 +132,28 @@ try {
     return ws.readyState === WebSocket.OPEN;
   }, 5000);
   await cdp('Runtime.enable');
+  await cdp('Page.enable');
   await waitFor('interactive packaged workbench', () => evaluate(`
     Boolean(document.querySelector('.menu-label') &&
       document.querySelector('#bottom-area .pane.active .xterm-rows')?.textContent.trim())
   `));
+  await capture('workbench');
+  // Visual evidence of the rendered dialogs — only when a capture dir is
+  // set, so the smoke does not wiggle UI needlessly otherwise.
+  if (typeof captureDir === 'string' && path.isAbsolute(captureDir)) {
+    await evaluate(`document.getElementById('btn-new-tab').click()`);
+    await capture('new-session');
+    await evaluate(`document.getElementById('btn-modal-cancel').click()`);
+    await evaluate(`(() => {
+      const $ = (id) => document.getElementById(id);
+      $('btn-new-tab').click(); $('btn-onekey-manager').click();
+    })()`);
+    await capture('onekeys');
+    await evaluate(`(() => {
+      const $ = (id) => document.getElementById(id);
+      $('okm-cancel').click(); $('btn-modal-cancel').click();
+    })()`);
+  }
   assert.deepEqual(await evaluate(`[...document.querySelectorAll('dialog')].filter(d => d.getClientRects().length).map(d => d.id)`), []);
   assert.equal(await evaluate(`(async () => {
     document.getElementById('btn-new-tab').click();
@@ -175,7 +204,7 @@ try {
   console.log(`Packaged ${process.platform}/${process.arch}: renderer, New Session, OneKeys Manager, Screen Lock, and local PTY passed.`);
   if (rz) {
     await smokeTransfers({
-      rz, sz, scratch, cdp, evaluate, waitFor,
+      rz, sz, scratch, cdp, evaluate, waitFor, capture,
       inspector: () => log.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/)?.[1],
     });
     assert.deepEqual(runtimeErrors, []);

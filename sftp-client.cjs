@@ -486,15 +486,18 @@ function createSftpClient(descriptor, deps = {}) {
       });
     },
 
-    // Upload a buffer as a new remote file; WRITE|CREATE|EXCL never
-    // overwrites. `check()` re-verifies the caller's grant before the
-    // open, before every WRITE, and once more after a successful CLOSE;
+    // Upload a streaming `source` ({size, read(offset,len), verify?}) as a
+    // new remote file; WRITE|CREATE|EXCL never overwrites. `check()`
+    // re-verifies the caller's grant before the open, after every read,
+    // before every WRITE, and once more after a successful CLOSE;
     // `onProgress(written, total)` fires after each confirmed write.
-    upload(p, data, { onProgress = () => {}, check = () => {} } = {}) {
+    uploadSource(p, source, { onProgress = () => {}, check = () => {} } = {}) {
       const rp = checkRemotePath(p);
       return serialize(async () => {
-        if (!Buffer.isBuffer(data) || data.length > MAX_FILE) {
-          throw new SftpError(`Upload exceeds ${MAX_FILE} bytes limit`);
+        if (!source || !Number.isSafeInteger(source.size)
+          || source.size < 0 || source.size > 0xffffffff
+          || typeof source.read !== 'function') {
+          throw new SftpError('Invalid upload source');
         }
         check();
         const flags = SSH_FXF.WRITE | SSH_FXF.CREAT | SSH_FXF.EXCL;
@@ -504,15 +507,20 @@ function createSftpClient(descriptor, deps = {}) {
         let written = 0;
         let opErr = null;
         try {
-          while (written < data.length) {
+          while (written < source.size) {
             check();
-            const end = Math.min(written + CHUNK, data.length);
-            const part = data.subarray(written, end);
+            const want = Math.min(CHUNK, source.size - written);
+            const part = await source.read(written, want);
+            check();
+            if (!Buffer.isBuffer(part) || part.length !== want) {
+              throw new SftpError('Upload source returned short data');
+            }
             const r = await rawRequest(SSH_FXP.WRITE, u32(handle.length), handle, u64(written), u32(part.length), part);
             expectStatusOk(r, 'write');
-            written = end;
-            onProgress(written, data.length);
+            written += want;
+            onProgress(written, source.size);
           }
+          if (source.verify) await source.verify();
         } catch (e) {
           opErr = e;
         }
@@ -526,6 +534,20 @@ function createSftpClient(descriptor, deps = {}) {
         check();
         return { bytes: written };
       });
+    },
+
+    // Buffer upload keeps its 64 MiB cap and exact validation message;
+    // implemented over uploadSource.
+    upload(p, data, opts = {}) {
+      if (!Buffer.isBuffer(data) || data.length > MAX_FILE) {
+        return serialize(async () => {
+          throw new SftpError(`Upload exceeds ${MAX_FILE} bytes limit`);
+        });
+      }
+      return api.uploadSource(p, {
+        size: data.length,
+        read: (o, n) => data.subarray(o, o + n),
+      }, opts);
     },
 
     // mkdir: v3 MKDIR with empty ATTRS.

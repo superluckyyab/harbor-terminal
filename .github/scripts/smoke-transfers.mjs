@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
@@ -10,8 +11,16 @@ import {
 const payload = Buffer.from(Array.from({ length: 38_913 }, (_, i) => i & 0xff));
 const ascii = Buffer.from('transfer fixture\n');
 const downloadNames = ['from-sz.bin', 'from-sz.txt'];
+const resumeName = 'resume-large.bin';
+const RESUME_SIZE = 65 * 1024 * 1024 + 257;
 const pane = '.terminal-host[data-file-drop="pane"]';
 const filer = '#filer-body[data-file-drop="filer"]';
+
+async function sha256File(p) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(p)) hash.update(chunk);
+  return hash.digest('hex');
+}
 
 // Replace only the OS-modal responses. The app's ownership checks, rendered
 // password prompt, native DropEvent, IPC handlers and on-disk writes are real.
@@ -70,17 +79,43 @@ async function installFixtureDialogs(inspector, { fingerprint, localDir, port })
   }
 }
 
-export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, inspector }) {
+export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, inspector, capture = async () => {} }) {
   const out = path.join(scratch, 'outbound');
   const received = path.join(scratch, 'received');
   const serverDir = path.join(scratch, 'peer-files');
-  await Promise.all([out, received, serverDir].map((dir) => mkdir(dir)));
+  const dropTree = path.join(out, 'drop-dir');
+  await Promise.all([
+    out, received, serverDir,
+    path.join(dropTree, 'sub'), path.join(dropTree, 'empty-sub'),
+  ].map((dir) => mkdir(dir, { recursive: true })));
   const drops = ['pane-upload.bin', 'filer-upload.bin', 'rz-upload.bin', 'rz-empty.txt'].map((name) => path.join(out, name));
+  const treeFiles = {
+    'root-note.txt': ascii,
+    'sub/nested.bin': payload,
+  };
   await Promise.all([
     ...drops.map((p, i) => writeFile(p, [payload, ascii, payload, Buffer.alloc(0)][i])),
     ...downloadNames.map((name, i) => writeFile(path.join(serverDir, name), [payload, ascii][i])),
+    ...Object.entries(treeFiles).map(([rel, data]) => writeFile(path.join(dropTree, rel), data)),
   ]);
-  const fixture = await startSshFixture({ rz, sz, serverDir, downloadNames });
+  // Large resume fixture: patterned head + ascii tail, exclusive create.
+  {
+    const fh = await open(path.join(serverDir, resumeName), 'wx', 0o600);
+    try {
+      await fh.truncate(0);
+      const chunk = Buffer.alloc(256 * 1024);
+      for (let i = 0; i < chunk.length; i += 1) chunk[i] = (i * 7) & 0xff;
+      let left = RESUME_SIZE;
+      while (left > ascii.length) {
+        const n = Math.min(chunk.length, left - ascii.length);
+        await fh.write(chunk.subarray(0, n));
+        left -= n;
+      }
+      await fh.write(ascii);
+    } finally { await fh.close(); }
+  }
+  const resumeDigest = await sha256File(path.join(serverDir, resumeName));
+  const fixture = await startSshFixture({ rz, sz, serverDir, downloadNames, resumeName });
   const byId = (id) => `document.getElementById(${JSON.stringify(id)})`;
   const text = (id) => evaluate(`${byId(id)}.textContent`);
   async function point(selector) {
@@ -107,6 +142,12 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     }
   }
   const has = (id, pattern) => async () => pattern.test(await text(id));
+  const stageDir = path.join(received, '.harbor-zmodem');
+  const singlePart = async () => {
+    const names = await readdir(stageDir).catch(() => []);
+    const parts = names.filter((n) => n.endsWith('.part'));
+    return parts.length === 1 ? parts[0] : null;
+  };
   try {
     const ws = await waitFor('loopback Node inspector', inspector);
     const fingerprint = `SHA256:${createHash('sha256').update(fixture.hostKey).digest('base64').replace(/=+$/, '')}`;
@@ -139,6 +180,15 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await waitFor('SFTP rejects existing file', has('drop-upload-text', /file already exists/i));
     assert.deepEqual(fixture.files.get(`${REMOTE_HOME}/pane-upload.bin`), payload);
 
+    // Native folder drop: nested files plus an empty subdirectory.
+    await drop(pane, [dropTree]);
+    await waitFor('SSH pane folder drop completes', has('drop-upload-text', /^Uploaded 2\/2/));
+    assert.equal(fixture.directories.has(`${REMOTE_HOME}/drop-dir`), true);
+    assert.equal(fixture.directories.has(`${REMOTE_HOME}/drop-dir/sub`), true);
+    assert.equal(fixture.directories.has(`${REMOTE_HOME}/drop-dir/empty-sub`), true);
+    assert.deepEqual(fixture.files.get(`${REMOTE_HOME}/drop-dir/root-note.txt`), ascii);
+    assert.deepEqual(fixture.files.get(`${REMOTE_HOME}/drop-dir/sub/nested.bin`), payload);
+
     await evaluate(`${byId('filer-mode-remote')}.click(); ${byId('rf-connect')}.click()`);
     await waitFor('SFTP inbox row', () => evaluate(`[...document.querySelectorAll('#filer-body button')].some(b=>b.textContent.includes('inbox'))`));
     await evaluate(`[...document.querySelectorAll('#filer-body button')].find(b=>b.textContent.includes('inbox')).click()`);
@@ -147,41 +197,110 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await waitFor('Remote Filer native file drop completes', has('drop-upload-text', /^Uploaded 1\/1.*\/inbox/));
     assert.deepEqual(fixture.files.get(`${REMOTE_INBOX}/filer-upload.bin`), ascii);
     assert.equal(fixture.files.has(`${REMOTE_HOME}/filer-upload.bin`), false);
+    // Folder drop into the pinned filer directory as well.
+    await drop(filer, [dropTree]);
+    await waitFor('Remote Filer folder drop completes', has('drop-upload-text', /^Uploaded 2\/2.*\/inbox/));
+    assert.equal(fixture.directories.has(`${REMOTE_INBOX}/drop-dir/sub`), true);
+    assert.equal(fixture.directories.has(`${REMOTE_INBOX}/drop-dir/empty-sub`), true);
+    assert.deepEqual(fixture.files.get(`${REMOTE_INBOX}/drop-dir/sub/nested.bin`), payload);
     assert.equal(fixture.authentications, 1, 'SFTP reuses the authenticated terminal connection');
-    console.log('Packaged built-in SSH: password login, trusted pane and Filer drops, same-connection SFTP and exclusive creation passed.');
+    console.log('Packaged built-in SSH: password login, trusted pane and Filer file/folder drops, same-connection SFTP and exclusive creation passed.');
 
+    const rzIndex = fixture.peerRuns.length;
     assert.equal(await write('rz\r'), true);
     await waitFor('automatic rz offer', has('zmodem-auto-text', /ZMODEM upload/));
+    assert.equal(await evaluate(`${byId('zmodem-auto-policy-row')}.hidden`), false);
+    assert.equal(await evaluate(`[...${byId('zmodem-auto-policy')}.options].filter(o=>!o.disabled).length`), 7,
+      'send offers 7 enabled policies (newer-and-larger hidden)');
+    await capture('zmodem-offer');
     await drop(pane, drops.slice(2));
     await waitFor('rz transfer completion', has('zmodem-auto-text', /^ZMODEM complete/), 30000);
-    await waitFor('real rz exits', () => fixture.peerRuns[0]?.code !== undefined);
-    assert.equal(fixture.peerRuns[0].code, 0, fixture.peerRuns[0].diagnostic);
+    await waitFor('real rz exits', () => fixture.peerRuns[rzIndex]?.code !== undefined);
+    assert.equal(fixture.peerRuns[rzIndex].code, 0, fixture.peerRuns[rzIndex].diagnostic);
     assert.deepEqual(await readFile(path.join(serverDir, 'rz-upload.bin')), payload);
     assert.deepEqual(await readFile(path.join(serverDir, 'rz-empty.txt')), Buffer.alloc(0));
     assert.equal(fixture.files.has(`${REMOTE_INBOX}/rz-upload.bin`), false, 'An rz drop must not route via SFTP');
 
+    const szIndex = fixture.peerRuns.length;
     assert.equal(await write('sz\r'), true);
     await waitFor('automatic sz offer', has('zmodem-auto-text', /ZMODEM download/));
     await click('#zmodem-auto-choose');
     await waitFor('sz transfer completion', has('zmodem-auto-text', /^ZMODEM complete/), 30000);
-    await waitFor('real sz exits', () => fixture.peerRuns[1]?.code !== undefined);
-    assert.equal(fixture.peerRuns[1].code, 0, fixture.peerRuns[1].diagnostic);
+    await waitFor('real sz exits', () => fixture.peerRuns[szIndex]?.code !== undefined);
+    assert.equal(fixture.peerRuns[szIndex].code, 0, fixture.peerRuns[szIndex].diagnostic);
     assert.deepEqual(await readFile(path.join(received, downloadNames[0])), payload);
     assert.deepEqual(await readFile(path.join(received, downloadNames[1])), ascii);
 
+    const czIndex = fixture.peerRuns.length;
     assert.equal(await write('rz\r'), true);
     await waitFor('second rz offer', has('zmodem-auto-text', /ZMODEM upload/));
     assert.equal(await write('\x03'), true);
     await waitFor('rz canceled by Ctrl+C', has('zmodem-auto-text', /canceled/i));
-    await waitFor('canceled rz exits', () => fixture.peerRuns[2]?.code !== undefined);
+    await waitFor('canceled rz exits', () => fixture.peerRuns[czIndex]?.code !== undefined);
     await sleep(350); // bounded protocol tail drain after cancellation
+    await sleep(1800); // documented arbiter suppression window after a cancel
+
+    // >64 MiB staged download, canceled mid-flight, then resumed.
+    const r1Index = fixture.peerRuns.length;
+    assert.equal(await write('sz-resume\r'), true);
+    await waitFor('resume sz offer', has('zmodem-auto-text', /ZMODEM download/));
+    assert.equal(await evaluate(`${byId('zmodem-auto-policy-row')}.hidden`), false);
+    assert.equal(await evaluate(`[...${byId('zmodem-auto-policy')}.options].filter(o=>!o.disabled).length`), 7,
+      'receive offers 7 enabled policies (newer-or-larger hidden)');
+    // Default policy (Skip) — a fresh stage with no destination file.
+    await click('#zmodem-auto-choose');
+    const partName = await waitFor('staged .part receiving ≥64 KiB', async () => {
+      const name = await singlePart();
+      if (!name) return null;
+      const st = await stat(path.join(stageDir, name)).catch(() => null);
+      return st && st.size >= 64 * 1024 ? name : null;
+    }, 60000);
+    await waitFor('wire phase progress', () => evaluate(`${byId('zmodem-auto')}.dataset.phase === 'wire'`));
+    await waitFor('wire bytes in transfer bar', () => evaluate(`${byId('zmodem-auto-progress')}.value > 0`));
+    await capture('zmodem-transfer');
+    // The in-flow bar is pinned inside the offering pane; exactly one
+    // progress control on wire and no policy row.
+    assert.equal(await evaluate(`(() => {
+      const p = ${byId('zmodem-auto')}.parentElement;
+      return p?.classList.contains('pane')
+        && Boolean(p.querySelector('.terminal-host[data-file-drop="pane"]'));
+    })()`), true, 'zmodem bar pinned inside the offering pane');
+    assert.equal(await evaluate(`document.querySelectorAll('#zmodem-auto:not([hidden]) progress').length`), 1);
+    assert.equal(await evaluate(`${byId('zmodem-auto-policy-row')}.hidden`), true);
+    await click('#zmodem-auto-cancel');
+    await waitFor('canceled sz-resume peer exits', () => fixture.peerRuns[r1Index]?.code !== undefined, 30000);
+    assert.equal(await stat(path.join(received, resumeName)).then(() => true, () => false), false,
+      'no visible final while partial');
+    {
+      const st = await stat(path.join(stageDir, partName));
+      assert.ok(st.size > 0 && st.size < RESUME_SIZE, `partial staged at ${st.size}`);
+    }
+    await sleep(1800); // arbiter suppression window after a cancel
+
+    const r2Index = fixture.peerRuns.length;
+    assert.equal(await write('sz-resume\r'), true);
+    await waitFor('second resume sz offer', has('zmodem-auto-text', /ZMODEM download/));
+    await evaluate(`${byId('zmodem-auto-policy')}.value = 'resume'`);
+    await click('#zmodem-auto-choose');
+    await waitFor('resumed sz completion', has('zmodem-auto-text', /^ZMODEM complete.*1 resumed/), 120000);
+    await waitFor('resumed sz peer exits', () => fixture.peerRuns[r2Index]?.code !== undefined, 30000);
+    assert.equal(fixture.peerRuns[r2Index].code, 0, fixture.peerRuns[r2Index].diagnostic);
+    {
+      const finalPath = path.join(received, resumeName);
+      const st = await stat(finalPath);
+      assert.equal(st.size, RESUME_SIZE);
+      assert.equal(await sha256File(finalPath), resumeDigest);
+      assert.deepEqual(await readdir(stageDir), [], 'no leftover entries after publish');
+    }
+
+    await sleep(350);
     assert.equal(await write('probe\r'), true);
     await waitFor('SSH shell usable after transfer and cancel', () => evaluate(`
       [...document.querySelectorAll('#terminal-area .xterm-rows > div')]
         .some(row=>row.textContent.includes('__fixture_shell_resumed__'))
     `));
     assert.equal(fixture.authentications, 1);
-    console.log('Packaged automatic ZMODEM: real rz and sz, multi-file byte equality, cancellation and resumed SSH shell passed.');
+    console.log('Packaged automatic ZMODEM: real rz and sz, multi-file byte equality, cancellation, >64 MiB staged resume and resumed SSH shell passed.');
   } catch (err) {
     console.error('Transfer status:', await text('drop-upload-text').catch(() => ''), await text('zmodem-auto-text').catch(() => ''));
     console.error('lrzsz peers:', fixture.peerRuns);

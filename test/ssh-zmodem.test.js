@@ -98,101 +98,120 @@ test('scanner: lone star and held fragment flush on timeout', async () => {
 // ---- arbiter loopback ----
 // Wire: arbiter's write() goes straight into the peer codec's feed(); the
 // peer's write() is remote terminal output → arbiter.feed() (through the
-// scanner while idle, the codec once the wire is live).
-function harness({ onOffer, fragment } = {}) {
-  const writes = [], texts = [], states = [];
+// scanner while idle, the streaming codec once the wire is live). Both
+// codecs are async — tests poll for results.
+const { createStreamingZmodem } = require('../zmodem-stream.cjs');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(fn, ms = 5000) {
+  const t0 = Date.now();
+  while (!fn()) {
+    if (Date.now() - t0 > ms) throw new Error('timed out waiting');
+    await sleep(5);
+  }
+}
+function memSource(name, data) {
+  return { name, size: data.length, mtime: 1_700_000_000_000,
+    async read(off, len) { return data.subarray(off, off + len); } };
+}
+function memSink(store, name) {
+  const chunks = [];
+  return { offset: 0,
+    async write(pos, b) { chunks.push([pos, Buffer.from(b)]); },
+    async commit() { store[name] = Buffer.concat(chunks.sort((a, b2) => a[0] - b2[0]).map((c) => c[1])); },
+    async abort() { store[name + '.aborted'] = true; } };
+}
+function harness({ onOffer, offerMs } = {}) {
+  const writes = [], texts = [];
   let peer = null, offerDir = null, doneR = null;
-  const arb = createSshZmodem({
+  const opts = {
     write: (b) => { writes.push(Buffer.from(b)); peer.feed(b); return true; },
     onText: (b) => texts.push(Buffer.from(b)),
     onOffer: onOffer || ((d) => { offerDir = d; return true; }),
     onProgress: () => {},
     onDone: (r) => { doneR = r; },
-  });
-  const feedPeer = fragment === 'bytes'
-    ? (b) => { for (const x of b) arb.feed(Buffer.from([x])); }
-    : (b) => arb.feed(Buffer.from(b));
+  };
+  if (offerMs) opts.offerMs = offerMs;
+  const arb = createSshZmodem(opts);
   return {
-    arb, writes, texts, states,
+    arb, writes, texts,
     get offerDir() { return offerDir; },
     get done() { return doneR; },
     setPeer(p) { peer = p; },
-    peerWrite: feedPeer,
+    peerWrite: (b) => arb.feed(Buffer.from(b)),
   };
 }
 
-test('arbiter: rz (ZRINIT) → no writes before consent; send 2 files incl empty', () => {
+test('arbiter: rz (ZRINIT) → no writes before consent; send 2 files incl empty', async () => {
   const h = harness();
   const payload = Buffer.alloc(3000);
   for (let i = 0; i < payload.length; i++) payload[i] = i & 0xff;
+  const store = {};
   let peerRes = null;
-  h.setPeer(createZModem({
-    batch: true, direction: 'receive',
+  h.setPeer(createStreamingZmodem({
+    direction: 'receive',
+    receiveFile: async (meta) => memSink(store, meta.name),
     write: h.peerWrite,
-    onDone: (r) => { peerRes = r; },
+    onDone: (r2) => { peerRes = r2; },
   }));
-  assert.equal(h.offerDir, 'send');
+  h.peerWrite(LRZ);
+  await until(() => h.offerDir === 'send');
   assert.equal(h.writes.length, 0); // consent gate: nothing written yet
-  const ok = h.arb.send([
-    { name: 'a.bin', data: payload },
-    { name: 'empty.bin', data: Buffer.alloc(0) },
-  ]);
+  const ok = h.arb.send([memSource('a.bin', payload), memSource('empty.bin', Buffer.alloc(0))]);
   assert.equal(ok, true);
-  assert.ok(peerRes && peerRes.ok, JSON.stringify(peerRes));
-  assert.equal(peerRes.files.length, 2);
-  assert.deepEqual(peerRes.files[0].data, payload);
-  assert.equal(peerRes.files[0].name, 'a.bin');
-  assert.equal(peerRes.files[1].size, 0);
-  assert.ok(h.done && h.done.ok, JSON.stringify(h.done));
-  // Nothing shell-like was ever typed — output is ZMODEM protocol only.
+  await Promise.all([until(() => h.done), until(() => peerRes)]);
+  assert.ok(peerRes.ok, JSON.stringify(peerRes));
+  assert.equal(peerRes.count, 2);
+  assert.deepEqual(store['a.bin'], payload);
+  assert.deepEqual(store['empty.bin'], Buffer.alloc(0));
+  assert.ok(h.done.ok && h.done.sent === payload.length, JSON.stringify(h.done));
   assert.ok(!h.writes.some((w) => w.includes('rz', 0, 'latin1')));
   h.arb.dispose();
 });
 
-test('arbiter: sz (ZRQINIT) → receive two files byte-by-byte, all octets', () => {
-  const h = harness({ fragment: 'bytes' });
+test('arbiter: sz (ZRQINIT) → receive two files, all octets', async () => {
+  const h = harness();
   const a = Buffer.alloc(2048);
-  for (let i = 0; i < a.length; i++) a[i] = i & 0xff; // every octet twice over
+  for (let i = 0; i < a.length; i++) a[i] = i & 0xff;
   const b = Buffer.alloc(300);
   for (let i = 0; i < b.length; i++) b[i] = (i * 53) & 0xff;
   let peerRes = null;
-  h.setPeer(createZModem({
-    batch: true, direction: 'send',
-    files: [{ name: 'one.bin', data: a }, { name: 'two.bin', data: b }],
+  h.setPeer(createStreamingZmodem({
+    direction: 'send',
+    files: [memSource('one.bin', a), memSource('two.bin', b)],
     write: h.peerWrite,
-    onDone: (r) => { peerRes = r; },
+    onDone: (r2) => { peerRes = r2; },
   }));
-  assert.equal(h.offerDir, 'receive');
+  h.peerWrite(LSZ); // remote `sz` ZRQINIT through scanner
+  await until(() => h.offerDir === 'receive');
   assert.equal(h.writes.length, 0);
-  assert.equal(h.arb.receive(), true);
-  assert.ok(h.done && h.done.ok, JSON.stringify(h.done));
-  assert.ok(peerRes && peerRes.ok, JSON.stringify(peerRes));
+  const store = {};
+  assert.equal(h.arb.receive(async (meta) => memSink(store, meta.name)), true);
+  await Promise.all([until(() => h.done), until(() => peerRes)]);
+  assert.ok(h.done.ok && h.done.count === 2 && h.done.size === a.length + b.length,
+    JSON.stringify(h.done));
+  assert.ok(peerRes.ok, JSON.stringify(peerRes));
+  assert.deepEqual(store['one.bin'], a);
+  assert.deepEqual(store['two.bin'], b);
   h.arb.dispose();
 });
 
-test('arbiter: receive result files via onDone files[] (batch shape)', () => {
-  const h = harness();
-  const data = Buffer.from('hello zmodem');
-  let peerRes = null;
-  h.setPeer(createZModem({
-    batch: true, direction: 'send', files: [{ name: 'm.bin', data }],
-    write: h.peerWrite,
-    onDone: (r) => { peerRes = r; },
-  }));
-  assert.equal(h.offerDir, 'receive');
-  h.arb.receive();
-  // Arbiter's onDone gets codec result; receiver yields files[] shape.
-  assert.ok(h.done && h.done.ok);
+test('arbiter: expired offer writes nothing (no CAN) and reports failure', async () => {
+  const h = harness({ offerMs: 30 });
+  h.setPeer({ feed() {} }); // no peer needed; offer never consented
+  h.peerWrite(LRZ);
+  await until(() => h.offerDir === 'send');
+  await until(() => h.done, 2000);
+  assert.equal(h.done.ok, false);
+  assert.match(h.done.error, /expired/i);
+  assert.equal(h.writes.length, 0); // offer timeout must not write a CAN
   h.arb.dispose();
-  void peerRes;
 });
 
-test('arbiter: cancel while waiting emits Z_CANCEL once', () => {
+test('arbiter: cancel while waiting emits Z_CANCEL once', async () => {
   const h = harness();
-  h.setPeer(createZModem({
-    batch: true, direction: 'receive', write: h.peerWrite, onDone: () => {},
-  }));
-  assert.equal(h.offerDir, 'send');
+  h.setPeer({ feed() {} });
+  h.peerWrite(LRZ);
+  await until(() => h.offerDir === 'send');
   h.arb.cancel('no thanks');
   assert.equal(h.writes.length, 1);
   assert.deepEqual(h.writes[0], Z_CANCEL);
@@ -203,14 +222,14 @@ test('arbiter: cancel while waiting emits Z_CANCEL once', () => {
 });
 
 test('arbiter: declined offer suppresses re-offer briefly, text resumes', async () => {
-  const { createZModem: cz } = require('../modem.cjs');
   const h = harness();
-  h.setPeer(cz({ batch: true, direction: 'receive', write: h.peerWrite, onDone: () => {} }));
-  assert.equal(h.offerDir, 'send');
+  h.setPeer({ feed() {} });
+  h.peerWrite(LRZ);
+  await until(() => h.offerDir === 'send');
   h.arb.cancel('canceled'); // wire stopped → bounded quiet window
   h.arb.feed(Buffer.from('quiet period output')); // inside 250ms: dropped
   assert.equal(h.texts.length, 0);
-  await new Promise((r) => setTimeout(r, 300));
+  await sleep(300);
   h.arb.feed(Buffer.from('normal $ '));
   assert.deepEqual(Buffer.concat(h.texts), Buffer.from('normal $ '));
   h.arb.dispose();
