@@ -7,6 +7,10 @@ on:
         description: Publish the verified ZIPs to GitHub Releases
         type: boolean
         default: true
+      upload_preview:
+        description: Upload verified ZIPs to an existing draft prerelease for this commit
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ inputs.publish_release && 'harbor-release' || format('harbor-validation-{0}', github.ref) }}
@@ -29,12 +33,19 @@ jobs:
         id: version
         env:
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          UPLOAD_PREVIEW: ${{ inputs.upload_preview }}
         run: |
           set -euo pipefail
           VERSION="$(node -p "require('./package.json').version")"
           if ! grep -Eq '^([0-9]+\.){2}[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$' <<< "$VERSION"; then
             echo "Invalid version for packaging: $VERSION" >&2
             exit 1
+          fi
+          if [ "$UPLOAD_PREVIEW" = true ]; then
+            if [ "$PUBLISH_RELEASE" = true ] || [ "$GITHUB_REF" = refs/heads/main ] || [[ "$VERSION" != *-* ]]; then
+              echo 'Preview upload requires a prerelease version, a development ref, and publish_release=false.' >&2
+              exit 1
+            fi
           fi
           if [ "$PUBLISH_RELEASE" = true ]; then
             if [ "$GITHUB_REF" != "refs/heads/main" ]; then
@@ -50,6 +61,8 @@ jobs:
 
   package:
     needs: preflight
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -129,10 +142,29 @@ jobs:
           Get-FileHash -LiteralPath $archive -Algorithm SHA256
       # actions/upload-artifact v7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !inputs.upload_preview }}
         with:
           name: harbor-terminal-${{ matrix.platform }}
           path: dist/Harbor-Terminal-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.zip
           if-no-files-found: error
+      - name: Upload verified ZIP to draft prerelease
+        if: ${{ inputs.upload_preview }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          target=$(gh release view "$tag" --json isDraft,isPrerelease,targetCommitish \
+            --jq 'select(.isDraft and .isPrerelease) | .targetCommitish')
+          if [ "$target" != "$GITHUB_SHA" ]; then
+            echo "Expected an existing draft prerelease $tag targeting $GITHUB_SHA." >&2
+            exit 1
+          fi
+          gh release upload "$tag" "dist/Harbor-Terminal-$VERSION-$PLATFORM.zip"
 
   release:
     if: ${{ inputs.publish_release }}

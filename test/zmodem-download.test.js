@@ -28,20 +28,35 @@ test('stage swapped for ordinary dir with impostor: no publish, impostor kept', 
   const data = Buffer.from('0123456789abcdef');
   const sink = await dl({ name: 'f.txt', size: data.length, mtime: 0 });
   assert.ok(sink);
-  const stagePath = path.join(dir, STAGE);
+  const stagePath = path.join(folder.directory, STAGE);
   const partName = (await fsp.readdir(stagePath))[0];
-  // Swap the live stage for an ordinary dir holding a same-size impostor.
-  const away = path.join(dir, 'stage-away');
-  await fsp.rename(stagePath, away);
-  await fsp.mkdir(stagePath);
+  const away = path.join(folder.directory, 'stage-away');
   const impostor = Buffer.alloc(data.length, 0x55);
-  await fsp.writeFile(path.join(stagePath, partName), impostor);
-  await sink.write(0, data);
-  await assert.rejects(() => sink.commit(), /staging|unsafe|changed/i);
-  // The impostor must never be published or unlinked.
-  assert.deepEqual(await fsp.readFile(path.join(stagePath, partName)), impostor);
-  await assert.rejects(() => fsp.stat(path.join(dir, 'f.txt')), /ENOENT/);
-  await sink.abort().catch(() => {});
+  // Swap the live stage for an ordinary dir holding a same-size impostor
+  // at exactly the seam commit() re-pins it — after the transfer handle
+  // is closed, so the rename is permitted on Windows.
+  const lstat = fsp.lstat;
+  let swapped = false;
+  try {
+    await sink.write(0, data);
+    t.mock.method(fsp, 'lstat', async (p, ...args) => {
+      if (!swapped && p === stagePath) {
+        swapped = true;
+        await fsp.rename(stagePath, away);
+        await fsp.mkdir(stagePath, { mode: 0o700 });
+        await fsp.writeFile(path.join(stagePath, partName), impostor);
+      }
+      return lstat(p, ...args);
+    });
+    await assert.rejects(() => sink.commit(), /Transfer staging unsafe/);
+    assert.equal(swapped, true);
+    // The impostor must never be published or unlinked.
+    assert.deepEqual(await fsp.readFile(path.join(stagePath, partName)), impostor);
+    await assert.rejects(() => fsp.stat(path.join(dir, 'f.txt')), /ENOENT/);
+  } finally {
+    t.mock.restoreAll();
+    await sink.abort();
+  }
 });
 
 test('destination folder swapped out: fails before staging a stranger', async (t) => {

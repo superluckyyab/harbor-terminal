@@ -236,13 +236,14 @@ warnings (right-click → Open, or `xattr -dr com.apple.quarantine`).
 `.github/workflows/build.yml` is `workflow_dispatch`-only (deliberate manual
 trigger with separate non-cancelling release and validation groups):
 
-1. **preflight** (Ubuntu): validates the package version. A release also
+1. **preflight** (Ubuntu): validates the package version. A stable release also
    requires the `main` ref and a numeric `x.y.z` version.
 2. **package** (Windows x64, macOS ARM64): runs `npm ci`, tests, bundling,
    and `electron-builder --publish never`; extracts each ZIP and checks that
-   the packaged app opens New Session, OneKeys, and Screen Lock and runs a
-   command in its local Shell before uploading the ZIP.
-3. **release** (ubuntu, `contents: write` scoped to this job): downloads
+   the packaged app opens New Session, OneKeys, and Screen Lock, runs a
+   local Shell command, and passes built-in SSH and lrzsz transfer checks
+   before uploading the ZIP.
+3. **release** (Ubuntu): downloads
    both ZIPs, verifies `test -s` + `unzip -tq`, generates
    `SHA256SUMS.txt`, refuses if `v<version>` tag already exists, and
    creates the GitHub Release with both ZIPs and the sums file via
@@ -252,6 +253,12 @@ trigger with separate non-cancelling release and validation groups):
 `publish_release` defaults to `true`. Use `publish_release=false` to validate
 both platforms on a development branch and upload Actions artifacts without
 creating a tag or GitHub Release.
+
+If Actions artifact storage is unavailable, create a draft prerelease named
+`v<version>` that targets the exact commit on the development branch. Dispatch
+with `publish_release=false` and `upload_preview=true`. Each platform attaches
+its ZIP only after smoke testing. The workflow neither overwrites assets nor
+publishes the draft; verify both ZIPs before publishing the prerelease.
 
 To ship a release: bump `version` in `package.json` (and lockfile) to a new
 numeric `x.y.z`, push to `main`, then dispatch the workflow. If a release
