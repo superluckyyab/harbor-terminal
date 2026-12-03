@@ -300,8 +300,14 @@ jobs:
         run: |
           set -euo pipefail
           tag="v$VERSION"
-          target=$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq '.sha')
-          if [ "$target" != "$COMMIT" ]; then
+          # Read the exact ref, then peel an annotated tag to its commit.
+          ref=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '.object | [.type, .sha] | @tsv')
+          read -r kind target <<< "$ref"
+          if [ "$kind" = tag ]; then
+            ref=$(gh api "repos/$GH_REPO/git/tags/$target" --jq '.object | [.type, .sha] | @tsv')
+            read -r kind target <<< "$ref"
+          fi
+          if [ "$kind" != commit ] || [ "$target" != "$COMMIT" ]; then
             echo "Refusing to publish: $tag does not point at $COMMIT." >&2
             exit 1
           fi
