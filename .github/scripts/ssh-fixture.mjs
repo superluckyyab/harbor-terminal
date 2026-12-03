@@ -12,7 +12,7 @@ export const FIXTURE_PASSWORD = 'harbor-fixture-loopback-only';
 export const REMOTE_HOME = '/home/fixture';
 export const REMOTE_INBOX = `${REMOTE_HOME}/inbox`;
 
-function serveSftp(sftp, files, directories) {
+function serveSftp(sftp, files, directories, readGate) {
   const handles = new Map();
   let nextHandle = 0;
   const openHandle = (id, value) => {
@@ -78,18 +78,35 @@ function serveSftp(sftp, files, directories) {
     sftp.status(id, status.OK);
   });
   sftp.on('OPEN', (id, p, flags) => {
-    if (flags !== (mode.WRITE | mode.CREAT | mode.EXCL)) {
-      return sftp.status(id, status.PERMISSION_DENIED, 'Fixture requires exclusive creation');
-    }
     const slash = p.lastIndexOf('/');
     if (!directories.has(p.slice(0, slash)) || !validLeaf(p.slice(slash + 1))) {
       return sftp.status(id, status.PERMISSION_DENIED);
+    }
+    if (flags === mode.READ) {
+      if (!files.has(p)) return sftp.status(id, status.NO_SUCH_FILE);
+      return openHandle(id, { type: 'read', path: p });
+    }
+    if (flags !== (mode.WRITE | mode.CREAT | mode.EXCL)) {
+      return sftp.status(id, status.PERMISSION_DENIED, 'Fixture requires exclusive creation');
     }
     if (directories.has(p) || files.has(p)) {
       return sftp.status(id, status.FAILURE, 'File already exists');
     }
     files.set(p, Buffer.alloc(0));
     openHandle(id, { type: 'file', path: p });
+  });
+  sftp.on('READ', (id, h, offset, length) => {
+    const file = handle(h, 'read');
+    if (!file) return sftp.status(id, status.FAILURE);
+    const data = files.get(file.path);
+    if (offset >= data.length) return sftp.status(id, status.EOF);
+    // The cancel-download fixture holds its second READ forever — the
+    // client-side cancel kills the SFTP channel, which is what releases it.
+    if (file.path === `${REMOTE_INBOX}/cancel-download.bin` && offset > 0) {
+      readGate.reached = true;
+      return;
+    }
+    sftp.data(id, data.subarray(offset, offset + length));
   });
   sftp.on('WRITE', (id, h, offset, data) => {
     const file = handle(h, 'file');
@@ -118,6 +135,7 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
   }).privateKey;
   const files = new Map();
   const directories = new Set([REMOTE_HOME, REMOTE_INBOX]);
+  const readGate = { reached: false };
   const connections = new Set();
   const peers = new Set();
   const peerRuns = [];
@@ -235,7 +253,7 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
           });
         });
       });
-      session.on('sftp', (a) => serveSftp(a(), files, directories));
+      session.on('sftp', (a) => serveSftp(a(), files, directories, readGate));
     }));
   });
   await new Promise((resolve, reject) => {
@@ -247,6 +265,7 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
     hostKey: utils.parseKey(hostKey).getPublicSSH(),
     files,
     directories,
+    readGate,
     peerRuns,
     get authentications() { return authentications; },
     async close() {

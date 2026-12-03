@@ -109,7 +109,7 @@ function destroySession(id) {
   const entry = sessions.get(id);
   if (!entry) return;
   sessions.delete(id);
-  abortDropUpload(entry.webContentsId, id);
+  abortSftpTransfer(entry.webContentsId, id);
   stopLog(id, entry);
   killScpForSession(id);
   for (const [wcId, st] of [...modemStates]) {
@@ -408,7 +408,7 @@ ipcMain.handle('session:create', async (event, id, request) => {
       }
       entry.modem = null;
     }
-    abortDropUpload(entry.webContentsId, id);
+    abortSftpTransfer(entry.webContentsId, id);
     sendToOwner('session:exit', id, exitCode, signal ?? null);
     sessions.delete(id);
     stopLog(id, entry);
@@ -608,65 +608,144 @@ async function confirmSshHost(event, id, peer, fingerprint, signal) {
   return res.response === 1 && live();
 }
 
-// ---- drag-drop SFTP upload ----
-// One drop upload per window. The preload capture resolves File objects to
-// paths (webUtils) and pins the exact surface+session the drop landed on;
-// every privilege re-checks frame/session/slot after each await.
-const dropUploads = new Map(); // wcId -> {id, token, abort, client, borrowed, phase, cwd}
+// ---- SFTP transfer jobs (dock) ----
+// SFTP jobs are exclusive per window. A borrowed Filer only pins the
+// destination and busy slot; the job owns a separate, disposable channel.
+const sftpTransfers = new Map(); // wcId -> live job state
 
-function abortDropUpload(wcId, sessionId = null) {
-  const st = dropUploads.get(wcId);
-  if (!st || (sessionId && st.id !== sessionId)) return false;
-  st.abort.abort(); // aborts the confirm dialog; check() stops later writes
-  // A transient channel is always disposable — including mid-init/realpath.
-  if (st.transient) { try { st.client?.disconnect(); } catch { /* gone */ } }
-  // A borrowed filer browser is killed only while a write may be blocked on
-  // it, and only through its own state teardown — never someone else's.
-  if (st.phase === 'uploading' && st.borrowed
-    && remoteStates.get(wcId) === st.borrowed) {
-    st.borrowedDead = true;
-    disconnectRemote(wcId);
-  }
+function abortSftpTransfer(wcId, sessionId = null) {
+  const st = sftpTransfers.get(wcId);
+  if (!st || (sessionId !== null && st.id !== sessionId)) return false;
+  st.abort.abort();
+  st.client?.disconnect();
   return true;
 }
 
-ipcMain.handle('sftp:cancel-drop', (event, token) => {
-  if (!isOwnFrame(event) || dropUploads.get(event.sender.id)?.token !== token) return false;
-  return abortDropUpload(event.sender.id);
+ipcMain.handle('sftp:cancel-transfer', (event, token) => {
+  if (!isOwnFrame(event)) return false;
+  const st = sftpTransfers.get(event.sender.id);
+  return Boolean(st && st.token === token && st.display.cancelable
+    && abortSftpTransfer(event.sender.id));
 });
 
 ipcMain.on('file:drop', (event, surface, id, paths) => {
   void handleFileDrop(event, surface, id, paths);
 });
 
-function dropSend(event, payload) {
+function transferSend(event, payload) {
   if (!isOwnFrame(event)) return;
-  try { event.sender.send('sftp:drop-state', payload); } catch { /* gone */ }
+  try { event.sender.send('sftp:transfer-state', payload); } catch { /* gone */ }
+}
+
+async function runSftpTransfer(event, id, entry, direction, browser, run) {
+  const wcId = event.sender.id;
+  if (!isOwnFrame(event) || !entry || sessions.get(id) !== entry
+    || entry.webContentsId !== wcId || entry.sshStarting) {
+    throw new Error('Session is not ready');
+  }
+  if (sftpTransfers.has(wcId)) throw new Error('An SFTP transfer is already in progress');
+  if (browser) {
+    if (remoteStates.get(wcId) !== browser || browser.sessionId !== id) {
+      throw new Error('Remote browser changed');
+    }
+    remoteAcquire(wcId);
+  }
+  const verb = direction === 'upload' ? 'Upload' : 'Download';
+  const st = { id, token: crypto.randomUUID(), abort: new AbortController(),
+    browser, client: null, cwd: browser?.cwd ?? null,
+    display: { phase: 'waiting', text: `Preparing ${direction}...`, cancelable: true },
+    mayLeavePartial: false };
+  sftpTransfers.set(wcId, st);
+  const startedAt = Date.now();
+  const endpoint = sshEndpoint(entry.remote);
+  const check = () => {
+    if (!isOwnFrame(event) || sessions.get(id) !== entry
+      || sftpTransfers.get(wcId) !== st || st.abort.signal.aborted) {
+      throw new Error(`${verb} canceled`);
+    }
+    if (browser && remoteStates.get(wcId) !== browser) throw new Error('Remote browser changed');
+  };
+  const update = (patch) => {
+    Object.assign(st.display, patch);
+    transferSend(event, { token: st.token, sessionId: id, direction, startedAt,
+      endpoint, cwd: st.cwd, ...st.display });
+  };
+  st.check = check;
+  st.update = update;
+  st.open = async () => {
+    st.client = await openRemoteClient(entry, check);
+    check();
+    await st.client.init();
+    check();
+  };
+  let lastTick = -Infinity;
+  st.progress = (text, bytes, total) => {
+    check();
+    const now = performance.now();
+    if (now - lastTick < 100) return;
+    lastTick = now;
+    update({ phase: 'running', text, cancelable: true, bytes, total });
+  };
+  let final;
+  const canceled = () => {
+    final = { phase: 'canceled', text: `${verb} canceled.`
+      + (st.mayLeavePartial ? ' Partial files or folders may remain.' : '') };
+    return { canceled: true };
+  };
+  try {
+    update({});
+    const result = await run(st);
+    check();
+    if (result.canceled) return canceled();
+    final = { phase: 'done', ...result, total: result.bytes };
+    return result;
+  } catch (err) {
+    if (st.abort.signal.aborted) return canceled();
+    const reason = err?.code ? 'Could not access the local file'
+      : String(err?.message || 'Transfer failed').slice(0, 180);
+    final = { phase: 'failed', text: `${verb} failed: ${reason}`
+      + (st.mayLeavePartial ? '. Partial files or folders may remain.' : '') };
+    return { failed: true };
+  } finally {
+    st.client?.disconnect();
+    if (browser) remoteRelease(wcId, browser);
+    if (sftpTransfers.get(wcId) === st) sftpTransfers.delete(wcId);
+    if (final) update({ ...final, cancelable: false });
+  }
+}
+
+async function confirmSftpUpload(event, st, message, names) {
+  const res = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
+    type: 'question', buttons: ['Cancel', 'Upload'], defaultId: 0, cancelId: 0,
+    title: 'Upload files', message,
+    detail: `${st.cwd}\n\n${names}\n\nExisting files will not be overwritten.`,
+    signal: st.abort.signal, noLink: true,
+  });
+  st.check();
+  return res.response === 1;
 }
 
 async function handleFileDrop(event, surface, id, paths) {
   const wcId = event.sender.id;
-  const token = crypto.randomUUID();
-  const report = (payload) => dropSend(event, { token, sessionId: id, ...payload });
-  let st = null;
+  const report = ({ text }) => transferSend(event, { phase: 'notice', text });
   try {
     if (!isOwnFrame(event)) return;
     validateSessionId(id);
     const entry = sessions.get(id);
     if (!entry || entry.webContentsId !== wcId || entry.sshStarting) {
-      report({ phase: 'rejected', text: 'Session is not ready.' });
+      report({ text: 'Session is not ready.' });
       return;
     }
     if (!entry.remote || (entry.kind !== 'ssh' && entry.kind !== 'sftp')) {
-      report({ phase: 'rejected', text: 'Drop upload needs an SSH or SFTP session.' });
+      report({ text: 'Drop upload needs an SSH or SFTP session.' });
       return;
     }
     if (surface !== 'pane' && surface !== 'filer') {
-      report({ phase: 'rejected', text: 'Unknown drop target.' });
+      report({ text: 'Unknown drop target.' });
       return;
     }
     if (!Array.isArray(paths) || paths.length === 0 || paths.length > tf.DROP_MAX_FILES) {
-      report({ phase: 'rejected', text: `Drop needs 1-${tf.DROP_MAX_FILES} files or folders.` });
+      report({ text: `Drop needs 1-${tf.DROP_MAX_FILES} files or folders.` });
       return;
     }
     // A pending rz offer on THIS exact session claims a pane drop as the
@@ -682,8 +761,7 @@ async function handleFileDrop(event, surface, id, paths) {
           for (const p of paths) {
             const lst = await fsp.lstat(p).catch(() => null);
             if (!lst || !lst.isFile()) {
-              report({ phase: 'rejected',
-                text: 'ZMODEM sends files only. Drop folders in the Remote Filer.' });
+              report({ text: 'ZMODEM sends files only. Drop folders in the Remote Filer.' });
               return;
             }
             if (!isOwnFrame(event) || !offerOpen(zs)) throw new Error('offer expired');
@@ -697,120 +775,46 @@ async function handleFileDrop(event, surface, id, paths) {
           zs.busy = false;
         }
       } else {
-        report({ phase: 'rejected', text: 'ZMODEM transfer is not accepting a drop.' });
+        report({ text: 'ZMODEM transfer is not accepting a drop.' });
       }
       return;
     }
-    if (dropUploads.has(wcId)) {
-      report({ phase: 'rejected', text: 'An upload is already in progress.' });
-      return;
+    const br = remoteStates.get(wcId);
+    const browser = br?.sessionId === id ? br : null;
+    if ((surface === 'filer' && !browser) || (browser && !browser.client)) {
+      throw new Error('Remote filer is not connected');
     }
-
-    st = { id, token, abort: new AbortController(), client: null,
-      borrowed: null, transient: false, phase: 'waiting', cwd: null };
-    dropUploads.set(wcId, st);
-    report({ phase: 'waiting', text: 'Preparing upload…' });
-    const check = () => {
-      if (!isOwnFrame(event) || sessions.get(id) !== entry
-        || dropUploads.get(wcId) !== st || st.abort.signal.aborted) {
-          throw new Error('Upload canceled');
+    await runSftpTransfer(event, id, entry, 'upload', browser, async (st) => {
+      if (!browser) {
+        await st.open();
+        st.cwd = await st.client.realpath('.');
+        st.check();
       }
-      if (st.borrowed && remoteStates.get(wcId) !== st.borrowed) {
-        throw new Error('Remote browser changed');
-      }
-    };
-    try {
-      // Destination pin: a matching idle Remote Filer browser is borrowed
-      // (its cwd is the visible destination); a mismatched/busy browser or a
-      // filer-surface drop without one is an error; otherwise a transient
-      // SFTP channel on the same SSH connection resolves its own cwd.
-      // cwd never comes from the renderer.
-      const br = remoteStates.get(wcId);
-      if (br?.sessionId === id && br.client && !br.busy) {
-        st.borrowed = remoteAcquire(wcId);
-        st.client = br.client;
-        st.cwd = br.cwd;
-      } else if (surface === 'filer' || br?.sessionId === id) {
-        throw new Error('Remote filer is not connected or is busy');
-      } else {
-        const client = await openRemoteClient(entry, check);
-        st.client = client;
-        st.transient = true;
-        check();
-        await client.init();
-        check();
-        st.cwd = await client.realpath('.');
-        check();
-      }
-
-      // Preflight the whole drop (files + folders) with metadata only —
-      // no file bytes are read and nothing remote is touched yet.
-      const plan = await planSftpDrop(paths, check);
-      check();
-
-      // Consent before any file data is read or sent.
-      const remote = entry.remote;
-      const endpointText = sshEndpoint(remote);
+      const plan = await planSftpDrop(paths, st.check);
+      st.check();
       const names = plan.items.slice(0, 8)
         .map((x) => JSON.stringify(x.parts.join('/')).slice(0, 140)).join(', ');
-      const res = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
-        type: 'question',
-        buttons: ['Cancel', 'Upload'],
-        defaultId: 0,
-        cancelId: 0,
-        title: 'Upload files',
-        message: `Upload ${plan.fileCount} file(s) and ${plan.dirCount} folder(s) to ${endpointText}?`,
-        detail: `${st.cwd}\n\n${names}${plan.items.length > 8 ? ', …' : ''}\n\nExisting files will not be overwritten.`,
-        signal: st.abort.signal,
-        noLink: true,
+      st.update({ text: 'Confirm upload destination...', bytes: 0, total: plan.total });
+      if (!await confirmSftpUpload(event, st,
+        `Upload ${plan.fileCount} file(s) and ${plan.dirCount} folder(s) to ${sshEndpoint(entry.remote)}?`,
+        `${names}${plan.items.length > 8 ? ', …' : ''}`)) return { canceled: true };
+      if (browser) await st.open();
+      st.update({ phase: 'running', text: 'Preparing remote files...', bytes: 0 });
+      st.mayLeavePartial = true;
+      const result = await uploadSftpDrop(st.client, st.cwd, plan, {
+        check: st.check,
+        onProgress: (bytes, total, filesDone, item) =>
+          st.progress(item.kind === 'dir' ? 'Preparing remote folders...'
+            : `Uploading ${item.parts.at(-1)} (${Math.min(filesDone + 1, plan.fileCount)}/${plan.fileCount})...`,
+          bytes, total),
       });
-      check();
-      if (res.response !== 1) {
-        report({ phase: 'rejected', cwd: st.cwd, text: 'Upload canceled.',
-          disconnected: st.borrowedDead === true });
-        return;
-      }
-
-      st.phase = 'uploading';
-      let lastTick = 0;
-      const progress = (doneBytes, total, filesDone, item) => {
-        const now = performance.now();
-        if (now - lastTick < 100 && doneBytes < total) return;
-        lastTick = now;
-        const label = item?.kind === 'dir'
-          ? 'Preparing remote folders…'
-          : `Uploading file ${Math.min(filesDone + 1, plan.fileCount)}/${plan.fileCount}…`;
-        report({ phase: 'uploading', cwd: st.cwd,
-          text: label, bytes: doneBytes, total });
-      };
-      const result = await uploadSftpDrop(st.client, st.cwd, plan,
-        { check, onProgress: progress });
-      check();
-      st.doneReport = { phase: 'done', cwd: st.cwd,
-        text: `Uploaded ${result.files}/${plan.fileCount} file(s)`
-          + (result.folders ? ` in ${result.folders} folder(s)` : '')
-          + `, ${result.bytes} bytes to ${st.cwd}.`,
-        bytes: result.bytes, total: plan.total,
-        refreshFiler: Boolean(st.borrowed) };
-    } finally {
-      if (st.borrowed) remoteRelease(wcId, st.borrowed);
-      if (st.transient && st.client) { try { st.client.disconnect(); } catch { /* gone */ } }
-      if (dropUploads.get(wcId) === st) dropUploads.delete(wcId);
-      // Completion goes out only after the borrowed slot is released so a
-      // renderer refresh can never observe it still busy.
-      if (st.doneReport) report(st.doneReport);
-    }
+      return { text: `Uploaded ${result.files}/${plan.fileCount} file(s)`
+        + (result.folders ? ` in ${result.folders} folder(s)` : '')
+        + `, ${result.bytes} bytes to ${st.cwd}.`,
+        bytes: result.bytes, refreshFiler: Boolean(browser) };
+    });
   } catch (err) {
-    // A borrowed browser that died beneath the upload (or was killed by the
-    // abort) tells the renderer to drop its stale view too.
-    const disconnected = st?.borrowedDead === true
-      || (st?.borrowed && remoteStates.get(wcId) !== st.borrowed);
-    // fs errors can embed absolute local paths — collapse them.
-    const why = err?.code ? 'Could not access a local file or folder'
-      : String(err?.message || 'transfer failed').slice(0, 180);
-    report({ phase: 'rejected',
-      text: `Upload failed — a partial remote file may remain: ${why}`,
-      disconnected });
+    report({ text: `Upload rejected: ${String(err?.message || 'Transfer failed').slice(0, 180)}` });
   }
 }
 
@@ -998,6 +1002,7 @@ function disconnectRemote(wcId) {
   const state = remoteStates.get(wcId);
   if (!state) return;
   remoteStates.delete(wcId);
+  if (sftpTransfers.get(wcId)?.browser === state) abortSftpTransfer(wcId);
   try { state.client?.disconnect(); } catch { /* gone */ }
 }
 
@@ -1080,12 +1085,6 @@ ipcMain.handle('sftp:connect', async (event, sessionId) => {
 
 ipcMain.handle('sftp:disconnect', (event) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  const state = remoteStates.get(event.sender.id);
-  // Only a drop that borrowed this browser dies with it; a drop on its own
-  // transient channel is an intentional, still-owned operation.
-  if (dropUploads.get(event.sender.id)?.borrowed === state && state) {
-    abortDropUpload(event.sender.id);
-  }
   disconnectRemote(event.sender.id);
   return true;
 });
@@ -1116,104 +1115,81 @@ ipcMain.handle('sftp:nav', async (event, action, name) => {
 
 ipcMain.handle('sftp:upload', async (event) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  // Acquire the browser slot before the native picker so no other remote
-  // op can interleave while the dialog is open.
-  const wcId = event.sender.id;
-  const state = remoteAcquire(wcId);
-  try {
+  const browser = remoteStates.get(event.sender.id);
+  if (!browser?.client) throw new Error('No remote connection');
+  const id = browser.sessionId;
+  const entry = sessions.get(id);
+  return runSftpTransfer(event, id, entry, 'upload', browser, async (st) => {
+    st.update({ text: 'Choose a local file...', cancelable: false });
     const res = await dialog.showOpenDialog(mainWindow, {
-      properties: ['openFile'],
+      title: 'Upload file via SFTP', properties: ['openFile'],
     });
-    if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
-      return { canceled: true };
-    }
-    const localPath = res.filePaths[0];
-    assertRemoteCurrent(event, state);
-
-    // Open read-only; confirm a regular file and bound the actual read —
-    // a sparse/growing file can't overflow the cap via a stale stat size.
-    const fh = await fsp.open(localPath, 'r');
-    let data;
-    try {
-      const st = await fh.stat();
-      if (!st.isFile()) throw new Error('Selection is not a regular file');
-      if (st.size > sftp.MAX_FILE) {
-        throw new Error(`File exceeds ${sftp.MAX_FILE} bytes limit`);
-      }
-      // Read in a loop until EOF so a short read can't silently truncate,
-      // and require the actual byte count to match the stat size — a file
-      // that grew or shrank between stat and read is rejected, not guessed.
-      const buf = Buffer.alloc(Math.min(st.size, sftp.MAX_FILE) + 1);
-      let off = 0;
-      for (;;) {
-        const { bytesRead } = await fh.read(buf, off, buf.length - off, off);
-        off += bytesRead;
-        if (bytesRead === 0) break;
-        if (off === buf.length) break; // grew past stat size (or hit cap+1)
-      }
-      if (off > sftp.MAX_FILE) {
-        throw new Error(`File exceeds ${sftp.MAX_FILE} bytes limit`);
-      }
-      if (off !== st.size) {
-        throw new Error('File size changed while reading — aborted');
-      }
-      data = buf.subarray(0, off);
-    } finally {
-      await fh.close();
-    }
-    const name = sftp.validateRemoteName(path.basename(localPath));
-    const remotePath = state.cwd === '/' ? `/${name}` : `${state.cwd}/${name}`;
-    // WRITE|CREATE|EXCL: never overwrites; a failure reports honestly
-    // (a partial remote file may remain) instead of claiming success.
-    const { bytes } = await state.client.upload(remotePath, data);
-    assertRemoteCurrent(event, state);
-    return { canceled: false, name, bytes };
-  } finally {
-    remoteRelease(wcId, state);
-  }
+    st.check();
+    if (res.canceled || !res.filePaths?.length) return { canceled: true };
+    const source = await tf.snapshotFile(res.filePaths[0], sftp.MAX_FILE);
+    st.check();
+    const name = sftp.validateRemoteName(source.leaf);
+    st.update({ text: 'Confirm upload destination...', bytes: 0, total: source.size, cancelable: true });
+    if (!await confirmSftpUpload(event, st, `Upload one file to ${sshEndpoint(entry.remote)}?`,
+      JSON.stringify(name))) return { canceled: true };
+    st.update({ phase: 'running', text: `Uploading ${name}...`,
+      bytes: 0, total: source.size, cancelable: true });
+    await st.open();
+    st.mayLeavePartial = true;
+    const { bytes } = await uploadSftpDrop(st.client, st.cwd, {
+      items: [{ parts: [name], kind: 'file', source, pins: [] }], total: source.size,
+    }, { check: st.check, onProgress: (n, total) => st.progress(`Uploading ${name}...`, n, total) });
+    return { name, bytes, text: `Uploaded ${name} (${bytes} bytes).` };
+  });
 });
 
 ipcMain.handle('sftp:download', async (event, name) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  sftp.validateRemoteName(name); // sync throw before the picker
-  return remoteRun(event.sender.id, async (state) => {
-    const remotePath = state.cwd === '/' ? `/${name}` : `${state.cwd}/${name}`;
-    const attrs = await state.client.lstat(remotePath);
-    assertRemoteCurrent(event, state);
-    if (attrs.kind === 'link') throw new Error('Refusing remote symlink');
-    if (attrs.kind !== 'file') throw new Error('Not a remote file');
-    if (typeof attrs.size === 'number' && attrs.size > sftp.MAX_FILE) {
-      throw new Error(`Remote file exceeds ${sftp.MAX_FILE} bytes limit`);
-    }
-    // The remote name is legal there but may be unsafe as a local default:
-    // drive letters ("C:foo"), colons, and Windows device names get a
-    // neutral suggestion. This affects only the dialog default — never the
-    // remote filename.
+  sftp.validateRemoteName(name);
+  const browser = remoteStates.get(event.sender.id);
+  if (!browser?.client) throw new Error('No remote connection');
+  const id = browser.sessionId;
+  return runSftpTransfer(event, id, sessions.get(id), 'download', browser, async (st) => {
+    await st.open();
+    const remotePath = path.posix.join(st.cwd, name);
+    const inspectFile = async () => {
+      const attrs = await st.client.lstat(remotePath);
+      st.check();
+      if (attrs.kind === 'link') throw new Error('Refusing remote symlink');
+      if (attrs.kind !== 'file') throw new Error('Not a remote file');
+      if (typeof attrs.size === 'number' && attrs.size > sftp.MAX_FILE) {
+        throw new Error(`Remote file exceeds ${sftp.MAX_FILE} bytes limit`);
+      }
+      return attrs;
+    };
+    const attrs = await inspectFile();
+    st.update({ text: `Choose where to save ${name}...`, cancelable: false });
     const res = await dialog.showSaveDialog(mainWindow, {
-      defaultPath: safeSaveName(name),
+      title: 'Save SFTP download', defaultPath: safeSaveName(name),
     });
+    st.check();
     if (res.canceled || !res.filePath) return { canceled: true };
-    const localPath = res.filePath;
-    assertRemoteCurrent(event, state);
-    // Fetch and fully validate the remote bytes first — the local file is
-    // only created once we hold verified data, so a 'wx' open can't leave
-    // a stub and a failed transfer never touched local disk.
-    const { data, bytes } = await state.client.download(remotePath, attrs.size);
-    assertRemoteCurrent(event, state);
-    // 'wx' refuses to overwrite an existing local file.
-    const fh = await fsp.open(localPath, 'wx');
+    const localPath = tf.validateLocalPath(res.filePath);
+    // The remote path could have changed while the save picker was open.
+    const parent = await st.client.realpath(st.cwd);
+    st.check();
+    if (parent !== st.cwd) throw new Error('Remote directory changed');
+    if ((await inspectFile()).size !== attrs.size) throw new Error('Remote file size changed');
+    st.update({ phase: 'running', text: `Downloading ${name}...`,
+      bytes: 0, total: attrs.size, cancelable: true });
+    const { data, bytes } = await st.client.download(remotePath, attrs.size, {
+      check: st.check, onProgress: (n, total) => st.progress(`Downloading ${name}...`, n, total),
+    });
+    st.check();
+    // Once the exclusive local save starts, it is not UI-cancelable.
+    st.update({ text: `Saving ${name}...`, bytes, total: bytes, cancelable: false });
+    const fh = await fsp.open(localPath, 'wx', 0o600);
+    st.mayLeavePartial = true;
     try {
+      st.check();
       await fh.writeFile(data);
-    } catch (err) {
-      // The stub we just created may be partial; we do NOT unlink it (the
-      // path could have been replaced since our open) — report honestly.
-      const e = new Error(`Local write failed; partial file may remain at ${localPath}: ${err.message}`);
-      e.cause = err;
-      throw e;
-    } finally {
-      await fh.close();
-    }
-    return { canceled: false, name, bytes, complete: true };
+    } finally { await fh.close(); }
+    return { name, bytes, text: `Downloaded ${name} (${bytes} bytes).` };
   });
 });
 
@@ -2133,7 +2109,7 @@ function publishLockState(state) {
         cancelModem(wcId, st, 'window locked');
       }
       killScpFor(wcId);
-      abortDropUpload(wcId);
+      abortSftpTransfer(wcId);
     }
     // A pending built-in SSH auth prompt must not outlive the lock —
     // established shells keep running (the terminal wire is not auth).

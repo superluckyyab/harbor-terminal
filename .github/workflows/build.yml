@@ -1,6 +1,9 @@
 name: build
 
 on:
+  push:
+    tags:
+      - 'v*-dev.*'
   workflow_dispatch:
     inputs:
       publish_release:
@@ -22,8 +25,12 @@ permissions:
 jobs:
   preflight:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+      upload_preview: ${{ steps.version.outputs.upload_preview }}
     steps:
       # actions/checkout v6
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -40,6 +47,13 @@ jobs:
           if ! grep -Eq '^([0-9]+\.){2}[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$' <<< "$VERSION"; then
             echo "Invalid version for packaging: $VERSION" >&2
             exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            if [ "$GITHUB_REF" != "refs/tags/v$VERSION" ] || ! grep -Eq '^([0-9]+\.){2}[0-9]+-dev\.[0-9]+$' <<< "$VERSION"; then
+              echo 'A preview tag must be v<package version>, with version x.y.z-dev.N.' >&2
+              exit 1
+            fi
+            UPLOAD_PREVIEW=true
           fi
           if [ "$UPLOAD_PREVIEW" = true ]; then
             if [ "$PUBLISH_RELEASE" = true ] || [ "$GITHUB_REF" = refs/heads/main ] || [[ "$VERSION" != *-* ]]; then
@@ -58,6 +72,30 @@ jobs:
             fi
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "upload_preview=${UPLOAD_PREVIEW:-false}" >> "$GITHUB_OUTPUT"
+      - name: Prepare draft for tagged prerelease
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
+          COMMIT: ${{ steps.version.outputs.commit }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          # Stage previews on a draft so they do not depend on Actions artifact quota.
+          if ! gh release view "$tag" --json tagName >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --target "$COMMIT" \
+              --draft --prerelease --latest=false \
+              --title "Harbor Terminal $VERSION" --notes-from-tag
+          fi
+          target=$(gh release view "$tag" --json isDraft,isPrerelease,targetCommitish \
+            --jq 'select(.isDraft and .isPrerelease) | .targetCommitish')
+          if [ "$target" != "$COMMIT" ]; then
+            echo "Expected draft prerelease $tag targeting $COMMIT." >&2
+            exit 1
+          fi
 
   package:
     needs: preflight
@@ -156,32 +194,33 @@ jobs:
           "$hash  $(Split-Path -Leaf $archive)"
       # actions/upload-artifact v7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: ${{ !inputs.upload_preview }}
+        if: needs.preflight.outputs.upload_preview != 'true'
         with:
           name: harbor-terminal-${{ matrix.platform }}
           path: dist/Harbor-Terminal-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.zip
           if-no-files-found: error
       - name: Upload verified ZIP to draft prerelease
-        if: ${{ inputs.upload_preview }}
+        if: needs.preflight.outputs.upload_preview == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.preflight.outputs.version }}
+          COMMIT: ${{ needs.preflight.outputs.commit }}
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
           tag="v$VERSION"
           target=$(gh release view "$tag" --json isDraft,isPrerelease,targetCommitish \
             --jq 'select(.isDraft and .isPrerelease) | .targetCommitish')
-          if [ "$target" != "$GITHUB_SHA" ]; then
-            echo "Expected an existing draft prerelease $tag targeting $GITHUB_SHA." >&2
+          if [ "$target" != "$COMMIT" ]; then
+            echo "Expected an existing draft prerelease $tag targeting $COMMIT." >&2
             exit 1
           fi
           gh release upload "$tag" "dist/Harbor-Terminal-$VERSION-$PLATFORM.zip"
 
   release:
-    if: ${{ inputs.publish_release }}
+    if: github.event_name == 'push' || inputs.publish_release
     needs: [preflight, package]
     runs-on: ubuntu-latest
     permissions:
@@ -189,13 +228,31 @@ jobs:
     steps:
       # actions/download-artifact v8
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: harbor-terminal-windows-x64
           path: staging
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: harbor-terminal-macos-arm64
           path: staging
+      - name: Download verified ZIPs from draft
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          target=$(gh release view "$tag" --json isDraft,isPrerelease,targetCommitish \
+            --jq 'select(.isDraft and .isPrerelease) | .targetCommitish')
+          test "$target" = "$COMMIT"
+          gh release download "$tag" --dir staging \
+            --pattern "Harbor-Terminal-$VERSION-windows-x64.zip" \
+            --pattern "Harbor-Terminal-$VERSION-macos-arm64.zip"
       - name: Verify archives and build SHA256SUMS
         working-directory: staging
         env:
@@ -211,6 +268,7 @@ jobs:
           sha256sum "$WIN" "$MAC" > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Create GitHub Release
+        if: github.event_name == 'workflow_dispatch'
         working-directory: staging
         env:
           GH_TOKEN: ${{ github.token }}
@@ -231,3 +289,21 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "Harbor Terminal $VERSION" \
             --generate-notes
+      - name: Publish tagged prerelease
+        if: github.event_name == 'push'
+        working-directory: staging
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          target=$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq '.sha')
+          if [ "$target" != "$COMMIT" ]; then
+            echo "Refusing to publish: $tag does not point at $COMMIT." >&2
+            exit 1
+          fi
+          gh release upload "$tag" SHA256SUMS.txt
+          gh release edit "$tag" --verify-tag --draft=false --latest=false

@@ -110,14 +110,14 @@ contextBridge.exposeInMainWorld('harbor', {
   onSshPrompt: (id, cb) => subscribe('ssh:prompt', id, cb),
   onSshPromptClosed: (id, cb) => subscribe('ssh:prompt-closed', id, cb),
   replySsh: (id, token, answers) => ipcRenderer.invoke('ssh:reply', id, token, answers),
-  // Drop-upload progress events and cancel (token-scoped, one per window).
-  onDropUpload: (cb) => {
+  // SFTP transfer dock events and cancel (token-scoped, one job per window).
+  onSftpTransfer: (cb) => {
     if (typeof cb !== 'function') throw new Error('callback required');
     const receive = (_event, payload) => cb(payload);
-    ipcRenderer.on('sftp:drop-state', receive);
-    return () => ipcRenderer.removeListener('sftp:drop-state', receive);
+    ipcRenderer.on('sftp:transfer-state', receive);
+    return () => ipcRenderer.removeListener('sftp:transfer-state', receive);
   },
-  cancelDropUpload: (token) => ipcRenderer.invoke('sftp:cancel-drop', token),
+  cancelSftpTransfer: (token) => ipcRenderer.invoke('sftp:cancel-transfer', token),
   // Automatic ZMODEM (rz/sz) state events + consent actions. Token- and
   // session-scoped; no path or file API crosses the bridge.
   onAutoZ: (cb) => {

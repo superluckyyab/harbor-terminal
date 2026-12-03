@@ -118,12 +118,6 @@
   <span class="qb-target quiet" id="qb-target"></span>
   <button type="button" id="qb-gear" class="pt-btn" title="Quick Commands…" aria-label="Quick Commands manager">…</button>
 </div>
-<div id="drop-upload" class="drop-upload" hidden>
-  <span id="drop-upload-text" role="status"></span>
-  <progress id="drop-upload-progress" max="1"></progress>
-  <button type="button" id="drop-upload-cancel" class="pt-btn">Cancel</button>
-  <button type="button" id="drop-upload-dismiss" class="pt-btn" hidden>Dismiss</button>
-</div>
 <div id="zmodem-auto" class="zmodem-bar" hidden>
   <label id="zmodem-auto-policy-row" class="zmodem-policy" hidden>When destination file exists:
     <select id="zmodem-auto-policy">
@@ -172,6 +166,15 @@
     <textarea id="sender-input" rows="3" maxlength="8192" placeholder="Text to send — Ctrl/Cmd+Enter sends, Enter inserts a newline" aria-label="Text to send" spellcheck="false"></textarea>
   </div>
 </div>
+<section id="transfer-dock" class="transfer-dock" aria-label="SFTP transfers" hidden>
+  <header class="pane-head transfer-head">
+    <span class="sq transfer-dot" aria-hidden="true"></span>Transfer
+    <span class="pane-tools"><button type="button" class="pt-btn" id="transfer-clear" disabled>Clear finished</button>
+      <button type="button" class="pt-btn" id="transfer-hide" title="Hide Transfer" aria-label="Hide Transfer">×</button></span>
+  </header>
+  <p class="quiet" id="transfer-empty">No SFTP transfers.</p>
+  <ol id="transfer-jobs" aria-label="Recent SFTP transfers"></ol>
+</section>
 <footer class="status-strip">
   <span id="status" class="status-msg" role="status" aria-live="polite">Ready.</span>
   <span class="status-right">

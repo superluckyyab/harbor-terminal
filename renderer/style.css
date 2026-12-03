@@ -852,18 +852,38 @@ body.lock-error > :not(script) { visibility: hidden; }
 .search-online-body { display: grid; gap: 8px; padding: 10px 12px; }
 .typing-hide-pointer, .typing-hide-pointer * { cursor: none !important; }
 
-/* Drag-drop upload status bar + drop target highlight */
-.drop-upload {
-  display: flex; align-items: center; gap: 8px;
-  padding: 3px 10px;
-  background: var(--chrome, #1c1c1c);
-  border-top: 1px solid var(--border, #333);
-  font-size: 11px;
+/* SFTP Transfer dock: compact row and centered blue track from the public demo. */
+.transfer-dock { flex: 0 0 auto; display: flex; flex-direction: column; max-height: min(160px, 30vh);
+  background: var(--chrome); border-top: 1px solid var(--line-bottom);
+  font: 11px/1.4 Menlo, Consolas, monospace; }
+.transfer-head { flex: 0 0 18px; border-bottom: 1px solid var(--border); }
+.transfer-dot { background: #00b9c4; }
+#transfer-empty { margin: 0; padding: 8px 9px; }
+#transfer-jobs { margin: 0; padding: 0; list-style: none; min-height: 0; overflow: auto;
+  scrollbar-width: thin; scrollbar-color: var(--border) var(--chrome); }
+.transfer-job { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center;
+  gap: 6px; padding: 5px 8px; border-bottom: 1px solid var(--border); }
+.transfer-icon { text-align: center; font-size: 14px; color: var(--muted); }
+.transfer-content { min-width: 0; }
+.transfer-line { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 3px; }
+.transfer-line > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transfer-line > span:first-child { flex: 1; }
+.transfer-target { max-width: 50%; color: var(--muted); }
+.transfer-job[data-phase="failed"] .transfer-summary { color: var(--danger); }
+.transfer-job[data-phase="canceled"] .transfer-summary { color: var(--muted); }
+.transfer-track { position: relative; height: 10px; }
+.transfer-track > progress { display: block; width: 100%; height: 100%; appearance: none; border: 0;
+  accent-color: #007bdc; }
+.transfer-track > progress[value]::-webkit-progress-bar { background: var(--field, var(--bg)); }
+.transfer-track > progress[value]::-webkit-progress-value { background: linear-gradient(#028cf9, #007bdc); }
+.transfer-track > span { position: absolute; inset: 0; font: 9px/10px Menlo, Consolas, monospace;
+  text-align: center; color: #fff; text-shadow: 0 1px 2px #000, 1px 0 2px #000; pointer-events: none; }
+@media (max-width: 760px) {
+  .transfer-line { display: grid; gap: 1px; }
+  .transfer-target { max-width: none; }
 }
-.drop-upload[hidden] { display: none; }
-.drop-upload > span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.drop-upload > progress { width: 120px; height: 8px; accent-color: var(--accent, #4da3ff); }
-.drop-upload > .pt-btn { font-size: 10px; padding: 1px 8px; }
+
+/* Drop target highlight */
 [data-file-drop].drop-hover {
   outline: 1px dashed var(--accent, #4da3ff);
   outline-offset: -1px;

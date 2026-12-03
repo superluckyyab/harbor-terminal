@@ -18,9 +18,13 @@ shows a separate Transfer dock; its blue fill spans 18 raster rows in
 frame 16. These demos are not matched 2.7.0 renders at a known device scale.
 
 Harbor's ZMODEM progress is scoped to the requesting terminal pane, above
-its bottom edge, with a blue fill and a Cancel button. SFTP drops use a
-separate status bar, not WindTerm's Transfer dock. Native pickers, font
-rasterization, and other child windows have not been pixel-matched. The
+its bottom edge, with a blue fill and a Cancel button. Harbor's separate
+SFTP Transfer dock follows the reference structure: full-width bottom dock,
+cyan header marker, per-job direction and metadata, and a blue progress
+track. Frame 16 at x=188 paints #028cf9 to #007bdc in rows 1108–1125; this
+is a published historical frame, not a 2.7.0 capture at a verified display
+scale. Native pickers, font rasterization, and other child windows have not
+been pixel-matched. The
 current macOS session could not capture live WindTerm window pixels, so
 the public frames are a visual reference, not whole-window acceptance.
 

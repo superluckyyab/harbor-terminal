@@ -259,9 +259,34 @@ test('download returns exact bytes and stops at declared size', async () => {
     return [okStatus(id)];
   });
   await client.init();
-  const { data, complete } = await client.download('/r/f', 5000);
+  const progress = [];
+  const { data, complete } = await client.download('/r/f', 5000,
+    { onProgress: (bytes, total) => progress.push([bytes, total]) });
   assert.equal(complete, true);
   assert.deepEqual(data, content);
+  assert.deepEqual(progress, [[content.length, content.length]]);
+  client.disconnect();
+});
+
+test('download revocation closes its handle without delivering stale progress or another READ', async () => {
+  const seen = [];
+  let granted = true;
+  const { client } = clientWith((type, id) => {
+    seen.push(type);
+    if (type === SSH_FXP.INIT) return [frame(Buffer.concat([Buffer.from([SSH_FXP.VERSION]), u32(3)]))];
+    if (type === SSH_FXP.OPEN) return [resp(SSH_FXP.HANDLE, id, sstr('DL'))];
+    if (type === SSH_FXP.READ) {
+      granted = false;
+      return [resp(SSH_FXP.DATA, id, sstr(Buffer.of(2)))];
+    }
+    return [okStatus(id)];
+  });
+  await client.init();
+  await assert.rejects(client.download('/r/file.bin', 40000, {
+    check() { if (!granted) throw new Error('grant revoked'); },
+    onProgress() { assert.fail('stale data reached progress'); },
+  }), /grant revoked/);
+  assert.deepEqual(seen, [SSH_FXP.INIT, SSH_FXP.OPEN, SSH_FXP.READ, SSH_FXP.CLOSE]);
   client.disconnect();
 });
 

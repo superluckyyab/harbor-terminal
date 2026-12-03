@@ -12,6 +12,7 @@ import { createSendTrigger, validateTriggerPattern, TRIGGER_REPLY_MAX } from './
 import { initScreenLockUI } from './screen-lock-ui.mjs';
 import { initSshAuth } from './ssh-auth-ui.mjs';
 import { attachShellOutline } from './shell-outline.mjs';
+import { createTransferDock } from './transfer-dock.mjs';
 import { MOUSE_PREFS_KEY, MOUSE_PREFS, parseMousePrefs } from './terminal-mouse.mjs';
 'use strict';
 
@@ -2614,6 +2615,7 @@ const PALETTE_ACTIONS = [
   ['Toggle Explorer/Filer Dock', 'toggleLeft'],
   ['Toggle Session/Outline Dock', 'toggleRight'],
   ['Toggle Sender/Shell Dock', 'toggleBottom'],
+  ['Toggle Transfer Dock', 'toggleTransfer'],
   ['Focus Mode', 'toggleFocus', '⌥⏎'],
   ['OneKeys Manager…', 'onekeys'],
 ];
@@ -2912,6 +2914,7 @@ const menuActions = {
     document.body.classList.toggle('hide-bottom');
     layoutPanes();
   },
+  toggleTransfer: () => transferDock.toggle(),
   toggleFocus: () => {
     const on = !document.body.classList.contains('focus-mode');
     document.body.classList.toggle('focus-mode', on);
@@ -3067,6 +3070,7 @@ const MENUS = [
     ['Toggle Explorer/Filer Dock', 'toggleLeft'],
     ['Toggle Session/Outline Dock', 'toggleRight'],
     ['Toggle Sender/Shell Dock', 'toggleBottom'],
+    ['Transfer', 'toggleTransfer'],
     ['Quick Bar', 'toggleQuickBar'],
     ['sep'],
     ['Focus Mode', 'toggleFocus', '⌥⏎'],
@@ -3573,70 +3577,15 @@ function renderRemoteFiler() {
   }
 }
 
-// ---------- drop-upload status bar ----------
-// Main owns paths/upload; the bar mirrors bounded status events only.
-const dropBar = $('drop-upload');
-const dropBarText = $('drop-upload-text');
-const dropBarProg = $('drop-upload-progress');
-const dropBarCancel = $('drop-upload-cancel');
-const dropBarDismiss = $('drop-upload-dismiss');
-let dropBarToken = null;
-
-function setDropProgress(bytes, total) {
-  if (typeof total === 'number') {
-    dropBarProg.max = total || 1;
-    // Complete (bytes === total, incl. a 0-byte upload) renders full —
-    // a 0/0 progress element would look untouched.
-    dropBarProg.value = bytes === total ? total || 1 : (typeof bytes === 'number' ? bytes : 0);
-  } else {
-    dropBarProg.removeAttribute('value'); // indeterminate
-  }
-}
-
-function clearDropBar() {
-  dropBarToken = null;
-  dropBar.hidden = true;
-  dropBarText.textContent = '';
-  dropBarProg.value = 0;
-}
-
-dropBarCancel.addEventListener('click', () => {
-  if (dropBarToken) window.harbor.cancelDropUpload(dropBarToken).catch(() => {});
-  dropBarCancel.disabled = true;
-});
-dropBarDismiss.addEventListener('click', clearDropBar);
-
-window.harbor.onDropUpload((m) => {
-  if (!m || typeof m !== 'object') return;
-  // A rejected event for a stale token only warrants a status note — it
-  // must not disturb an in-flight upload's bar.
-  if (dropBarToken && m.token !== dropBarToken) {
-    if (m.phase === 'rejected') setStatus(m.text || 'Upload rejected.', true);
-    return;
-  }
-  if (m.phase === 'waiting' || m.phase === 'uploading') {
-    dropBarToken = m.token;
-    dropBarText.textContent = m.text || 'Uploading…';
-    setDropProgress(m.bytes, m.total);
-    dropBarCancel.hidden = false;
-    dropBarCancel.disabled = false;
-    dropBarDismiss.hidden = true;
-    dropBar.hidden = false;
-    return;
-  }
-  if (m.phase === 'done' || m.phase === 'rejected') {
-    dropBarToken = null;
-    dropBarText.textContent = m.text || '';
-    setDropProgress(m.bytes, m.total);
-    dropBarCancel.hidden = true;
-    dropBarDismiss.hidden = false;
-    dropBar.hidden = false;
-    if (m.refreshFiler === true && filerMode === 'remote'
-      && remoteFiler?.sessionId === m.sessionId && remoteFiler.cwd === m.cwd) {
-      remoteNav('refresh');
-    }
-    if (m.disconnected === true && remoteFiler?.sessionId === m.sessionId) remoteDrop();
-  }
+// ---------- SFTP Transfer dock ----------
+// Main owns the job, channel, and paths; the dock mirrors bounded
+// transfer-state events only (one live job per window, history of 20).
+const transferDock = createTransferDock({
+  $, api: window.harbor, fmtBytes, setStatus, layout: layoutPanes,
+  refreshFiler: (m) => {
+    if (filerMode === 'remote' && remoteFiler?.sessionId === m.sessionId
+      && remoteFiler.cwd === m.cwd) remoteNav('refresh');
+  },
 });
 
 // Hover highlight: purely cosmetic — the preload's native dropEffect is the
@@ -3897,13 +3846,12 @@ async function remoteUpload() {
   const rf = remoteFiler;
   if (!rf || rf.busy) return;
   rf.busy = true;
-  renderRemoteFiler();
+  rebuildFiler();
   try {
     const res = await window.harbor.sftpUpload();
     if (remoteFiler !== rf) return; // stale
     rf.busy = false;
-    if (!res.canceled) {
-      setStatus(`Uploaded ${res.name} (${res.bytes} bytes).`);
+    if (!res.canceled && !res.failed) {
       remoteNav('refresh');
       return;
     }
@@ -3920,12 +3868,11 @@ async function remoteDownload(name) {
   const rf = remoteFiler;
   if (!rf || rf.busy) return;
   rf.busy = true;
-  renderRemoteFiler();
+  rebuildFiler();
   try {
-    const res = await window.harbor.sftpDownload(name);
+    await window.harbor.sftpDownload(name);
     if (remoteFiler !== rf) return; // stale
     rf.busy = false;
-    setStatus(res.canceled ? 'Download canceled.' : `Downloaded ${res.name} (${res.bytes} bytes).`);
     rebuildFiler();
   } catch (err) {
     if (remoteFiler === rf) rf.busy = false;
@@ -4531,7 +4478,7 @@ const screenLockUI = initScreenLockUI({
     closeTriggerDialog();
     if (searchDlg.open) closeSearchDialog();
     if ($('ssh-auth').open) $('ssh-auth').close(); // wipe + reply(null) via the close handler
-    clearDropBar();
+    transferDock.reset();
     dropHoverClear();
     clearAutoZBar();
     if ($('account-dialog').open) $('acc-cancel').click();

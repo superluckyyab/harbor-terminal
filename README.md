@@ -121,6 +121,16 @@ listed above.
 
 ### SSH file transfers
 
+- **Transfer dock:** SFTP drops and Remote Filer uploads/downloads open the
+  bottom Transfer dock. Uploads require a native confirmation naming the SSH
+  target and remote directory. The dock shows byte progress, observed
+  average rate and time remaining when known, and the SSH target. Use
+  **View → Transfer** to reopen it. Hiding it does not cancel; **Cancel**
+  stops the job's SFTP channel without dropping the SSH session or Remote
+  Filer. A canceled or failed upload can leave partial files or folders on
+  the server. One SFTP transfer is active per window; only the last 20 jobs
+  are kept in memory. **Clear finished** clears history, and locking clears
+  the dock.
 - **SFTP drop:** Drop files and folders on an SSH pane or in Remote Filer.
   The confirmation names the host and the matching Filer directory, or
   the SFTP login directory if no matching Filer is connected. Harbor does
@@ -233,26 +243,32 @@ warnings (right-click → Open, or `xattr -dr com.apple.quarantine`).
 
 ## CI & releases
 
-`.github/workflows/build.yml` is `workflow_dispatch`-only (deliberate manual
-trigger with separate non-cancelling release and validation groups):
+`.github/workflows/build.yml` builds both platforms on a matching preview tag
+(`v<version>` for `x.y.z-dev.N`) or on manual dispatch.
 
-1. **preflight** (Ubuntu): validates the package version. A stable release also
-   requires the `main` ref and a numeric `x.y.z` version.
+1. **preflight** (Ubuntu): validates the package version and rejects a
+   preview tag whose `v<version>` does not match the checked-out version. A
+   stable release also requires the `main` ref and a numeric `x.y.z` version.
 2. **package** (Windows x64, macOS ARM64): runs `npm ci`, tests, bundling,
    and `electron-builder --publish never`; extracts each ZIP and checks that
    the packaged app opens New Session, OneKeys, and Screen Lock, runs a
    local Shell command, and passes built-in SSH and lrzsz transfer checks
    before uploading the ZIP.
-3. **release** (Ubuntu): downloads
-   both ZIPs, verifies `test -s` + `unzip -tq`, generates
-   `SHA256SUMS.txt`, refuses if `v<version>` tag already exists, and
-   creates the GitHub Release with both ZIPs and the sums file via
-   `gh release create` (draft-then-publish; nothing is clobbered or
-   deleted).
+3. **release** (Ubuntu): downloads both ZIPs, verifies their integrity, and
+   generates `SHA256SUMS.txt`. A tag build publishes its draft prerelease. A
+   manual stable release refuses an existing tag and creates a Release with
+   both ZIPs and the manifest. Neither mode clobbers existing releases or
+   assets.
 
 `publish_release` defaults to `true`. Use `publish_release=false` to validate
 both platforms on a development branch and upload Actions artifacts without
 creating a tag or GitHub Release.
+
+To publish a preview, commit the prerelease version in `package.json` and
+`package-lock.json`, then push its tag (for example, `git tag v0.6.0-dev.4`
+and `git push origin v0.6.0-dev.4`). The workflow stages each platform ZIP
+in a draft Release, so previews do not use Actions artifact storage. Only
+a successful two-platform build publishes the prerelease.
 
 If Actions artifact storage is unavailable, create a draft prerelease named
 `v<version>` that targets the exact commit on the development branch. Dispatch

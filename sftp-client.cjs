@@ -436,14 +436,18 @@ function createSftpClient(descriptor, deps = {}) {
       });
     },
 
-    // Read a whole remote file up to MAX_FILE bytes.
-    download(p, remoteSize) {
+    // Read a whole remote file up to MAX_FILE bytes. `check()` re-verifies
+    // the caller's grant before the open, at the top of every read
+    // iteration, after each READ response, and once more after a successful
+    // CLOSE; `onProgress(total, remoteSize?)` fires after each data chunk.
+    download(p, remoteSize, { check = () => {}, onProgress = () => {} } = {}) {
       const rp = checkRemotePath(p);
       return serialize(async () => {
         const known = typeof remoteSize === 'number';
         if (known && remoteSize > MAX_FILE) {
           throw new SftpError(`Remote file exceeds ${MAX_FILE} bytes limit`);
         }
+        check();
         const oRes = await rawRequest(SSH_FXP.OPEN, sstr(rp), u32(SSH_FXF.READ), u32(0));
         const payload = expectType(oRes, SSH_FXP.HANDLE, 'open');
         const handle = readString(payload, 0).value;
@@ -452,9 +456,11 @@ function createSftpClient(descriptor, deps = {}) {
         let opErr = null;
         try {
           for (;;) {
+            check();
             if (known && total >= remoteSize) break; // exact size reached
             const want = known ? Math.min(CHUNK, remoteSize - total) : CHUNK;
             const r = await rawRequest(SSH_FXP.READ, u32(handle.length), handle, u64(total), u32(want));
+            check();
             if (r.type === SSH_FXP.STATUS) {
               const st = statusOf(r.payload);
               if (st.code === SSH_FX.EOF) {
@@ -472,6 +478,7 @@ function createSftpClient(descriptor, deps = {}) {
             total += d.value.length;
             if (total > MAX_FILE) throw new SftpError(`Remote file exceeds ${MAX_FILE} bytes limit`);
             chunks.push(Buffer.from(d.value));
+            onProgress(total, known ? remoteSize : undefined);
           }
         } catch (e) {
           opErr = e;
@@ -482,6 +489,7 @@ function createSftpClient(descriptor, deps = {}) {
         catch (e) { closeErr = e; }
         if (opErr) throw opErr;
         if (closeErr) throw closeErr;
+        check();
         return { data: Buffer.concat(chunks), complete: true, bytes: total };
       });
     },

@@ -24,7 +24,7 @@ async function sha256File(p) {
 
 // Replace only the OS-modal responses. The app's ownership checks, rendered
 // password prompt, native DropEvent, IPC handlers and on-disk writes are real.
-async function installFixtureDialogs(inspector, { fingerprint, localDir, port }) {
+async function installFixtureDialogs(inspector, { fingerprint, localDir, port, pickerPath, savePaths }) {
   const url = new URL(inspector);
   assert.equal(url.hostname, '127.0.0.1');
   assert.equal(url.protocol, 'ws:');
@@ -37,9 +37,10 @@ async function installFixtureDialogs(inspector, { fingerprint, localDir, port })
     });
     const expression = `(() => {
       const {dialog} = process.mainModule.require('electron');
-      const expected = ${JSON.stringify({ fingerprint, localDir, port })};
+      const expected = ${JSON.stringify({ fingerprint, localDir, port, pickerPath, savePaths })};
       const message = dialog.showMessageBox;
       const open = dialog.showOpenDialog;
+      const save = dialog.showSaveDialog;
       dialog.showMessageBox = function(win, opts) {
         if (opts.title === 'SSH Host Key') {
           if (opts.defaultId !== 0 || !opts.detail.includes(expected.fingerprint)
@@ -59,7 +60,19 @@ async function installFixtureDialogs(inspector, { fingerprint, localDir, port })
             || !opts.title.includes('127.0.0.1:' + expected.port)) throw Error('Unexpected ZMODEM destination picker');
           return Promise.resolve({canceled:false,filePaths:[expected.localDir]});
         }
+        if (opts.title === 'Upload file via SFTP') {
+          if (!opts.properties.includes('openFile')) throw Error('Unexpected SFTP upload picker');
+          return Promise.resolve({canceled:false,filePaths:[expected.pickerPath]});
+        }
         return open.apply(this, arguments);
+      };
+      dialog.showSaveDialog = function(win, opts) {
+        if (opts.title === 'Save SFTP download') {
+          const target = expected.savePaths[opts.defaultPath];
+          if (!target) throw Error('Unexpected SFTP save picker: ' + opts.defaultPath);
+          return Promise.resolve({canceled:false,filePath:target});
+        }
+        return save.apply(this, arguments);
       };
       return true;
     })()`;
@@ -89,12 +102,14 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     path.join(dropTree, 'sub'), path.join(dropTree, 'empty-sub'),
   ].map((dir) => mkdir(dir, { recursive: true })));
   const drops = ['pane-upload.bin', 'filer-upload.bin', 'rz-upload.bin', 'rz-empty.txt'].map((name) => path.join(out, name));
+  const pickerPath = path.join(out, 'picker-upload.bin');
   const treeFiles = {
     'root-note.txt': ascii,
     'sub/nested.bin': payload,
   };
   await Promise.all([
     ...drops.map((p, i) => writeFile(p, [payload, ascii, payload, Buffer.alloc(0)][i])),
+    writeFile(pickerPath, payload),
     ...downloadNames.map((name, i) => writeFile(path.join(serverDir, name), [payload, ascii][i])),
     ...Object.entries(treeFiles).map(([rel, data]) => writeFile(path.join(dropTree, rel), data)),
   ]);
@@ -142,6 +157,8 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     }
   }
   const has = (id, pattern) => async () => pattern.test(await text(id));
+  const hasTransfer = (pattern) => async () => pattern.test(
+    await evaluate("document.querySelector('#transfer-jobs .transfer-summary')?.textContent ?? ''"));
   const stageDir = path.join(received, '.harbor-zmodem');
   const singlePart = async () => {
     const names = await readdir(stageDir).catch(() => []);
@@ -151,7 +168,13 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
   try {
     const ws = await waitFor('loopback Node inspector', inspector);
     const fingerprint = `SHA256:${createHash('sha256').update(fixture.hostKey).digest('base64').replace(/=+$/, '')}`;
-    await installFixtureDialogs(ws, { fingerprint, localDir: received, port: fixture.port });
+    await installFixtureDialogs(ws, {
+      fingerprint, localDir: received, port: fixture.port, pickerPath,
+      savePaths: {
+        'picker-upload.bin': path.join(received, 'picker-upload.bin'),
+        'cancel-download.bin': path.join(received, 'cancel-download.bin'),
+      },
+    });
     await evaluate(`(() => {
       ${byId('btn-new-tab')}.click();
       ${byId('host')}.value = '127.0.0.1';
@@ -172,17 +195,18 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       d.items.add(new File(['no'], 'synthetic.bin'));
       document.querySelector(${JSON.stringify(pane)}).dispatchEvent(new DragEvent('drop', {dataTransfer:d,bubbles:true,cancelable:true}));
     })()`);
-    assert.equal(await evaluate(`${byId('drop-upload')}.hidden`), true);
+    assert.equal(await evaluate(`${byId('transfer-dock')}.hidden`), true);
+    assert.equal(await evaluate(`${byId('transfer-jobs')}.childElementCount`), 0);
     await drop(pane, [drops[0]]);
-    await waitFor('SSH pane drop upload in SFTP home', has('drop-upload-text', /^Uploaded 1\/1/));
+    await waitFor('SSH pane drop upload in SFTP home', hasTransfer(/^Uploaded 1\/1/));
     assert.deepEqual(fixture.files.get(`${REMOTE_HOME}/pane-upload.bin`), payload);
     await drop(pane, [drops[0]]);
-    await waitFor('SFTP rejects existing file', has('drop-upload-text', /file already exists/i));
+    await waitFor('SFTP rejects existing file', hasTransfer(/file already exists/i));
     assert.deepEqual(fixture.files.get(`${REMOTE_HOME}/pane-upload.bin`), payload);
 
     // Native folder drop: nested files plus an empty subdirectory.
     await drop(pane, [dropTree]);
-    await waitFor('SSH pane folder drop completes', has('drop-upload-text', /^Uploaded 2\/2/));
+    await waitFor('SSH pane folder drop completes', hasTransfer(/^Uploaded 2\/2/));
     assert.equal(fixture.directories.has(`${REMOTE_HOME}/drop-dir`), true);
     assert.equal(fixture.directories.has(`${REMOTE_HOME}/drop-dir/sub`), true);
     assert.equal(fixture.directories.has(`${REMOTE_HOME}/drop-dir/empty-sub`), true);
@@ -194,17 +218,59 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await evaluate(`[...document.querySelectorAll('#filer-body button')].find(b=>b.textContent.includes('inbox')).click()`);
     await waitFor('Remote Filer pins inbox', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(filer)}) && ${byId('filer-crumbs')}.textContent.includes('inbox'))`));
     await drop(filer, [drops[1]]);
-    await waitFor('Remote Filer native file drop completes', has('drop-upload-text', /^Uploaded 1\/1.*\/inbox/));
+    await waitFor('Remote Filer native file drop completes', hasTransfer(/^Uploaded 1\/1.*\/inbox/));
     assert.deepEqual(fixture.files.get(`${REMOTE_INBOX}/filer-upload.bin`), ascii);
     assert.equal(fixture.files.has(`${REMOTE_HOME}/filer-upload.bin`), false);
+    await waitFor('Remote Filer refresh after native drop', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(filer)}) && [...document.querySelectorAll('#filer-body .filer-file')].some(e => e.textContent.startsWith('filer-upload.bin (')))`));
     // Folder drop into the pinned filer directory as well.
     await drop(filer, [dropTree]);
-    await waitFor('Remote Filer folder drop completes', has('drop-upload-text', /^Uploaded 2\/2.*\/inbox/));
+    await waitFor('Remote Filer folder drop completes', hasTransfer(/^Uploaded 2\/2.*\/inbox/));
     assert.equal(fixture.directories.has(`${REMOTE_INBOX}/drop-dir/sub`), true);
     assert.equal(fixture.directories.has(`${REMOTE_INBOX}/drop-dir/empty-sub`), true);
     assert.deepEqual(fixture.files.get(`${REMOTE_INBOX}/drop-dir/sub/nested.bin`), payload);
     assert.equal(fixture.authentications, 1, 'SFTP reuses the authenticated terminal connection');
-    console.log('Packaged built-in SSH: password login, trusted pane and Filer file/folder drops, same-connection SFTP and exclusive creation passed.');
+
+    // Remote Filer picker upload → picker download → mid-flight cancel.
+    await waitFor('Filer released after upload', () => evaluate(`!${byId('rf-upload')}.disabled`));
+    await click('#rf-upload');
+    await waitFor('picker upload completes', hasTransfer(/^Uploaded picker-upload\.bin/));
+    assert.deepEqual(fixture.files.get(`${REMOTE_INBOX}/picker-upload.bin`), payload);
+    const dlButton = (name) => `(() => [...document.querySelectorAll('#filer-body .filer-entry')].find(e =>
+      e.querySelector('.filer-file')?.textContent.startsWith(${JSON.stringify(`${name} (`)}))?.querySelector('button:not(:disabled)'))()`;
+    await waitFor('Filer refreshes after picker upload', () => evaluate(`Boolean(${dlButton('picker-upload.bin')})`));
+    await evaluate(`${dlButton('picker-upload.bin')}.click()`);
+    await waitFor('picker download completes', hasTransfer(/^Downloaded picker-upload\.bin/));
+    assert.deepEqual(await readFile(path.join(received, 'picker-upload.bin')), payload);
+    await waitFor('Filer released after download', () => evaluate(`!${byId('filer-refresh')}.disabled`));
+    fixture.files.set(`${REMOTE_INBOX}/cancel-download.bin`, payload);
+    await click('#filer-refresh');
+    await waitFor('cancel fixture is visible', () => evaluate(`Boolean(${dlButton('cancel-download.bin')})`));
+    await evaluate(`${dlButton('cancel-download.bin')}.click()`);
+    await waitFor('SFTP READ pending after confirmed progress', () => fixture.readGate.reached);
+    await waitFor('active transfer row', () => evaluate("Boolean(document.querySelector('#transfer-jobs .transfer-job[data-phase=running] button:not([hidden])'))"));
+    await waitFor('confirmed progress row', () => evaluate("document.querySelector('#transfer-jobs .transfer-job[data-phase=running] progress')?.value > 0"));
+    assert.equal(await evaluate(`(async () => {
+      try { await window.harbor.sftpUpload(); return false; }
+      catch (error) { return error.message.includes('An SFTP transfer is already in progress'); }
+    })()`), true);
+    await capture('transfer-active');
+    await click('#transfer-hide');
+    assert.equal(await evaluate(`${byId('transfer-dock')}.hidden`), true);
+    await evaluate(`(() => {
+      [...document.querySelectorAll('.menu-label')].find(b => b.textContent === 'View').click();
+      [...document.querySelectorAll('.menu-item.open .menu-drop button')].find(b => b.textContent === 'Transfer').click();
+    })()`);
+    assert.equal(await evaluate(`${byId('transfer-dock')}.hidden`), false);
+    await click('#transfer-jobs .transfer-job[data-phase=running] button');
+    await waitFor('SFTP download canceled', hasTransfer(/^Download canceled/));
+    await assert.rejects(stat(path.join(received, 'cancel-download.bin')), { code: 'ENOENT' });
+    assert.equal(await evaluate(`${byId('filer-crumbs')}.textContent`), REMOTE_INBOX);
+    assert.equal(fixture.authentications, 1);
+    await capture('transfer-history');
+    await click('#transfer-clear');
+    assert.equal(await evaluate(`${byId('transfer-jobs')}.childElementCount`), 0);
+    await click('#transfer-hide');
+    console.log('Packaged built-in SSH and SFTP: password login, file/folder drops, exclusive creation, picker upload/download, dock history and cancellation passed on one SSH connection.');
 
     const rzIndex = fixture.peerRuns.length;
     assert.equal(await write('rz\r'), true);
@@ -302,7 +368,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     assert.equal(fixture.authentications, 1);
     console.log('Packaged automatic ZMODEM: real rz and sz, multi-file byte equality, cancellation, >64 MiB staged resume and resumed SSH shell passed.');
   } catch (err) {
-    console.error('Transfer status:', await text('drop-upload-text').catch(() => ''), await text('zmodem-auto-text').catch(() => ''));
+    console.error('Transfer status:', await evaluate("document.querySelector('#transfer-jobs .transfer-summary')?.textContent ?? ''").catch(() => ''), await text('zmodem-auto-text').catch(() => ''));
     console.error('lrzsz peers:', fixture.peerRuns);
     throw err;
   } finally {
