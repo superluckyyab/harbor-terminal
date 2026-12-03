@@ -14,7 +14,7 @@ const downloadNames = ['from-sz.bin', 'from-sz.txt'];
 const resumeName = 'resume-large.bin';
 const RESUME_SIZE = 65 * 1024 * 1024 + 257;
 const pane = '.terminal-host[data-file-drop="pane"]';
-const filer = '#filer-body[data-file-drop="filer"]';
+const filer = '#filer-box[data-file-drop="filer"]';
 
 async function sha256File(p) {
   const hash = createHash('sha256');
@@ -36,7 +36,8 @@ async function installFixtureDialogs(inspector, { fingerprint, localDir, port, p
       ws.addEventListener('error', () => { clearTimeout(timer); reject(new Error('Inspector open failed')); }, { once: true });
     });
     const expression = `(() => {
-      const {dialog} = process.mainModule.require('electron');
+      const {BrowserWindow, dialog} = process.mainModule.require('electron');
+      BrowserWindow.getAllWindows()[0].setSize(1024, 650);
       const expected = ${JSON.stringify({ fingerprint, localDir, port, pickerPath, savePaths })};
       const message = dialog.showMessageBox;
       const open = dialog.showOpenDialog;
@@ -137,9 +138,12 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     const at = await evaluate(`(() => {
       const el = document.querySelector(${JSON.stringify(selector)});
       if (!el) return null;
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
       const r = el.getBoundingClientRect();
       if (r.width < 1 || r.height < 1) return null;
-      return {x:Math.round(r.x + r.width / 2), y:Math.round(r.y + r.height / 2)};
+      const x = Math.round(r.x + r.width / 2);
+      const y = Math.round(r.y + r.height / 2);
+      return el.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
     })()`);
     assert.ok(at, `Visible control not found: ${selector}`);
     return at;
@@ -222,7 +226,9 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     assert.deepEqual(fixture.files.get(`${REMOTE_INBOX}/filer-upload.bin`), ascii);
     assert.equal(fixture.files.has(`${REMOTE_HOME}/filer-upload.bin`), false);
     await waitFor('Remote Filer refresh after native drop', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(filer)}) && [...document.querySelectorAll('#filer-body .filer-file')].some(e => e.textContent.startsWith('filer-upload.bin (')))`));
-    // Folder drop into the pinned filer directory as well.
+    // Folder drop into the pinned filer directory as well. The list must
+    // not overflow into Shell — a real hit-test on a visible file row.
+    await point('#filer-body .filer-file');
     await drop(filer, [dropTree]);
     await waitFor('Remote Filer folder drop completes', hasTransfer(/^Uploaded 2\/2.*\/inbox/));
     assert.equal(fixture.directories.has(`${REMOTE_INBOX}/drop-dir/sub`), true);

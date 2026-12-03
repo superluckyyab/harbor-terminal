@@ -49,6 +49,7 @@ const explorerFilter = $('explorer-filter');
 const sessionList = $('session-list');
 const sessionFilter = $('session-filter');
 const filerBody = $('filer-body');
+const filerBox = $('filer-box');
 const filerCrumbs = $('filer-crumbs');
 const filerUp = $('filer-up');
 const filerRefresh = $('filer-refresh');
@@ -838,9 +839,10 @@ function markDockEmpty(body) {
 function rebuildFiler() {
   filerBody.innerHTML = '';
   filerBody.classList.remove('dock-empty');
-  delete filerBody.dataset.fileDrop;
-  delete filerBody.dataset.dropSession;
-  filerBody.removeAttribute('title');
+  // The Filer panel is a drop surface only while a usable Remote browser is connected.
+  delete filerBox.dataset.fileDrop;
+  delete filerBox.dataset.dropSession;
+  filerBox.removeAttribute('title');
   filerToolbar();
   if (filerMode === 'remote') {
     renderRemoteFiler();
@@ -3494,16 +3496,16 @@ function renderRemoteFiler() {
   $('rf-disconnect').disabled = false; // disconnect always allowed
   $('rf-upload').disabled = busy;
 
-  // The filer body is a drop surface only while a usable Remote browser is
+  // The Filer panel is a drop surface only while a usable Remote browser is
   // connected; any other state clears the pin.
   if (conn && !busy) {
-    filerBody.dataset.fileDrop = 'filer';
-    filerBody.dataset.dropSession = rf.sessionId;
-    filerBody.title = 'Drop files or folders to upload via SFTP';
+    filerBox.dataset.fileDrop = 'filer';
+    filerBox.dataset.dropSession = rf.sessionId;
+    filerBox.title = 'Drop files or folders to upload via SFTP';
   } else {
-    delete filerBody.dataset.fileDrop;
-    delete filerBody.dataset.dropSession;
-    filerBody.removeAttribute('title');
+    delete filerBox.dataset.fileDrop;
+    delete filerBox.dataset.dropSession;
+    filerBox.removeAttribute('title');
   }
 
   if (!rf) {
@@ -4497,8 +4499,8 @@ const screenLockUI = initScreenLockUI({
         delete rec.termHost.dataset.dropSession;
       }
     }
-    delete filerBody.dataset.fileDrop;
-    delete filerBody.dataset.dropSession;
+    delete filerBox.dataset.fileDrop;
+    delete filerBox.dataset.dropSession;
     updateSenderTarget();
   },
   onUnlocked: () => {

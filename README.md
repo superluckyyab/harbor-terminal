@@ -265,8 +265,8 @@ both platforms on a development branch and upload Actions artifacts without
 creating a tag or GitHub Release.
 
 To publish a preview, commit the prerelease version in `package.json` and
-`package-lock.json`, then push its tag (for example, `git tag v0.6.0-dev.4`
-and `git push origin v0.6.0-dev.4`). The workflow stages each platform ZIP
+`package-lock.json`, then push its tag (for example, `git tag v0.6.0-dev.5`
+and `git push origin v0.6.0-dev.5`). The workflow stages each platform ZIP
 in a draft Release, so previews do not use Actions artifact storage. Only
 a successful two-platform build publishes the prerelease.
 

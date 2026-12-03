@@ -24,9 +24,10 @@ cyan header marker, per-job direction and metadata, and a blue progress
 track. Frame 16 at x=188 paints #028cf9 to #007bdc in rows 1108–1125; this
 is a published historical frame, not a 2.7.0 capture at a verified display
 scale. Native pickers, font rasterization, and other child windows have not
-been pixel-matched. The
-current macOS session could not capture live WindTerm window pixels, so
-the public frames are a visual reference, not whole-window acceptance.
+been pixel-matched. The Remote Filer scrolls inside its own pane when
+Transfer reduces available height. The current macOS session could not
+capture live WindTerm window pixels, so the public frames are a visual
+reference, not whole-window acceptance.
 
 ## New Session dialog
 

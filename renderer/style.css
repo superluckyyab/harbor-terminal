@@ -366,6 +366,16 @@ body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
 .filer-entry.selected { background: var(--sel-bg); }
 .filer-entry.selected .filer-file { color: var(--sel-text); }
 
+/* Keep Remote Filer controls and file rows inside their pane when the
+   Transfer dock reduces the workbench height. Use one scroll surface. */
+.dock-left:has(#filer-remote-bar:not([hidden])) > .pane-box:first-child { flex: 1 1 0; }
+#filer-box:has(#filer-remote-bar:not([hidden])) {
+  flex: 2 1 0; overflow: auto; scrollbar-width: thin;
+  scrollbar-color: var(--border) var(--chrome);
+}
+#filer-box:has(#filer-remote-bar:not([hidden])) > :not([hidden]):not(#filer-body) { flex-shrink: 0; }
+#filer-box:has(#filer-remote-bar:not([hidden])) > #filer-body { flex: 1 0 auto; overflow: visible; }
+
 /* tab accent color indicator (finite palette, theme-aware) */
 .tab-item[data-tabcolor] .tab {
   border-left: 3px solid var(--tc);
