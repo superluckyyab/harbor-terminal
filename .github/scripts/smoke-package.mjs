@@ -95,6 +95,8 @@ const capture = typeof captureDir === 'string' && path.isAbsolute(captureDir)
   : async () => {};
 
 try {
+  // Windows CI cold starts can spend tens of seconds in Defender/first-run
+  // scanning before Chromium exposes the page; keep the bound explicit.
   const port = await waitFor('loopback CDP port', async () => {
     try {
       const contents = await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8');
@@ -104,7 +106,7 @@ try {
       if (err.code !== 'ENOENT') throw err;
       return null;
     }
-  });
+  }, 60000);
   const url = await waitFor('packaged index.html', async () => {
     let pages;
     try {
@@ -117,7 +119,7 @@ try {
     const endpoint = new URL(page.webSocketDebuggerUrl);
     assert.equal(endpoint.origin, `ws://127.0.0.1:${port}`);
     return endpoint;
-  });
+  }, 60000);
 
   ws = new WebSocket(url);
   ws.addEventListener('message', ({ data }) => {
