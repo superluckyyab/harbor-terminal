@@ -20,6 +20,12 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
       return el.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
     })()`);
   }
+  async function trustedClick(selector) {
+    const at = await point(selector);
+    assert.ok(at, `${selector} hit-testable`);
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+  }
   async function drag(selector, dx, dy) {
     const at = await point(selector);
     assert.ok(at, `grip ${selector} hit-testable`);
@@ -134,8 +140,9 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
   await evaluate(chooseBottomShell);
   await evaluate(`[...document.querySelectorAll('#qb-buttons .qb-cmd')].find(b => b.textContent.includes('Fixture command')).click()`);
   await waitFor('send review prompt', () => evaluate(`Boolean(document.getElementById('prompt-dialog').open)`));
-  await evaluate(`${byId('prompt-cancel')}.click()`); // canceled once — nothing sent
+  await trustedClick('#prompt-cancel'); // canceled once — nothing sent
   await waitFor('prompt closed', () => evaluate(`!document.getElementById('prompt-dialog').open`));
+  await sleep(120); // let the native close event/listener teardown finish before reusing the modal
   assert.equal(await evaluate(
     `[...document.querySelectorAll('#bottom-area .xterm-rows > div')]
       .some(row => row.textContent.trim() === '__harbor_quick_ok__')`),
@@ -143,7 +150,7 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
   await evaluate(chooseBottomShell);
   await evaluate(`[...document.querySelectorAll('#qb-buttons .qb-cmd')].find(b => b.textContent.includes('Fixture command')).click()`);
   await waitFor('send review prompt 2', () => evaluate(`Boolean(document.getElementById('prompt-dialog').open)`));
-  await evaluate(`${byId('prompt-ok')}.click()`);
+  await trustedClick('#prompt-ok');
   await waitFor('send review prompt 2 closed', () => evaluate(`!document.getElementById('prompt-dialog').open`));
   try {
     await waitFor('quick output in bottom shell', () => evaluate(
@@ -152,7 +159,7 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
   } catch (err) {
     const diag = await evaluate(`JSON.stringify({
       target: document.getElementById('qb-target').textContent,
-      status: document.getElementById('status-text')?.textContent || '',
+      status: document.getElementById('status')?.textContent || '',
       promptOpen: Boolean(document.getElementById('prompt-dialog').open),
       bottom: [...document.querySelectorAll('#bottom-area .xterm-rows > div')].map(r => r.textContent).slice(-8),
       center: [...document.querySelectorAll('#terminal-area .xterm-rows > div')].map(r => r.textContent).slice(-8),
