@@ -45,7 +45,9 @@ export async function smokeOnekeys({ cdp, evaluate, waitFor, capture, fixture, p
   await evaluate(`${byId('okm-password-toggle')}.click()`);
   assert.equal(await evaluate(`${byId('okm-password')}.type`), 'password');
   await evaluate(`${byId('okm-password')}.value = ${JSON.stringify(FIXTURE_PASSWORD)}; ${byId('okm-password')}.dispatchEvent(new Event('input'))`);
+  assert.equal(await evaluate(`${byId('okm-ok')}.disabled`), false, 'OK enabled before save');
   await evaluate(`${byId('okm-ok')}.click()`);
+  assert.equal(await evaluate(`${byId('okm-cancel')}.disabled`), true, 'save click entered the saving state');
   await waitFor('manager closed after save', async () => {
     // Surface a refused save as the actionable error instead of a timeout.
     const err = await evaluate(`document.getElementById('okm-error').textContent`);

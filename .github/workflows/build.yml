@@ -156,6 +156,7 @@ jobs:
         if: runner.os == 'macOS'
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
+          HARBOR_DEBUG_SAFE_STORAGE: '1'
         run: |
           set -euo pipefail
           archive="dist/Harbor-Terminal-$VERSION-macos-arm64.zip"
