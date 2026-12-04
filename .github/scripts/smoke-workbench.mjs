@@ -127,8 +127,11 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
   await waitFor('manager closed', () => evaluate(`!document.getElementById('qb-manager').open`));
   await waitFor('command button on the bar', () => evaluate(
     `[...document.querySelectorAll('#qb-buttons .qb-cmd')].some(b => b.textContent.includes('Fixture command'))`));
-  // Focus the bottom shell and send: literal-enter needs the review prompt.
-  await evaluate(`document.querySelector('#bottom-area .xterm textarea')?.focus()`);
+  // Select the bottom shell through its real tab handler: focus() alone can
+  // be a no-op if the textarea was already focused while the Sender target
+  // changed underneath it. literal-enter needs the review prompt.
+  const chooseBottomShell = `document.querySelector('#bottom-tabs .tab')?.click()`;
+  await evaluate(chooseBottomShell);
   await evaluate(`[...document.querySelectorAll('#qb-buttons .qb-cmd')].find(b => b.textContent.includes('Fixture command')).click()`);
   await waitFor('send review prompt', () => evaluate(`Boolean(document.getElementById('prompt-dialog').open)`));
   await evaluate(`${byId('prompt-cancel')}.click()`); // canceled once — nothing sent
@@ -137,12 +140,25 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
     `[...document.querySelectorAll('#bottom-area .xterm-rows > div')]
       .some(row => row.textContent.trim() === '__harbor_quick_ok__')`),
     false, 'canceled review sends nothing');
+  await evaluate(chooseBottomShell);
   await evaluate(`[...document.querySelectorAll('#qb-buttons .qb-cmd')].find(b => b.textContent.includes('Fixture command')).click()`);
   await waitFor('send review prompt 2', () => evaluate(`Boolean(document.getElementById('prompt-dialog').open)`));
   await evaluate(`${byId('prompt-ok')}.click()`);
-  await waitFor('quick output in bottom shell', () => evaluate(
-    `[...document.querySelectorAll('#bottom-area .xterm-rows > div')]
-      .some(row => row.textContent.trim() === '__harbor_quick_ok__')`));
+  await waitFor('send review prompt 2 closed', () => evaluate(`!document.getElementById('prompt-dialog').open`));
+  try {
+    await waitFor('quick output in bottom shell', () => evaluate(
+      `[...document.querySelectorAll('#bottom-area .xterm-rows > div')]
+        .some(row => row.textContent.trim() === '__harbor_quick_ok__')`), 40000);
+  } catch (err) {
+    const diag = await evaluate(`JSON.stringify({
+      target: document.getElementById('qb-target').textContent,
+      status: document.getElementById('status-text')?.textContent || '',
+      promptOpen: Boolean(document.getElementById('prompt-dialog').open),
+      bottom: [...document.querySelectorAll('#bottom-area .xterm-rows > div')].map(r => r.textContent).slice(-8),
+      center: [...document.querySelectorAll('#terminal-area .xterm-rows > div')].map(r => r.textContent).slice(-8),
+    })`);
+    throw new Error(`${err.message}; quick-bar diagnostic ${diag}`);
+  }
   assert.equal(await evaluate(
     `[...document.querySelectorAll('#terminal-area .xterm-rows > div')]
       .some(row => row.textContent.trim() === '__harbor_quick_ok__')`),
