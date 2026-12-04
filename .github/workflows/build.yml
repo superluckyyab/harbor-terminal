@@ -188,7 +188,7 @@ jobs:
           # random key is disposable too; encryption/decryption itself is real.
           safe_storage_key="$(openssl rand -base64 16 | tr -d '\r\n')"
           security add-generic-password \
-            -a 'harbor-terminal' -s 'harbor-terminal Safe Storage' \
+            -a 'harbor-terminal Key' -s 'harbor-terminal Safe Storage' \
             -w "$safe_storage_key" -A "$smoke_keychain"
           cdhash="$(codesign -d --verbose=4 "$executable" 2>&1 | awk -F= '/^CDHash=/{print $2; exit}')"
           if ! [[ "$cdhash" =~ ^[0-9a-f]{40}$ ]]; then
@@ -196,7 +196,7 @@ jobs:
             exit 1
           fi
           security set-generic-password-partition-list \
-            -a 'harbor-terminal' -s 'harbor-terminal Safe Storage' \
+            -a 'harbor-terminal Key' -s 'harbor-terminal Safe Storage' \
             -S "apple-tool:,apple:,cdhash:$cdhash" \
             -k "$smoke_keychain_password" "$smoke_keychain"
           node .github/scripts/smoke-package.mjs "$executable"
