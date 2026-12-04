@@ -182,6 +182,23 @@ jobs:
           security list-keychains -d user -s "$smoke_keychain"
           security default-keychain -d user -s "$smoke_keychain"
           security unlock-keychain -p "$smoke_keychain_password" "$smoke_keychain"
+          # Pre-create Electron's OSCrypt key item in this disposable keychain.
+          # Otherwise the ad-hoc build's first Keychain access opens a GUI
+          # authorization dialog that a headless CI runner cannot answer. The
+          # random key is disposable too; encryption/decryption itself is real.
+          safe_storage_key="$(openssl rand -base64 16 | tr -d '\r\n')"
+          security add-generic-password \
+            -a 'harbor-terminal' -s 'harbor-terminal Safe Storage' \
+            -w "$safe_storage_key" -A "$smoke_keychain"
+          cdhash="$(codesign -d --verbose=4 "$executable" 2>&1 | awk -F= '/^CDHash=/{print $2; exit}')"
+          if ! [[ "$cdhash" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Could not determine the smoke executable CDHash." >&2
+            exit 1
+          fi
+          security set-generic-password-partition-list \
+            -a 'harbor-terminal' -s 'harbor-terminal Safe Storage' \
+            -S "apple-tool:,apple:,cdhash:$cdhash" \
+            -k "$smoke_keychain_password" "$smoke_keychain"
           node .github/scripts/smoke-package.mjs "$executable"
           shasum -a 256 "$archive"
       - name: Smoke-test extracted Windows ZIP
