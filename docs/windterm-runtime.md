@@ -106,14 +106,22 @@ reference still differ; no pixel-equality claim is made.
 ## OneKeys (Tool > OneKeys…)
 
 - **SSH OneKey**: optional preset username (overrides the manual User field
-  when nonempty) and an optional identity *file path* chosen via a native
-  picker — validated as a literal absolute path (`-i` + `IdentitiesOnly=yes`)
-  and inherited by that tab's SFTP browser and SCP transfers. Key contents
-  are never read, stored, or wrapped by Harbor; authentication remains with
-  system OpenSSH/agent prompts. The Manager's Public Key area is a single
-  current-OS row showing the chosen path with Choose/Clear — there is no
-  per-OS key list, no keyboard-interactive table, no Master Password/lock,
-  no autofill, and no password automation; those are out of scope, not hidden.
+  when nonempty) and an optional identity *file path* per client OS
+  (Linux/macOS/Windows rows) chosen via a native picker — validated as a
+  literal absolute path (`-i` + `IdentitiesOnly=yes`) and inherited by that
+  tab's SFTP browser and SCP transfers. Key bytes are never persisted;
+  the built-in client reads the selected key only to authenticate. With
+  the built-in SSH client a preset can
+  also hold a saved password (a switch plus a masked field; the eye reveals
+  the stored value only on a user gesture) and a Keyboard Interactive
+  challenge/response table — responses are encrypted by the OS credential
+  store (safeStorage) in `onekeys.v1.json` and auto-answered on exact
+  prompt-text matches, with fallback to the interactive prompt when a
+  preset misses or the server repeats a challenge. The Manager opens
+  read-only; clicking the lock enables editing, and everything stays
+  draft-only until OK. System OpenSSH sessions get only the username and
+  identity path — no password autofill, no Master Password, no Expect
+  scripting.
 - **Account OneKey**: for tcp/telnet/serial only — a sequential list of
   literal (case-sensitive, non-regex) prompt patterns. On connect, a nested
   dialog collects the replies once; a bounded matcher fires each reply when
@@ -128,16 +136,33 @@ reference still differ; no pixel-equality claim is made.
   host/port/device/jump in New Session drops an auto-applied binding so it
   cannot follow the endpoint. The New
   Session dropdown selects for the next connection only.
-- Storage: `harbor.onekeys.v1` in localStorage — sanitized whitelist on
-  load, ≤40 entries, names ≤64, ≤8 rules/entry, 64 KiB serialized bound,
-  with no reply or key material fields.
-- At a 1180×760 Harbor viewport, the 704×657 Manager and 640×636 New
-  Session match macOS Accessibility measurements for the sampled controls
-  to within 1 px. At 640×400 both dialogs fit with inner scrolling. Dark
+- Storage: `userData/onekeys.v1.json` — one atomic file written via a
+  0o600 temp + rename, combining sanitized metadata (≤40 entries, names
+  ≤64, ≤8 rules/entry, 64 KiB serialized bound) with safeStorage-encrypted
+  password/response rows keyed by entry id, so a failed save can never
+  commit mismatched metadata. Revision/ownership checks run before and
+  after every crypto call (nonblocking `safeStorage` async API — on an
+  unsigned macOS build the first save can surface a system Keychain
+  authorization prompt, which is conditional OS consent, not app UI); the
+  legacy `harbor.onekeys.v1` localStorage
+  copy is dropped on the first successful save. No reply, key, or
+  plaintext credential material is ever persisted.
+- At a 1180×760 Harbor viewport the 704×657 Manager and 640×636 New
+  Session were shaped against macOS Accessibility measurements of the
+  sampled regions (dialog, tables, field rows) — rendered at a different
+  scale, no pixel-equality claim. At 640×400 both dialogs fit with inner
+  scrolling. Dark
   palette samples were taken from older public references, including the
   [official SSH OneKey demo](https://kingtoolbox.github.io/2023/06/07/onekey_ssh_onekey/);
   Screen Recording was unavailable for WindTerm, so this does not
   establish pixel equality.
+- Dock edges: thin separators resize the Explorer/Filer (left), Session/
+  Outline (right) and Shell/Sender (bottom) docks — pointer drag, keyboard
+  ±8px / Home / End, Enter or double-click reset, persisted pixel sizes;
+  the center keeps a 112px reserve (158px while the ZMODEM bar is up).
+  Font zoom follows the installed WindTerm keymap: Cmd/Ctrl +/-/0 (mac
+  also accepts Ctrl); a single 6–32px size applies to every pane and is
+  persisted — not measured against any live WindTerm build.
 - Quick Commands / Sync Input shapes follow older public WindTerm frames
   (quickbar_commands-2.png, sync_input_join_channels-2.png): group list +
   right-hand editor, per-pane channel banner. Scope differences are

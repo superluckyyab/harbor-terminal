@@ -55,6 +55,11 @@ contextBridge.exposeInMainWorld('harbor', {
   onLogState: (id, cb) => subscribe('session:logstate', id, cb),
   listSerialPorts: () => ipcRenderer.invoke('serial:list'),
   chooseIdentity: () => ipcRenderer.invoke('onekey:choose-identity'),
+  readOneKeys: () => ipcRenderer.invoke('onekey:read'),
+  saveOneKeys: (revision, store, edits) => ipcRenderer.invoke('onekey:save', revision, store, edits),
+  revealOneKeyPassword: (revision, id) => navigator.userActivation.isActive
+    ? ipcRenderer.invoke('onekey:reveal', revision, id)
+    : Promise.reject(new Error('Password reveal requires a user gesture')),
   filerChoose: () => ipcRenderer.invoke('filer:choose'),
   filerNavigate: (action, name) => ipcRenderer.invoke('filer:navigate', action, name),
   filerMutate: (action, name, newName) => ipcRenderer.invoke('filer:mutate', action, name, newName),

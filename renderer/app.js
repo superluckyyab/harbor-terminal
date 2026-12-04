@@ -1,8 +1,8 @@
 import { buildWorkspace, parseWorkspace, WORKSPACE_STORAGE_KEY } from './workspace.mjs';
 import { cleanLabel, cleanGroup, cleanDescription, metaLabel, metaGroup, metaDescription } from './session-metadata.mjs';
 import { THEMES, DEFAULT_THEME, THEME_STORAGE_KEY, resolveThemeKey } from './themes.mjs';
-import { loadOneKeys, entryKindFor, entryCompatible, bindingFingerprint, findBinding, createMatcher, ARM_TIMEOUT_MS, SCAN_BOUND } from './onekeys.mjs';
-import { initOneKeysUI, openManager, wireManagerControls, askAccountResponses } from './onekeys-ui.mjs';
+import { entryKindFor, entryCompatible, bindingFingerprint, findBinding, identityFor, createMatcher, ARM_TIMEOUT_MS, SCAN_BOUND } from './onekeys.mjs';
+import { initOneKeysUI, openManager, wireManagerControls, askAccountResponses, closeManager, refreshOneKeys, getOneKeys } from './onekeys-ui.mjs';
 import terminalSettings from '../terminal-settings.cjs';
 import { createQuickBar } from './quickbar-ui.mjs';
 import { planSend, runSend, preparePaste, bracketWrap,
@@ -12,6 +12,7 @@ import { createSendTrigger, validateTriggerPattern, TRIGGER_REPLY_MAX } from './
 import { initScreenLockUI } from './screen-lock-ui.mjs';
 import { initSshAuth } from './ssh-auth-ui.mjs';
 import { attachShellOutline } from './shell-outline.mjs';
+import { installDockResizers, fontShortcut, normalizeFontSize, DEFAULT_FONT_SIZE, TERMINAL_FONT_KEY } from './workbench.mjs';
 import { createTransferDock } from './transfer-dock.mjs';
 import { MOUSE_PREFS_KEY, MOUSE_PREFS, parseMousePrefs } from './terminal-mouse.mjs';
 'use strict';
@@ -94,6 +95,22 @@ const PROFILE_FIELDS_BY_PROTOCOL = {
   tmux: ['tmuxName','tmuxAction','terminalType','encoding','system'],
 };
 let quickBar = null; // assigned at init; read by sender/quickbar hooks
+let dockResizers = null; // dock-edge grips; cancel() discards a live drag
+// One terminal font size for every pane (existing + new), persisted.
+let terminalFontSize = (() => {
+  try { return normalizeFontSize(localStorage.getItem(TERMINAL_FONT_KEY)); }
+  catch { return DEFAULT_FONT_SIZE; }
+})();
+function setTerminalFontSize(size) {
+  const next = normalizeFontSize(size, terminalFontSize);
+  if (next === terminalFontSize) return;
+  terminalFontSize = next;
+  try { localStorage.setItem(TERMINAL_FONT_KEY, String(next)); } catch { /* private mode */ }
+  for (const t of [...centerTabs.values(), ...bottomTabs.values()]) {
+    if (!t.disposed) t.term.options.fontSize = next;
+  }
+  layoutPanes();
+}
 const PASTE_CLIP_MAX = 24 * 1024;
 const OPACITY_CHOICES = [100, 95, 90, 80, 70, 60, 50];
 let currentOpacity = 100;
@@ -238,7 +255,7 @@ function refreshOneKeySelect() {
   none.textContent = '(none)';
   sel.appendChild(none);
   if (kind) {
-    for (const e of loadOneKeys().entries) {
+    for (const e of getOneKeys().entries) {
       if (e.kind !== kind) continue;
       const opt = document.createElement('option');
       opt.value = e.id;
@@ -248,6 +265,9 @@ function refreshOneKeySelect() {
   }
   sel.value = prev;
   if (sel.selectedIndex < 0) sel.value = '';
+  sel.title = kind === 'ssh'
+    ? 'An SSH OneKey can auto-answer password and keyboard-interactive prompts for the built-in SSH client only.'
+    : '';
 }
 
 // A OneKey selection applied automatically from a stored binding is tracked
@@ -256,6 +276,15 @@ function refreshOneKeySelect() {
 let autoBoundId = null;
 let loadedProfileName = '';
 let manualOneKey = false;
+// Endpoint tuple captured when an SSH OneKey (bound or manual) is applied —
+// any endpoint change must detach the preset before it can carry credentials.
+let sshOneKeyTarget = null;
+function sshOneKeyEndpoint() {
+  return JSON.stringify([hostInput.value.trim(), portInput.value.trim(),
+    userInput.value.trim(), $('jump-host').value.trim(),
+    $('jump-port').value.trim(), $('jump-user').value.trim(),
+    $('ssh-client').value]);
+}
 
 function currentFingerprint(profileName) {
   return bindingFingerprint(profileName || '', protocolEl.value, {
@@ -271,20 +300,32 @@ function applyBoundOneKey(profileName) {
   loadedProfileName = profileName || '';
   manualOneKey = false;
   const fp = loadedProfileName ? currentFingerprint(loadedProfileName) : null;
-  const bound = fp ? findBinding(loadOneKeys(), fp) : null;
+  const bound = fp ? findBinding(getOneKeys(), fp) : null;
   autoBoundId = bound;
   $('f-onekey').value = bound || '';
+  sshOneKeyTarget = $('f-onekey').value ? sshOneKeyEndpoint() : null;
 }
 
 // Endpoint edits (host/port/device/jump/protocol) detach an automatically
 // applied binding — a bound reply must never leak to a different endpoint.
 // A manually picked preset is untouched.
 function syncAutoBinding() {
+  // SSH presets may carry saved credentials — an endpoint change detaches
+  // even a manual selection rather than let it follow a different host.
+  if (protocolEl.value === 'ssh' && $('f-onekey').value
+      && sshOneKeyTarget !== sshOneKeyEndpoint()) {
+    $('f-onekey').value = '';
+    autoBoundId = null;
+    sshOneKeyTarget = null;
+    manualOneKey = true;
+    return;
+  }
   if (autoBoundId === null) return;
   const fp = currentFingerprint(loadedProfileName);
-  const bound = fp ? findBinding(loadOneKeys(), fp) : null;
+  const bound = fp ? findBinding(getOneKeys(), fp) : null;
   if (bound !== autoBoundId) {
     autoBoundId = null;
+    sshOneKeyTarget = null;
     $('f-onekey').value = '';
   }
 }
@@ -424,6 +465,7 @@ function setProtocol(v) {
   const val = PROTOCOLS.has(v) ? v : 'local';
   if (protocolEl.value !== val) {
     autoBoundId = null;
+    sshOneKeyTarget = null;
     manualOneKey = false;
     unsupportedEncodingChoice = null;
     $('f-onekey').value = '';
@@ -463,10 +505,11 @@ for (const r of document.querySelectorAll('#connect-form input[name="proto"]')) 
 // Endpoint edits detach an automatically applied OneKey binding (manual
 // picks are untouched); re-checked again at submit inside buildRequest.
 for (const el2 of [hostInput, portInput, deviceEl, userInput,
-                   $('jump-host'), $('jump-port'), $('tmux-name')]) {
+                   $('jump-host'), $('jump-port'), $('jump-user'), $('tmux-name')]) {
   el2.addEventListener('input', syncAutoBinding);
   el2.addEventListener('change', syncAutoBinding);
 }
+$('ssh-client').addEventListener('change', syncAutoBinding);
 // Switching the SSH client changes which encodings the transport can
 // transcode; flag a now-unsupported saved choice instead of silently
 // switching it (buildRequest refuses it inline).
@@ -487,6 +530,7 @@ $('ssh-client').addEventListener('change', () => {
 $('f-onekey').addEventListener('change', () => {
   autoBoundId = null;
   manualOneKey = true;
+  sshOneKeyTarget = $('f-onekey').value ? sshOneKeyEndpoint() : null;
 });
 
 // ---------- tunnels dialog ----------
@@ -647,7 +691,7 @@ function buildRequest() {
   // entries only; an unknown/stale id is ignored, never a string).
   const okId = $('f-onekey').value;
   const onekey = okId
-    ? loadOneKeys().entries.find((e) => e.id === okId && entryCompatible(e, proto)) || null
+    ? getOneKeys().entries.find((e) => e.id === okId && entryCompatible(e, proto)) || null
     : null;
   const accountEntry = onekey && onekey.kind === 'account' ? onekey : null;
   const terminalType = $('f-term').value;
@@ -703,9 +747,13 @@ function buildRequest() {
   if (proto === 'ssh') request.sshClient = $('ssh-client').value;
   if (proto === 'ssh' && onekey) {
     // SSH OneKey preset: a nonempty preset username overrides the visible
-    // manual field; the identity file is a path only (validated by main).
+    // manual field; identity files are per-OS *paths* (validated by main).
+    // The preset id rides along only for the built-in client — saved
+    // credentials never enter the request DTO.
     if (onekey.user) request.user = onekey.user;
-    if (onekey.identityFile) request.identityFile = onekey.identityFile;
+    const identity = identityFor(onekey, window.harbor.isMac ? 'macos' : 'windows');
+    if (identity) request.identityFile = identity;
+    if (request.sshClient === 'builtin') request.oneKeyId = onekey.id;
   }
   const portText = portInput.value.trim();
   if (!portText && proto === 'tcp') return { error: 'Enter a port.' };
@@ -1186,6 +1234,14 @@ function activeTarget() {
   return senderTargetRecord();
 }
 
+// Quick Bar sends only to a live, visible, writable sender target — never
+// to a locked screen, a read-only pane, or a tab scrolled out of view.
+function quickCommandTarget() {
+  if (document.body.classList.contains('screen-is-locked')) return null;
+  const t = senderTargetRecord();
+  return t && !t.readOnly && t.termHost.getClientRects().length > 0 ? t : null;
+}
+
 function layoutPanes() {
   for (const [tid, t] of centerTabs) {
     const isActive = tid === activeId;
@@ -1218,6 +1274,7 @@ function layoutPanes() {
       });
     }
   }
+  quickBar?.updateTarget(); // after bottom .active classes settle
   refreshDropTargets();
 }
 
@@ -1362,7 +1419,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
 
   const term = new Terminal({
     fontFamily: 'Menlo, Consolas, "SF Mono", monospace',
-    fontSize: 9,
+    fontSize: terminalFontSize,
     lineHeight: 1.45, // ~13px cell at 9px font
     cursorBlink: true,
     theme: THEMES[currentTheme].term,
@@ -2411,7 +2468,7 @@ $('sync-dialog').addEventListener('keydown', (e) => {
 // confirm, or null on cancel/close/Escape.
 // Native <dialog> — showModal() blocks all background clicks and keeps
 // focus inside the modal, so a keyboard shortcut cannot reach the workbench.
-function promptDialog({ title, note = '', input = false, choices = null, prefill = '', okLabel = 'OK' }) {
+function promptDialog({ title, note = '', input = false, choices = null, prefill = '', okLabel = 'OK', maxLength = 64, secret = false }) {
   return new Promise((resolve) => {
     const dlg = $('prompt-dialog');
     $('prompt-title').textContent = title;
@@ -2421,6 +2478,8 @@ function promptDialog({ title, note = '', input = false, choices = null, prefill
     const sel = $('prompt-select');
     inp.hidden = !input || !!choices;
     sel.hidden = !choices;
+    inp.maxLength = maxLength;
+    inp.type = secret ? 'password' : 'text';
     inp.value = prefill;
     if (choices) {
       sel.innerHTML = '';
@@ -2444,7 +2503,12 @@ function promptDialog({ title, note = '', input = false, choices = null, prefill
       sel.removeEventListener('keydown', onKey);
       dlg.removeEventListener('close', onClose);
     };
-    const onClose = () => { cleanup(); resolve(result); };
+    const onClose = () => {
+      cleanup();
+      inp.value = '';      // never let a typed secret outlive the dialog
+      inp.type = 'text';
+      resolve(result);
+    };
     const onOk = () => { result = choices ? sel.value : input ? inp.value : true; dlg.close(); };
     const onCancel = () => dlg.close();
     const onKey = (e) => {
@@ -2923,9 +2987,9 @@ const menuActions = {
     $('btn-focus').setAttribute('aria-pressed', String(on));
     layoutPanes();
   },
-  zoomIn: () => { const t = activeTerm(); if (t) { t.term.options.fontSize += 1; try { t.fit.fit(); } catch {} } },
-  zoomOut: () => { const t = activeTerm(); if (t && t.term.options.fontSize > 6) { t.term.options.fontSize -= 1; try { t.fit.fit(); } catch {} } },
-  zoomReset: () => { const t = activeTerm(); if (t) { t.term.options.fontSize = 9; try { t.fit.fit(); } catch {} } },
+  zoomIn: () => setTerminalFontSize(terminalFontSize + 1),
+  zoomOut: () => setTerminalFontSize(terminalFontSize - 1),
+  zoomReset: () => setTerminalFontSize(DEFAULT_FONT_SIZE),
   refreshSerial: () => refreshDevices(),
   tunnels: () => openTunnels(),
   modemTransfer: () => openModemDialog(),
@@ -3081,9 +3145,9 @@ const MENUS = [
     ['Theme: Harbor Light', 'themeLight'],
     ['Theme: Harbor Contrast', 'themeContrast'],
     ['sep'],
-    ['Zoom In', 'zoomIn'],
-    ['Zoom Out', 'zoomOut'],
-    ['Reset Zoom', 'zoomReset'],
+    ['Zoom In', 'zoomIn', window.harbor.isMac ? '⌘+' : 'Ctrl++'],
+    ['Zoom Out', 'zoomOut', window.harbor.isMac ? '⌘−' : 'Ctrl+-'],
+    ['Reset Zoom', 'zoomReset', window.harbor.isMac ? '⌘0' : 'Ctrl+0'],
     ['sep'],
     ['Window Opacity…', 'windowOpacity'],
   ]],
@@ -4313,12 +4377,28 @@ document.addEventListener('keydown', (e) => {
   // Bare modifier keydowns are not keys for the chord — they neither
   // complete nor reset it (releasing ⌘ then pressing ⌘K must still work).
   if (e.key === 'Meta' || e.key === 'Control' || e.key === 'Shift' || e.key === 'Alt') return;
+  const mod = e.metaKey || e.ctrlKey;
+  const run = (fn) => { e.preventDefault(); e.stopPropagation(); closeMenus(); fn(); };
+  // Terminal font zoom — Cmd(mac)/Ctrl +/- /0. Real text fields keep their
+  // own editing keys; the xterm helper textarea does not count as editing.
+  // Matched zoom is detected before the repeat early-out so a held combo
+  // keeps stepping (clamped) instead of leaking keys into the PTY.
+  const zoom = fontShortcut(e, window.harbor.isMac);
+  const zoomEl = e.target;
+  const editingText = zoomEl instanceof Element
+    && !zoomEl.matches('.xterm-helper-textarea')
+    && !!zoomEl.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])');
+  const zoomBlocked = () => editingText || anyDialogOpen()
+    || document.body.classList.contains('screen-is-locked')
+    || document.body.classList.contains('lock-loading');
   if (e.repeat || anyDialogOpen()) {
+    if (e.repeat && !zoomBlocked() && zoom && !e.defaultPrevented) {
+      run(() => menuActions[zoom]());
+    }
     if (!e.repeat) onekeyChordAt = 0; // an intervening dialog key resets
     return;
   }
-  const mod = e.metaKey || e.ctrlKey;
-  const run = (fn) => { e.preventDefault(); e.stopPropagation(); closeMenus(); fn(); };
+  if (zoom && !zoomBlocked() && !e.defaultPrevented) { run(() => menuActions[zoom]()); return; }
   if (mod && !e.shiftKey && !e.altKey && (e.key === 'n' || e.key === 'N')) { run(() => menuActions.newSession()); return; }
   if (mod && e.shiftKey && !e.altKey && (e.key === 'u' || e.key === 'U')) { run(() => menuActions.tunnels()); return; }
   // OneKeys: mac chord is the two-key sequence ⌘T then ⌘K within 1s (⌘T is
@@ -4382,7 +4462,7 @@ document.addEventListener('keydown', (e) => {
 // ---------- init ----------
 
 initOneKeysUI({
-  $, promptDialog, setStatus, loadProfiles,
+  $, api: window.harbor, promptDialog, setStatus, loadProfiles,
   chooseIdentity: () => window.harbor.chooseIdentity(),
   // A Manager save while New Session is open re-resolves the exact binding
   // unless the user already made an explicit manual choice.
@@ -4394,7 +4474,7 @@ initOneKeysUI({
 wireManagerControls();
 $('btn-onekey-manager').addEventListener('click', (e) => openManager(e.currentTarget));
 quickBar = createQuickBar({
-  $, setStatus, promptDialog, target: senderTargetRecord,
+  $, setStatus, promptDialog, target: quickCommandTarget,
   effectiveSystem: (t) => terminalSettings.effectiveSystem(
     t.request && t.request.system, t.kind,
     window.harbor.isMac ? 'darwin' : 'win32',
@@ -4480,6 +4560,11 @@ const screenLockUI = initScreenLockUI({
     closeTriggerDialog();
     if (searchDlg.open) closeSearchDialog();
     if ($('ssh-auth').open) $('ssh-auth').close(); // wipe + reply(null) via the close handler
+    if ($('prompt-dialog').open) $('prompt-dialog').close(); // wipe via its close handler
+    closeManager(); // OneKey Manager: drop draft + any revealed value
+    quickBar?.closeManager(false);
+    { const qbo = $('qb-options'); if (qbo) qbo.open = false; }
+    dockResizers?.cancel();
     transferDock.reset();
     dropHoverClear();
     clearAutoZBar();
@@ -4506,6 +4591,7 @@ const screenLockUI = initScreenLockUI({
   onUnlocked: () => {
     layoutPanes();
     refreshDocks();
+    void refreshOneKeys();
   },
   onReady: () => {
     try {
@@ -4517,12 +4603,18 @@ const screenLockUI = initScreenLockUI({
     if (!centerTabs.size && !bottomTabs.size) createTab({ type: 'local', auto: true }, 'Shell', 'bottom');
     layoutPanes();
     refreshDocks();
+    void refreshOneKeys();
   },
 });
 
 quickBar.setVisible(
-  (() => { try { return localStorage.getItem('harbor.quickbar.visible') === '1'; } catch { return false; } })(),
+  (() => { try { return localStorage.getItem('harbor.quickbar.visible') !== '0'; } catch { return true; } })(),
   { announce: false });
+dockResizers = installDockResizers({
+  $,
+  blocked: () => document.body.classList.contains('screen-is-locked')
+    || document.body.classList.contains('lock-loading') || anyDialogOpen(),
+});
 $('acc-close').addEventListener('click', () => { if ($('account-dialog').open) $('account-dialog').close(); });
 buildMenus();
 if (window.harbor.isMac) $('window-title').hidden = false;

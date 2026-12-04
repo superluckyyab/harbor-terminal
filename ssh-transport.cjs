@@ -115,7 +115,7 @@ async function readPrivateKey(file, passphrase) {
 
 // remote: normalized {host,user,port,identityFile?,jump:{host,user,port}}
 // deps:  {term, home, localUser, agent, verifyHost(peer,key,signal), ask(challenge,signal)}
-function createSshTransport(remote, { term, home, localUser, agent, verifyHost, ask }) {
+function createSshTransport(remote, { term, home, localUser, agent, verifyHost, ask, oneKeyAnswers = async () => null }) {
   const controller = new AbortController();
   const signal = controller.signal;
   const emitter = new EventEmitter();
@@ -153,6 +153,8 @@ function createSshTransport(remote, { term, home, localUser, agent, verifyHost, 
     const explicit = typeof peer.identityFile === 'string' && peer.identityFile !== '';
     let keyIndex = 0, agentTried = false, passwordAttempts = 0;
     let keyboardAttempts = 0, kiRounds = 0;
+    let triedSavedPassword = false;
+    const usedSavedPrompts = new Set();
     const keyFiles = explicit
       ? [peer.identityFile]
       : DEFAULT_KEYS.map((n) => path.join(home, '.ssh', n));
@@ -200,12 +202,21 @@ function createSshTransport(remote, { term, home, localUser, agent, verifyHost, 
       }
       if (methods.includes('password') && passwordAttempts < 3) {
         passwordAttempts += 1;
-        const answers = await ask({
+        const existingChallenge = {
           endpoint: endpoint(peer),
           instruction: 'Enter your SSH password.',
           prompts: [{ text: 'Password', echo: false }],
-        }, signal);
-        if (!answers || signal.aborted) throw new Error('SSH authentication canceled');
+        };
+        let answers = null;
+        if (peer === remote && !triedSavedPassword) {
+          triedSavedPassword = true;
+          answers = await oneKeyAnswers(username, null, signal);
+        }
+        if (!answers && !signal.aborted) answers = await ask(existingChallenge, signal);
+        if (!answers || signal.aborted) {
+          answers?.fill('');
+          throw new Error('SSH authentication canceled');
+        }
         const password = Buffer.from(answers[0]);
         answers.fill('');
         return { type: 'password', username, password };
@@ -233,7 +244,15 @@ function createSshTransport(remote, { term, home, localUser, agent, verifyHost, 
                 echo: p && p.echo === true,
               })),
             };
-            ask(challenge, signal).then((answers) => {
+            const questions = list.map((p) => p && p.prompt);
+            Promise.resolve().then(async () => {
+              let answers = null;
+              if (peer === remote && questions.every((q) => !usedSavedPrompts.has(q))) {
+                answers = await oneKeyAnswers(username, list, signal);
+                if (answers) for (const q of questions) usedSavedPrompts.add(q);
+              }
+              return answers || (!signal.aborted ? ask(challenge, signal) : null);
+            }).then((answers) => {
               try {
                 if (!answers || signal.aborted) {
                   done([]);

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { smokeTransfers } from './smoke-transfers.mjs';
+import { smokeWorkbench } from './smoke-workbench.mjs';
 
 if (process.argv.length !== 3 || !process.argv[2]) {
   throw new Error('Usage: node smoke-package.mjs <path-to-packaged-executable>');
@@ -202,9 +203,12 @@ try {
   `));
   assert.deepEqual(runtimeErrors, []);
   console.log(`Packaged ${process.platform}/${process.arch}: renderer, New Session, OneKeys Manager, Screen Lock, and local PTY passed.`);
+  await smokeWorkbench({ cdp, evaluate, waitFor, capture });
+  assert.deepEqual(runtimeErrors, []);
+  console.log(`Packaged ${process.platform}/${process.arch}: dock resize, font zoom and Quick Commands passed.`);
   if (rz) {
     await smokeTransfers({
-      rz, sz, scratch, cdp, evaluate, waitFor, capture,
+      rz, sz, scratch, cdp, evaluate, waitFor, capture, profile,
       inspector: () => log.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/)?.[1],
     });
     assert.deepEqual(runtimeErrors, []);

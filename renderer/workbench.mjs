@@ -1,0 +1,197 @@
+// Workbench helpers: dock-edge resize grips (pointer + keyboard, persisted
+// per-dock pixel sizes) and terminal font zoom shortcut classification.
+// Pure state — the resize clamps and key matching are exported for tests.
+
+export const DOCK_SIZE_KEY = 'harbor.dock-sizes.v1';
+export const TERMINAL_FONT_KEY = 'harbor.terminal-font.v1';
+export const DEFAULT_FONT_SIZE = 9;
+
+// A stored dock-size payload: object only, integer pixels, per-edge bounds.
+export function cleanDockSizes(raw) {
+  const out = {};
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const name of ['left', 'right', 'bottom']) {
+    const v = raw[name];
+    if (typeof v !== 'number' || !Number.isInteger(v) || v > 1920) continue;
+    if (name === 'bottom' ? v >= 90 : v >= 96) out[name] = v;
+  }
+  return out;
+}
+
+// [min, max] rendered bounds for a dock edge at the current window size.
+export function dockBounds(name, { width, height, compact, modem }) {
+  if (name === 'bottom') {
+    return [90, Math.max(90, Math.min(1920, Math.floor(height * 0.55),
+      Math.floor(height - (modem ? 158 : 112))))];
+  }
+  const min = compact ? 96 : 110;
+  return [min, Math.max(min, Math.min(1920, Math.floor(width / 2 - 112)))];
+}
+
+// Terminal font zoom: Cmd (mac) or Ctrl — never both; Alt/AltGraph/IME never;
+// '+'/'='/NumpadAdd zooms in, '-'/NumpadSubtract out, '0' resets (Harbor-only).
+export function fontShortcut(e, isMac) {
+  if (e.isComposing || e.altKey || e.getModifierState?.('AltGraph')
+      || (e.metaKey && e.ctrlKey) || !(e.ctrlKey || (isMac && e.metaKey))) return null;
+  if (e.key === '+' || e.code === 'NumpadAdd' || (!e.shiftKey && e.key === '=')) return 'zoomIn';
+  if (!e.shiftKey && (e.key === '-' || e.code === 'NumpadSubtract')) return 'zoomOut';
+  if (!e.shiftKey && e.key === '0') return 'zoomReset';
+  return null;
+}
+
+// User font size: integer clamped to [6,32]; stored strings parse through
+// Number only when nonempty — a bad/absent stored value falls back to the
+// default rather than Number(null) === 0 clamping to 6.
+export function normalizeFontSize(v, fallback = DEFAULT_FONT_SIZE) {
+  const n = (v === null || v === undefined || v === '') ? NaN : Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  const i = Math.round(n);
+  return Math.max(6, Math.min(32, i));
+}
+
+// Drag the three outer dock edges. Sign convention: dragging right grows the
+// left dock (+1), shrinks... bottom/horizontal uses -1 (drag up grows).
+const SIGN = { left: 1, right: -1, bottom: -1 };
+const AXIS = { left: 'x', right: 'x', bottom: 'y' };
+const KEY_STEP = 8;
+
+export function installDockResizers({ $, blocked }) {
+  const stack = $('workbench-stack');
+  const docks = {
+    left: { dock: $('dock-left'), grip: $('resize-left') },
+    right: { dock: $('dock-right'), grip: $('resize-right') },
+    bottom: { dock: $('dock-bottom'), grip: $('resize-bottom') },
+  };
+  let stored = {};
+  try { stored = cleanDockSizes(JSON.parse(localStorage.getItem(DOCK_SIZE_KEY) || 'null')); }
+  catch { stored = {}; }
+  for (const [name, px] of Object.entries(stored)) {
+    stack.style.setProperty(`--dock-${name}-px`, `${px}px`);
+  }
+  const persist = () => {
+    try { localStorage.setItem(DOCK_SIZE_KEY, JSON.stringify(stored)); } catch { /* private mode */ }
+  };
+  const compact = () => matchMedia('(max-width: 700px)').matches;
+  const modemVisible = () => !$('zmodem-auto')?.hidden;
+  const bounds = (name) => dockBounds(name, {
+    width: $('workbench').getBoundingClientRect().width,
+    height: stack.getBoundingClientRect().height,
+    compact: compact(), modem: modemVisible(),
+  });
+  const currentPx = (name) => {
+    const r = docks[name].dock.getBoundingClientRect();
+    return Math.round(AXIS[name] === 'x' ? r.width : r.height);
+  };
+  const setPx = (name, px, { live = false } = {}) => {
+    const [min, max] = bounds(name);
+    const next = Math.max(min, Math.min(max, Math.round(px)));
+    stack.style.setProperty(`--dock-${name}-px`, `${next}px`);
+    if (!live) {
+      stored[name] = next;
+      persist();
+    }
+    syncAria(name);
+    return next;
+  };
+  const syncAria = (name) => {
+    const [min, max] = bounds(name);
+    const grip = docks[name].grip;
+    grip.setAttribute('aria-valuemin', String(min));
+    grip.setAttribute('aria-valuemax', String(max));
+    grip.setAttribute('aria-valuenow', String(currentPx(name)));
+  };
+  const ro = new ResizeObserver(() => { for (const n of Object.keys(docks)) syncAria(n); });
+  ro.observe(stack);
+  for (const { dock } of Object.values(docks)) ro.observe(dock);
+
+  let drag = null; // {pointerId, name, start, prior, grip}
+  const cancelDrag = () => {
+    if (!drag) return;
+    // Restore the pre-drag inline value (or remove it if none existed).
+    const { pointerId, name, grip, prior } = drag;
+    drag = null;
+    if (prior) stack.style.setProperty(`--dock-${name}-px`, prior);
+    else stack.style.removeProperty(`--dock-${name}-px`);
+    if (grip.hasPointerCapture(pointerId)) grip.releasePointerCapture(pointerId);
+    grip.classList.remove('dragging');
+    document.body.classList.remove('dock-dragging');
+    syncAria(name);
+  };
+  window.addEventListener('blur', cancelDrag);
+
+  for (const [name, { grip }] of Object.entries(docks)) {
+    grip.addEventListener('pointerdown', (e) => {
+      if (drag || !e.isPrimary || e.button !== 0 || blocked()) return;
+      e.preventDefault();
+      drag = {
+        pointerId: e.pointerId, name, grip,
+        start: AXIS[name] === 'x' ? e.clientX : e.clientY,
+        base: currentPx(name),
+        prior: stack.style.getPropertyValue(`--dock-${name}-px`),
+        moved: false,
+      };
+      grip.setPointerCapture(e.pointerId);
+      grip.classList.add('dragging');
+      document.body.classList.add('dock-dragging');
+    });
+    grip.addEventListener('pointermove', (e) => {
+      if (!drag || drag.name !== name || e.pointerId !== drag.pointerId) return;
+      if (blocked()) { cancelDrag(); return; }
+      const delta = ((AXIS[name] === 'x' ? e.clientX : e.clientY) - drag.start) * SIGN[name];
+      if (delta === 0) return; // a plain click must not freeze the responsive basis
+      drag.moved = true;
+      setPx(name, drag.base + delta, { live: true });
+    });
+    grip.addEventListener('pointerup', (e) => {
+      if (!drag || drag.name !== name || e.pointerId !== drag.pointerId) return;
+      if (blocked()) { cancelDrag(); return; }
+      const { base, moved } = drag;
+      const delta = ((AXIS[name] === 'x' ? e.clientX : e.clientY) - drag.start) * SIGN[name];
+      grip.classList.remove('dragging');
+      document.body.classList.remove('dock-dragging');
+      drag = null;
+      if (moved) setPx(name, base + delta); // persist once on release, only if moved
+      else syncAria(name);
+    });
+    grip.addEventListener('lostpointercapture', (e) => {
+      if (drag && drag.name === name && e.pointerId === drag.pointerId) cancelDrag();
+    });
+    grip.addEventListener('pointercancel', (e) => {
+      if (drag && drag.name === name && e.pointerId === drag.pointerId) cancelDrag();
+    });
+    grip.addEventListener('dblclick', () => {
+      if (blocked()) return;
+      stack.style.removeProperty(`--dock-${name}-px`);
+      delete stored[name];
+      persist();
+      syncAria(name);
+    });
+    grip.addEventListener('keydown', (e) => {
+      if (blocked()) return;
+      const horizontal = AXIS[name] === 'x';
+      const plus = horizontal
+        ? (name === 'left' ? e.key === 'ArrowRight' : e.key === 'ArrowLeft')
+        : e.key === 'ArrowUp';
+      const minus = horizontal
+        ? (name === 'left' ? e.key === 'ArrowLeft' : e.key === 'ArrowRight')
+        : e.key === 'ArrowDown';
+      const cur = currentPx(name);
+      if (plus) setPx(name, cur + KEY_STEP);
+      else if (minus) setPx(name, cur - KEY_STEP);
+      else if (e.key === 'Home') setPx(name, bounds(name)[0]);
+      else if (e.key === 'End') setPx(name, bounds(name)[1]);
+      else if (e.key === 'Enter') {
+        stack.style.removeProperty(`--dock-${name}-px`);
+        delete stored[name];
+        persist();
+        syncAria(name);
+      } else return;
+      e.preventDefault();
+    });
+  }
+
+  return {
+    cancel: cancelDrag,
+    syncAria: () => { for (const n of Object.keys(docks)) syncAria(n); },
+  };
+}

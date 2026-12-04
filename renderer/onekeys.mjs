@@ -64,6 +64,23 @@ export function cleanIdentityFile(v) {
   return s;
 }
 
+// Per-OS identity file paths — the built-in transport picks the row matching
+// the client's system at connect time; only paths are stored, never keys.
+export const IDENTITY_SYSTEMS = ['linux', 'macos', 'windows'];
+export function cleanIdentityFiles(v) {
+  const result = {};
+  for (const os of IDENTITY_SYSTEMS) {
+    const p = cleanIdentityFile(isPlainObject(v) ? v[os] : undefined);
+    if (p) result[os] = p;
+  }
+  return result;
+}
+
+export function identityFor(entry, system) {
+  return (entry && entry.identityFiles && entry.identityFiles[system])
+    || (entry && entry.identityFile) || '';
+}
+
 // Literal match pattern: printable, case-sensitive, never a regex.
 export function cleanPattern(v) {
   if (typeof v !== 'string') throw new Error('Pattern must be text');
@@ -73,6 +90,11 @@ export function cleanPattern(v) {
   return v;
 }
 
+function sshIdentityFiles(fields) {
+  const files = cleanIdentityFiles(fields.identityFiles);
+  return Object.keys(files).length > 0 ? { identityFiles: files } : {};
+}
+
 export function makeSshEntry(fields) {
   return {
     id: crypto.randomUUID(),
@@ -80,6 +102,7 @@ export function makeSshEntry(fields) {
     name: cleanEntryName(fields.name),
     user: cleanOneKeyUser(fields.user),
     identityFile: cleanIdentityFile(fields.identityFile),
+    ...sshIdentityFiles(fields),
   };
 }
 
@@ -129,7 +152,8 @@ function sanitizeEntry(raw, usedIds, usedNames) {
     if (kind === 'ssh') {
       const entry = { id, kind, name,
         user: cleanOneKeyUser(raw.user),
-        identityFile: cleanIdentityFile(raw.identityFile) };
+        identityFile: cleanIdentityFile(raw.identityFile),
+        ...sshIdentityFiles(raw) };
       usedIds.add(id); usedNames.add(`${kind}:${name.toLowerCase()}`);
       return entry;
     }

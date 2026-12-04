@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, session, shell, powerMonitor } = require('electron');
+const { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, session, shell, powerMonitor, safeStorage } = require('electron');
 const path = require('node:path');
 const pty = require('@lydell/node-pty');
 const { resolveSession, validateSerialPath, validateIdentityFile, defaultEnv, defaultCwd } = require('./session-options.cjs');
@@ -13,6 +13,7 @@ const { createSessionLog, autoLogFileName } = require('./session-log.cjs');
 const scp = require('./scp-client.cjs');
 const modemLib = require('./modem.cjs');
 const { createScreenLock } = require('./screen-lock.cjs');
+const { createOneKeyStore } = require('./onekey-store.cjs');
 const { makeSearchUrl } = require('./online-search.cjs');
 const { createSshTransport, asChildChannel } = require('./ssh-transport.cjs');
 const { verifySshHost } = require('./ssh-hosts.cjs');
@@ -247,6 +248,11 @@ ipcMain.handle('session:create', async (event, id, request) => {
         (fingerprint) => confirmSshHost(event, id, peer, fingerprint, sig),
         () => sshAccess() && !sig.aborted),
       ask: (challenge, sig) => askSsh(event, id, challenge, sig),
+      oneKeyAnswers: typeof request.oneKeyId === 'string'
+        ? (username, prompts, sig) => getOneKeyStore().answers(
+            request.oneKeyId, username, prompts,
+            () => sshAccess() && !sig.aborted)
+        : undefined,
     });
   } else if (descriptor.executable) {
     // local / ssh / sftp / tmux / tunnel: PTY-backed interactive process;
@@ -876,8 +882,49 @@ ipcMain.handle('filer:choose', async (event) => {
   });
 });
 
+// OneKey credential vault: one atomic userData file mixing sanitized
+// metadata with safeStorage-encrypted credential rows. Lazily created;
+// every grant re-checks frame ownership across each async boundary.
+let oneKeyStore = null;
+function getOneKeyStore() {
+  if (!oneKeyStore) {
+    oneKeyStore = createOneKeyStore(
+      path.join(app.getPath('userData'), 'onekeys.v1.json'), {
+        async encrypt(text) {
+          if (!['darwin', 'win32'].includes(process.platform)
+              || !await safeStorage.isAsyncEncryptionAvailable()) {
+            throw new Error('OS credential storage is unavailable');
+          }
+          return safeStorage.encryptStringAsync(text);
+        },
+        async decrypt(buffer) {
+          const { result } = await safeStorage.decryptStringAsync(buffer);
+          return result;
+        },
+      });
+  }
+  return oneKeyStore;
+}
+
+ipcMain.handle('onekey:read', async (event) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  const snapshot = await getOneKeyStore().snapshot();
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  return snapshot;
+});
+
+ipcMain.handle('onekey:save', async (event, revision, store, edits) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  return getOneKeyStore().save(revision, store, edits, () => isOwnFrame(event));
+});
+
+ipcMain.handle('onekey:reveal', async (event, revision, id) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  return getOneKeyStore().reveal(revision, id, () => isOwnFrame(event));
+});
+
 // OneKey SSH identity picker: native open-file dialog, returns a validated
-// path only — key contents are never read by Harbor.
+// path only — key bytes are read by the transport later as before.
 ipcMain.handle('onekey:choose-identity', async (event) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   const res = await dialog.showOpenDialog(mainWindow, {

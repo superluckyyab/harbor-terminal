@@ -68,6 +68,11 @@ body {
 
 /* ---------- docks ---------- */
 .workbench { flex: 1; display: flex; min-height: 0; }
+.workbench-stack { display: flex; flex: 1; flex-direction: column; min-height: 0;
+  --left-default: 170px; --right-default: 173px; --dock-min: 110px;
+  --dock-max: max(var(--dock-min), calc(50% - 112px));
+  --workbench-reserve: 112px; }
+.workbench-stack:has(#zmodem-auto:not([hidden])) { --workbench-reserve: 158px; }
 .dock { display: flex; flex-direction: column; background: var(--chrome); min-width: 0; }
 .dock-left { flex: 0 0 16.5%; border-right: 1px solid var(--sep-left); box-shadow: inset -1px 0 0 var(--sep-left2); min-width: 110px; }
 .dock-right { flex: 0 0 16.5%; border-left: 1px solid var(--sep-right); min-width: 110px; }
@@ -439,8 +444,8 @@ body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
 .mb-tool { padding: 1px 6px; height: 18px; }
 
 /* docks: measured 170/173 at 1024 (separators declared on .dock above) */
-.dock-left { flex: 0 0 170px; min-width: 110px; }
-.dock-right { flex: 0 0 173px; min-width: 110px; }
+.dock-left { flex: 0 0 auto; flex-basis: clamp(var(--dock-min), var(--dock-left-px, var(--left-default)), var(--dock-max)); min-width: var(--dock-min); position: relative; }
+.dock-right { flex: 0 0 auto; flex-basis: clamp(var(--dock-min), var(--dock-right-px, var(--right-default)), var(--dock-max)); min-width: var(--dock-min); position: relative; }
 .pane-head { height: 18px; padding: 0 5px; }
 .pt-btn { padding: 0 5px; font-size: 9px; }
 
@@ -486,7 +491,10 @@ body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
 .ctx-btn { padding: 0 7px; font-size: 11px; line-height: 1.5; }
 
 /* bottom dock: ~28.8% of the workbench, 90px floor */
-.dock-bottom { flex: 0 0 28.8%; min-height: 90px; }
+.dock-bottom { flex: 0 0 auto;
+  flex-basis: clamp(90px, var(--dock-bottom-px, 28.8vh),
+    max(90px, min(55%, calc(100% - var(--workbench-reserve)))));
+  min-height: 90px; position: relative; }
 .bottom-head { height: 18px; flex: 0 0 18px; }
 
 /* status strip: measured 38px, text bottom-aligned */
@@ -501,8 +509,7 @@ body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
 
 /* responsive narrow docks */
 @media (max-width: 700px) {
-  .dock-left { flex-basis: 132px; min-width: 96px; }
-  .dock-right { flex-basis: 134px; min-width: 96px; }
+  .workbench-stack { --dock-min: 96px; --left-default: 132px; --right-default: 134px; }
 }
 
 /* ---------- child dialogs: New Session + OneKey Manager ----------
@@ -623,17 +630,10 @@ body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
 .okm-field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
 .okm-field > span { font-size: 11px; color: var(--text); line-height: 16px; }
 .okm-field .filter { height: 24px; width: 100%; box-sizing: border-box; }
-.okm-irow { display: flex; gap: 4px; align-items: center; }
-.okm-irow .filter { flex: 1; min-width: 0; }
 .okm-sechead {
   font-size: 11px; color: var(--text); background: var(--sub-tab);
   border: 1px solid var(--sub-border); padding: 2px 6px; margin-bottom: 6px;
 }
-.okm-ktable { border: 1px solid var(--sub-border); min-height: 192px; margin: 0 1px; }
-.okm-krow { display: flex; gap: 6px; align-items: center; padding: 4px 6px; }
-.okm-khead { background: var(--sub-tab); color: var(--text); font-size: 10px; padding: 3px 6px; }
-.okm-krow .filter { flex: 1; min-width: 0; height: 22px; }
-.okm-pk { margin-top: 59px; }
 .okm-note { font-size: 10px; line-height: 1.5; margin-top: 8px; }
 .okm-skel { opacity: .55; }
 .okm-rules { display: flex; flex-direction: column; gap: 4px; border: 1px solid var(--sub-border); padding: 6px; }
@@ -654,10 +654,27 @@ body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
 }
 .okm-error[hidden] { display: none; }
 .okm-footer {
-  flex: 0 0 33px; display: flex; justify-content: flex-end; align-items: flex-start; gap: 6px;
+  flex: 0 0 33px; display: flex; justify-content: space-between; align-items: flex-start; gap: 6px;
   padding: 0 9px 0; box-sizing: border-box;
   box-shadow: inset 0 1px 0 0 var(--sub-border);
 }
+.okm-foot-right { display: flex; gap: 6px; align-items: flex-start; }
+.okm-lock { color: var(--warn, #b26a00); background: none; border: none;
+  font: inherit; font-size: 11px; padding: 0 2px; height: 22px; cursor: default; }
+.okm-lock:disabled { opacity: .5; }
+/* blue role=switch: compact track/thumb, no asset */
+.okm-switch {
+  appearance: none; flex: 0 0 30px; width: 30px; height: 16px; margin: 0;
+  border: 1px solid var(--sub-border); border-radius: 8px;
+  background: var(--sub-tab); position: relative; cursor: pointer;
+}
+.okm-switch::after {
+  content: ''; position: absolute; top: 1px; left: 1px; width: 12px; height: 12px;
+  border-radius: 50%; background: var(--muted); transition: left .1s;
+}
+.okm-switch:checked { background: var(--ns-focus); border-color: var(--ns-focus); }
+.okm-switch:checked::after { left: 15px; background: #fff; }
+.okm-switch:disabled { opacity: .5; cursor: default; }
 .okm .filter, .okm select.filter { font: inherit; margin: 0; }
 
 
@@ -684,11 +701,14 @@ body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
 }
 
 /* ---------- Quick Bar ---------- */
+.status-strip { position: relative; }
 .quickbar {
+  position: absolute; inset: 0 0 auto 0; height: 24px;
   display: flex; align-items: center; gap: 6px;
-  height: 30px; padding: 0 6px; box-sizing: border-box;
-  background: var(--dock, #2a2a2a); border-top: 1px solid var(--border);
+  padding: 0 6px; box-sizing: border-box;
+  background: var(--chrome, #2a2a2a); border-bottom: 1px solid var(--border);
 }
+.qb-menu { top: auto; bottom: 100%; left: 0; right: auto; }
 .quickbar[hidden] { display: none; }
 .qb-group { width: 140px; height: 22px; background: var(--bg); color: var(--text);
   border: 1px solid var(--border); font: inherit; }
@@ -748,7 +768,6 @@ body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
 .qbm-text textarea { flex: 1; height: 100%; min-height: 80px; resize: none;
   font-family: Menlo, Consolas, monospace; font-size: 11px; }
 .qbm-opt { font-size: 10px; display: flex; align-items: center; gap: 5px; }
-.qbm-note { font-size: 10px; margin: 2px 0 0; }
 .qbm-foot { flex: 0 0 34px; display: flex; align-items: center; gap: 14px;
   padding: 0 9px; box-shadow: inset 0 1px 0 var(--border); }
 .qbm-spacer { flex: 1; }
@@ -950,3 +969,66 @@ body.lock-error > :not(script) { visibility: hidden; }
   font-size: 10px; height: 22px; padding: 0 10px; flex: 0 0 auto;
   border: 1px solid #028dfb; border-radius: 1px;
 }
+
+/* ---------- OneKey SSH editor / resize grips / quickbar menu ---------- */
+.okm { border-radius: 16px; font: 12px/1.4 Menlo, Consolas, monospace; }
+.okm[data-page="ssh"] .okm-right { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; }
+.okm-ssh-field, .okm-ssh-section { margin: 0; gap: 6px; }
+.okm-ssh-field { flex: 0 0 auto; }
+.okm-ssh-section { flex: 1 0 122px; min-height: 122px; display: flex; flex-direction: column; }
+.okm-password-caption { display: flex; justify-content: space-between; align-items: center; }
+.okm-pw { position: relative; display: flex; }
+.okm-pw .filter { flex: 1; min-width: 0; padding-right: 26px; }
+.okm-eye { position: absolute; right: 2px; top: 1px; height: 22px; padding: 0 5px; }
+.okm-ktable { border: 1px solid var(--sub-border); display: flex; flex-direction: column;
+  flex: 1; min-height: 0; margin: 0; }
+.okm-kbody { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+.okm-krow { display: grid; grid-template-columns: 1fr 1fr; gap: 0; height: 20px;
+  padding: 0; border: none; background: none; color: inherit; font: inherit;
+  text-align: left; width: 100%; cursor: default; font-size: 11px; }
+.okm-krow > span { min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; padding: 0 6px; }
+.okm-krow > span + span { box-shadow: inset 1px 0 0 var(--sub-border); }
+.okm:not(.okm-editing) .okm-krow.selected { background: var(--sub-tab); color: var(--text); }
+.okm-editing .okm-krow.selected { background: var(--ns-focus); color: #fff; }
+.okm-ssh-field .filter { background: var(--sub-tab); }
+.okm:not(.okm-editing) .okm-list li.selected { background: var(--sub-tab); }
+.okm-khead { background: var(--sub-tab); color: var(--text); font-size: 10px; height: 20px; }
+.okm-kfoot { min-height: 20px; flex: 0 0 20px; display: flex; gap: 4px; align-items: center;
+  padding: 0 4px; border-top: 1px solid var(--sub-border); }
+.okm-kfoot .pt-btn { height: 16px; font-size: 10px; }
+.okm-spacer { flex: 1; }
+.okm-left { flex: 0 0 min(258px, 38%); }
+.okm-listbar { display: flex; gap: 4px; align-items: center; padding: 3px 0 0; }
+.okm-listbar .okm-spacer { flex: 1; }
+
+/* dock edge grips: transparent 6px overlay centered on the border */
+.dock-grip {
+  position: absolute; z-index: 60; touch-action: none; user-select: none;
+  background: transparent;
+}
+.grip-left { top: 0; bottom: 0; right: -3px; width: 6px; cursor: col-resize; }
+.grip-right { top: 0; bottom: 0; left: -3px; width: 6px; cursor: col-resize; }
+.grip-bottom { left: 0; right: 0; top: -3px; height: 6px; cursor: row-resize; }
+.grip-left:hover, .grip-left.dragging { box-shadow: inset -1px 0 0 var(--ns-focus); }
+.grip-right:hover, .grip-right.dragging { box-shadow: inset 1px 0 0 var(--ns-focus); }
+.grip-bottom:hover, .grip-bottom.dragging { box-shadow: inset 0 1px 0 var(--ns-focus); }
+.dock-grip:focus-visible { outline: 1px solid var(--ns-focus); outline-offset: -1px; }
+body.dock-dragging { cursor: col-resize; }
+body.dock-dragging:has(.grip-bottom.dragging) { cursor: row-resize; }
+
+/* Quick Commands manager — 680×440 logical */
+.qbm { width: min(680px, calc(100vw - 24px)); height: 440px; max-width: none;
+  max-height: calc(100vh - 24px); border-radius: 16px;
+  background: var(--sub-bg); font: 12px/1.4 Menlo, Consolas, monospace; }
+.qbm-top { flex: 0 0 24px; margin: 14px 10px 9px; display: flex; align-items: center;
+  gap: 6px; box-shadow: none; padding: 0; }
+.qbm-body { flex: 1; min-height: 0; display: flex; gap: 6px; padding: 0 10px; }
+.qbm-left { flex: 0 0 min(249px, 38%); display: flex; flex-direction: column;
+  border: 1px solid var(--border); }
+.qbm-prefs { flex: 0 0 34px; display: flex; align-items: center; gap: 10px; padding: 0 10px; }
+.qbm-optmenu { top: auto; bottom: 100%; right: 0; left: auto; padding: 6px; gap: 6px; }
+.qbm-foot { flex: 0 0 34px; display: flex; justify-content: flex-end; gap: 6px;
+  padding: 0 10px 10px; box-shadow: none; }
+.qbm-foot .btn { width: 76px; height: 22px; padding: 0; }
+.qbm-field { grid-template-columns: 43px minmax(0,1fr); gap: 6px; }

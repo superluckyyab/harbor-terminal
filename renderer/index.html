@@ -19,6 +19,7 @@
     <button type="button" id="btn-focus" class="mb-tool" aria-pressed="false" title="Focus Mode">Focus Mode</button>
   </div>
 </nav>
+<div id="workbench-stack" class="workbench-stack">
 <div class="workbench" id="workbench">
   <aside class="dock dock-left" id="dock-left">
     <section class="pane-box" id="explorer-box">
@@ -64,6 +65,7 @@
       <div class="filer-crumbs quiet" id="filer-crumbs" hidden></div>
       <div class="dock-body dock-empty quiet" id="filer-body">No filer available</div>
     </section>
+    <div id="resize-left" class="dock-grip grip-left" role="separator" tabindex="0" aria-label="Resize Explorer and Filer dock" aria-orientation="vertical" aria-controls="dock-left"></div>
   </aside>
   <div class="center" id="center">
     <div class="workspace">
@@ -110,13 +112,8 @@
       <input class="filter" id="outline-filter" type="text" placeholder="Filter" aria-label="Filter outline">
       <div class="dock-body" id="outline-body"><span class="quiet">No outline available</span></div>
     </section>
+    <div id="resize-right" class="dock-grip grip-right" role="separator" tabindex="0" aria-label="Resize Session and Outline dock" aria-orientation="vertical" aria-controls="dock-right"></div>
   </aside>
-</div>
-<div class="quickbar" id="quickbar" hidden>
-  <select id="qb-group" class="qb-group" aria-label="Quick command group"></select>
-  <div id="qb-buttons" class="qb-buttons" role="toolbar" aria-label="Quick commands"></div>
-  <span class="qb-target quiet" id="qb-target"></span>
-  <button type="button" id="qb-gear" class="pt-btn" title="Quick Commands…" aria-label="Quick Commands manager">…</button>
 </div>
 <div id="zmodem-auto" class="zmodem-bar" hidden>
   <label id="zmodem-auto-policy-row" class="zmodem-policy" hidden>When destination file exists:
@@ -165,6 +162,8 @@
     </div>
     <textarea id="sender-input" rows="3" maxlength="8192" placeholder="Text to send — Ctrl/Cmd+Enter sends, Enter inserts a newline" aria-label="Text to send" spellcheck="false"></textarea>
   </div>
+  <div id="resize-bottom" class="dock-grip grip-bottom" role="separator" tabindex="0" aria-label="Resize bottom dock" aria-orientation="horizontal" aria-controls="dock-bottom"></div>
+</div>
 </div>
 <section id="transfer-dock" class="transfer-dock" aria-label="SFTP transfers" hidden>
   <header class="pane-head transfer-head">
@@ -176,6 +175,18 @@
   <ol id="transfer-jobs" aria-label="Recent SFTP transfers"></ol>
 </section>
 <footer class="status-strip">
+  <div class="quickbar" id="quickbar" hidden>
+    <details id="qb-options" class="pt-menu">
+      <summary class="pt-btn" aria-label="Quick Bar options" title="Quick Bar options">▤</summary>
+      <div class="pt-menu-list qb-menu">
+        <button type="button" class="pt-btn" id="qb-gear">Quick Commands…</button>
+        <button type="button" class="pt-btn" id="qb-hide">Hide Quick Bar</button>
+      </div>
+    </details>
+    <select id="qb-group" class="qb-group" aria-label="Quick command group"></select>
+    <div id="qb-buttons" class="qb-buttons" role="toolbar" aria-label="Quick commands"></div>
+    <span class="qb-target quiet" id="qb-target"></span>
+  </div>
   <span id="status" class="status-msg" role="status" aria-live="polite">Ready.</span>
   <span class="status-right">
     <span id="st-session" class="st">—</span>
@@ -416,8 +427,9 @@
     <div class="okm-left">
       <ul id="okm-list" class="dock-list"></ul>
       <div class="okm-listbar">
-        <button type="button" class="pt-btn" id="okm-add">Add</button>
-        <button type="button" class="pt-btn" id="okm-remove">Remove</button>
+        <button type="button" class="pt-btn" id="okm-add" aria-label="Add OneKey">+</button>
+        <button type="button" class="pt-btn" id="okm-remove" aria-label="Remove OneKey">−</button>
+        <span class="okm-spacer"></span>
         <button type="button" class="pt-btn" id="okm-dup">Duplicate</button>
         <button type="button" class="pt-btn" id="okm-rename">Rename</button>
       </div>
@@ -426,8 +438,11 @@
   </div>
   <div id="okm-error" class="okm-error" role="alert" hidden></div>
   <div class="okm-footer">
-    <button type="button" id="okm-cancel" class="btn">Cancel</button>
-    <button type="button" id="okm-ok" class="btn btn-primary">OK</button>
+    <button type="button" id="okm-lock" class="okm-lock" aria-label="Unlock OneKey editing">🔒 Click the lock to make changes.</button>
+    <div class="okm-foot-right">
+      <button type="button" id="okm-cancel" class="btn">Cancel</button>
+      <button type="button" id="okm-ok" class="btn btn-primary">OK</button>
+    </div>
   </div>
 </dialog>
 <dialog id="account-dialog" class="modal accdlg" aria-labelledby="acc-title">
@@ -443,43 +458,48 @@
   </div>
 </dialog>
 <dialog id="qb-manager" class="modal qbm" aria-labelledby="qbm-title">
-  <header class="modal-head"><span id="qbm-title">Quick Commands</span><button type="button" id="qbm-close" class="pt-btn" aria-label="Close">×</button></header>
+  <span id="qbm-title" class="sr-only">Quick Commands</span>
   <div class="qbm-top">
     <label class="qbm-grouplab">Group: <select id="qbm-group" aria-label="Command group"></select></label>
-    <button type="button" id="qbm-gadd" class="pt-btn" title="Add group">+</button>
-    <button type="button" id="qbm-gremove" class="pt-btn" title="Remove group">−</button>
-    <button type="button" id="qbm-gdup" class="pt-btn" title="Duplicate group">⧉</button>
+    <button type="button" id="qbm-gadd" class="pt-btn">Add Group</button>
+    <button type="button" id="qbm-gremove" class="pt-btn">Remove Group</button>
+    <button type="button" id="qbm-grename" class="pt-btn">Rename Group</button>
   </div>
   <div class="qbm-body">
     <div class="qbm-left">
       <ul id="qbm-list" class="qbm-list" aria-label="Commands in group"></ul>
       <div class="qbm-listbar">
-        <button type="button" id="qbm-add" class="pt-btn">Add</button>
-        <button type="button" id="qbm-remove" class="pt-btn">Remove</button>
-        <button type="button" id="qbm-dup" class="pt-btn" title="Duplicate command">⧉</button>
-        <button type="button" id="qbm-down" class="pt-btn" title="Move down">↓</button>
-        <button type="button" id="qbm-up" class="pt-btn" title="Move up">↑</button>
+        <button type="button" id="qbm-add" class="pt-btn" aria-label="Add command">+</button>
+        <button type="button" id="qbm-remove" class="pt-btn" aria-label="Remove command">−</button>
+        <button type="button" id="qbm-up" class="pt-btn" title="Move up" aria-label="Move up">▴</button>
+        <button type="button" id="qbm-down" class="pt-btn" title="Move down" aria-label="Move down">▾</button>
+        <span class="qbm-spacer"></span>
+        <button type="button" id="qbm-dup" class="pt-btn" title="Duplicate command">Duplicate</button>
       </div>
     </div>
     <div class="qbm-right">
-      <label class="qbm-field"><span>Label:</span><span class="qbm-labelrow"><input id="qbm-label" type="text" maxlength="64" spellcheck="false"><select id="qbm-icon" title="Icon glyph"></select></span></label>
-      <label class="qbm-field"><span>Type:</span><select id="qbm-type" disabled title="Only Send Text is supported"><option>Send Text</option></select></label>
-      <label class="qbm-field qbm-text"><span>Text:</span><textarea id="qbm-text" rows="6" maxlength="4096" spellcheck="false"></textarea></label>
-      <label class="qbm-opt"><input type="checkbox" id="qbm-enter"> Append Enter — sends \r after the text (always prompts for review)</label>
-      <label class="qbm-opt"><input type="checkbox" id="qbm-escapes" checked> Interpret backslash escapes (\n \xHH \uHHHH \cX \mX \NNN)</label>
-      <label class="qbm-field"><span>System:</span><select id="qbm-scope" title="Which endpoint system this command applies to"></select></label>
-      <p class="qbm-note quiet">Commands are sent to the single focused target terminal — never broadcast,
-        never recorded, never executed automatically. Do not save passwords or secrets here.</p>
+      <label class="qbm-field"><span>Label:</span><span class="qbm-labelrow"><input id="qbm-label" type="text" maxlength="64" spellcheck="false" aria-label="Command label"><select id="qbm-icon" title="Icon glyph" aria-label="Icon glyph"></select></span></label>
+      <label class="qbm-field"><span>Type:</span><select id="qbm-type" aria-label="Command type"><option value="send">Send Text</option><option value="literal">Send Literal Text</option><option value="send-enter">Send Text + Enter</option><option value="literal-enter">Send Literal Text + Enter</option></select></label>
+      <label class="qbm-field qbm-text"><span>Text:</span><textarea id="qbm-text" rows="6" maxlength="4096" spellcheck="false" aria-label="Command text" title="Never store passwords or secrets here — they are kept in plain text. Commands are sent to the single focused target terminal — never broadcast, never recorded, never executed automatically."></textarea></label>
     </div>
   </div>
-  <div id="qbm-error" class="okm-error" role="alert" hidden></div>
-  <div class="qbm-foot">
+  <div class="qbm-prefs">
     <label class="qbm-opt"><input type="checkbox" id="qbm-multi"> Show multiple groups</label>
     <label class="qbm-opt"><input type="checkbox" id="qbm-gtitle" checked> Show group title</label>
     <label class="qbm-opt"><input type="checkbox" id="qbm-alpha"> Show commands in alphabetical order</label>
     <span class="qbm-spacer"></span>
-    <button type="button" id="qbm-ok" class="btn btn-primary">OK</button>
+    <details id="qbm-options" class="pt-menu">
+      <summary class="pt-btn">Options</summary>
+      <div class="pt-menu-list qbm-optmenu">
+        <label class="qbm-field"><span>System:</span><select id="qbm-scope" aria-label="Command system scope" title="Which endpoint system this command applies to"></select></label>
+        <button type="button" id="qbm-gdup" class="pt-btn">Duplicate Group</button>
+      </div>
+    </details>
+  </div>
+  <div id="qbm-error" class="okm-error" role="alert" hidden></div>
+  <div class="qbm-foot">
     <button type="button" id="qbm-cancel" class="btn">Cancel</button>
+    <button type="button" id="qbm-ok" class="btn btn-primary">OK</button>
   </div>
 </dialog>
 <dialog id="sync-dialog" class="modal syncdlg" aria-labelledby="sync-title">

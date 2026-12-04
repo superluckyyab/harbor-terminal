@@ -1,24 +1,70 @@
 // OneKey Manager + account-response dialogs. Draft-only until OK: Cancel,
-// Escape, or closing never persists. No secrets are stored — SSH entries hold
-// a username and an identity *path*, account entries hold literal patterns;
-// responses are collected per-connection and live in memory only.
+// Escape, or closing never persists. SSH presets carry a username, per-OS
+// identity *file paths*, an optional saved password and keyboard-interactive
+// challenge/response rules — credentials live in the OS-encrypted vault via
+// the onekey:* IPC surface, never in this draft or localStorage. Account
+// entries hold literal patterns; replies are typed per connection.
 
 import {
-  ONEKEYS_VERSION, MAX_ENTRIES, MAX_RULES,
-  loadOneKeys, saveOneKeys,
+  ONEKEYS_VERSION, ONEKEYS_STORAGE_KEY, MAX_ENTRIES, MAX_RULES,
+  loadOneKeys,
   makeSshEntry, cleanEntryName, cleanOneKeyUser,
-  cleanIdentityFile, cleanPattern, entryKindFor,
+  cleanIdentityFile, cleanIdentityFiles, IDENTITY_SYSTEMS,
+  cleanPattern, entryKindFor,
   bindingFingerprint, findBinding, setBinding,
 } from './onekeys.mjs';
 
 let deps = null;
 let draft = null;
+let credDraft = new Map(); // id -> {enabled,hasPassword,password,challenges:[{id,challenge,response?}],touched}
 let activePage = 'ssh';
 let selectedId = null;
 let managerOpener = null;
+let editing = false;
+let saving = false;
+let revealedId = null; // entry whose password input currently shows a revealed value
+let revealGeneration = 0; // bumps on every show/hide/edit — stale reveals can't write
+let readToken = 0;     // superseded vault reads never replace a newer snapshot
+let pkSel = null;      // selected Public Key system row
+let kiSel = null;      // selected Keyboard Interactive rule id
+
+// Cached vault snapshot: metadata store + per-entry credential summaries
+// (hasPassword + challenge texts only — never secrets).
+let snapshot = { revision: 0, store: loadOneKeys(), credentials: [] };
+let loaded = false;
+
+export function getOneKeys() { return snapshot.store; }
+
+// Editing requires a successfully loaded vault snapshot plus the explicit
+// edit lock; a failed read never enables mutation.
+const canEdit = () => loaded && editing && !saving;
+
+function clientOs() {
+  if (deps.api && deps.api.isMac) return 'macos';
+  return /^Win/.test(navigator.platform || '') ? 'windows' : 'linux';
+}
+
+export async function refreshOneKeys() {
+  const token = ++readToken;
+  try {
+    const res = await deps.api.readOneKeys();
+    if (token !== readToken) return; // a newer read owns the snapshot
+    snapshot = { ...res, store: res.store ?? loadOneKeys() };
+    loaded = true;
+    deps.onSaved?.();
+    // Refresh a still-open read-only draft so synced credentials appear;
+    // an in-progress edit is never clobbered.
+    if ($('onekey-manager').open && draft && !editing && !saving) rebuildDraft();
+    if ($('onekey-manager').open) applyEditing();
+  } catch {
+    deps.setStatus('OneKey store could not be read; editing stays disabled.', true);
+    if ($('onekey-manager').open) applyEditing();
+  }
+}
 
 export function initOneKeysUI(d) {
-  deps = d; // { $, promptDialog, setStatus, loadProfiles, chooseIdentity, onSaved }
+  // { $, api, promptDialog, setStatus, loadProfiles, chooseIdentity, onSaved }
+  deps = d;
 }
 
 function $(id) { return deps.$(id); }
@@ -37,9 +83,20 @@ function okmError(msg) {
   if (msg) deps.setStatus(msg, true);
 }
 
-const SSH_NOTE = 'Public-key and keyboard-interactive credential tables are not '
-  + 'stored — authentication stays with system OpenSSH/agent prompts. Only a '
-  + 'username and an identity file path can be preset here; Harbor never reads key contents.';
+const CRED_TIP = 'Saved credentials are encrypted by the OS credential store '
+  + 'and auto-answered by the built-in SSH client only. The selected identity '
+  + 'file is read by SSH itself at connect time — Harbor stores just its path.';
+
+const OS_LABEL = { linux: '⌥ Linux', macos: '⌘ macOS', windows: '⊞ Windows' };
+
+function credFor(id) {
+  let c = credDraft.get(id);
+  if (!c) {
+    c = { enabled: false, hasPassword: false, password: '', challenges: [], touched: false };
+    credDraft.set(id, c);
+  }
+  return c;
+}
 
 // ---------- Manager ----------
 
@@ -55,6 +112,35 @@ function updateToolbarState() {
   $('okm-rename').disabled = isSessions || !currentEntry();
 }
 
+// Read-only mode: tabs and list selection stay live; every mutation surface
+// is disabled until the lock is clicked. This only ever *adds* disabling —
+// each control's own constraints (missing selection, empty group, disabled
+// password field) are set by render, never overridden back to enabled here.
+function applyEditing() {
+  if (!draft) return;
+  updateToolbarState();
+  const ro = !canEdit();
+  if (ro) {
+    for (const id of ['okm-add', 'okm-remove', 'okm-dup', 'okm-rename']) {
+      $(id).disabled = true;
+    }
+    for (const c of $('okm-right').querySelectorAll('input, button, select')) {
+      if (!c.classList.contains('okm-sfilter')) c.disabled = true;
+    }
+  }
+  $('okm-cancel').disabled = saving;
+  $('okm-ok').disabled = !canEdit();
+  const lock = $('okm-lock');
+  lock.disabled = !loaded || saving;
+  lock.textContent = editing
+    ? '🔓 Editing — click the lock to finish.'
+    : '🔒 Click the lock to make changes.';
+  lock.title = CRED_TIP;
+  lock.setAttribute('aria-label', editing ? 'Lock OneKey editing' : 'Unlock OneKey editing');
+  $('onekey-manager').querySelector('.okm-body').inert = saving;
+  $('onekey-manager').classList.toggle('okm-editing', editing);
+}
+
 function renderList() {
   const list = $('okm-list');
   list.innerHTML = '';
@@ -68,12 +154,11 @@ function renderList() {
     const li = el('li', selectedId === e.id ? 'selected' : '');
     const btn = el('button', 'sess-load', e.name);
     btn.type = 'button';
-    btn.addEventListener('click', () => { selectedId = e.id; renderList(); renderEditor(); updateToolbarState(); });
+    btn.addEventListener('click', () => { selectedId = e.id; revealedId = null; renderList(); renderEditor(); });
     li.appendChild(btn);
     list.appendChild(li);
   }
   if (entries.length === 0) list.appendChild(el('li', 'quiet', 'No entries'));
-  updateToolbarState();
 }
 
 function currentEntry() {
@@ -83,7 +168,8 @@ function currentEntry() {
 function renderEditor() {
   const right = $('okm-right');
   right.innerHTML = '';
-  if (activePage === 'sessions') { renderSessionsEditor(right); return; }
+  revealedId = null; // a re-render drops any shown secret from the DOM
+  if (activePage === 'sessions') { renderSessionsEditor(right); applyEditing(); return; }
   const entry = currentEntry();
   if (!entry) {
     // Inactive skeleton: real disabled controls of this page's own shape —
@@ -93,63 +179,235 @@ function renderEditor() {
       renderAccountEditor(ghost, { kind: 'account', name: '',
         rules: [{ pattern: '', appendEnter: true }] });
     } else {
-      renderSshEditor(ghost, { kind: 'ssh', name: '', user: '', identityFile: '' });
+      renderSshEditor(ghost, { id: null, kind: 'ssh', name: '', user: '', identityFile: '' });
     }
-    for (const c of ghost.querySelectorAll('input, button')) c.disabled = true;
+    for (const c of ghost.querySelectorAll('input, button, select')) c.disabled = true;
     right.appendChild(ghost);
     right.appendChild(el('div', 'quiet', 'Add an entry to edit it.'));
-    return;
+  } else if (entry.kind === 'ssh') {
+    renderSshEditor(right, entry);
+  } else {
+    renderAccountEditor(right, entry);
   }
-  if (entry.kind === 'ssh') renderSshEditor(right, entry);
-  else renderAccountEditor(right, entry);
+  applyEditing();
 }
 
 function renderSshEditor(right, entry) {
-  const row = el('label', 'okm-field');
-  row.appendChild(el('span', null, 'Username'));
+  const cred = entry.id ? credFor(entry.id) : { enabled: false, hasPassword: false, password: '', challenges: [] };
+
+  const uRow = el('label', 'okm-field okm-ssh-field');
+  uRow.appendChild(el('span', null, 'Username:'));
   const user = el('input', 'filter');
+  user.id = 'okm-username';
   user.type = 'text'; user.maxLength = 64; user.value = entry.user;
   user.spellcheck = false;
+  user.setAttribute('aria-label', 'Username');
   user.addEventListener('input', () => { entry.user = user.value; });
-  row.appendChild(user);
-  right.appendChild(row);
+  uRow.appendChild(user);
+  right.appendChild(uRow);
 
-  // Public Key table — one row: the chosen identity file *path* plus
-  // Choose/Clear actions. Key material itself is never stored or read.
-  const pk = el('div', 'okm-field okm-pk');
-  pk.appendChild(el('span', null, 'Public Key'));
-  const table = el('div', 'okm-ktable');
-  const head = el('div', 'okm-krow okm-khead');
-  head.append(el('span', null, 'Identity file'), el('span', null, ''));
-  table.appendChild(head);
-  const krow = el('div', 'okm-krow');
-  const path = el('input', 'filter');
-  path.type = 'text'; path.readOnly = true; path.value = entry.identityFile;
-  path.placeholder = '(system OpenSSH defaults)';
-  path.setAttribute('aria-label', 'Identity file path');
-  const acts = el('div', 'okm-irow');
-  const choose = el('button', 'pt-btn', 'Choose…');
-  choose.type = 'button';
-  choose.addEventListener('click', async () => {
-    const d = draft; // an async pick must never leak into a newer draft
+  // Password: caption row with a blue role=switch at the far right, the
+  // masked field below with the eye overlaid. A stored password keeps a
+  // fixed bullet placeholder (never a length hint); the eye reveals it via
+  // the vault only on an explicit user gesture while editing.
+  const pField = el('div', 'okm-field okm-ssh-field');
+  const caption = el('div', 'okm-password-caption');
+  const pwLabel = el('label', null, 'Password:');
+  pwLabel.setAttribute('for', 'okm-password');
+  const sw = el('input', 'okm-switch');
+  sw.id = 'okm-password-toggle';
+  sw.type = 'checkbox'; sw.setAttribute('role', 'switch'); sw.checked = cred.enabled;
+  sw.setAttribute('aria-label', 'Enable saved password');
+  sw.title = CRED_TIP;
+  caption.append(pwLabel, sw);
+  pField.appendChild(caption);
+  const pwWrap = el('div', 'okm-pw');
+  const pw = el('input', 'filter');
+  pw.id = 'okm-password';
+  pw.type = 'password'; pw.autocomplete = 'new-password'; pw.spellcheck = false;
+  pw.maxLength = 4096;
+  pw.title = CRED_TIP;
+  pw.value = cred.password || '';
+  pw.placeholder = cred.hasPassword ? '••••••••' : '';
+  pw.addEventListener('input', () => {
+    revealGeneration += 1;
+    cred.password = pw.value;
+    cred.touched = true;
+  });
+  const hidePw = () => {
+    revealGeneration += 1;
+    revealedId = null;
+    pw.type = 'password'; pw.value = cred.password || '';
+    pw.placeholder = cred.hasPassword ? '••••••••' : '';
+    eye.textContent = '👁';
+    eye.setAttribute('aria-label', 'Show password');
+  };
+  const eye = el('button', 'pt-btn okm-eye', '👁');
+  eye.type = 'button';
+  eye.id = 'okm-show-password';
+  eye.setAttribute('aria-label', 'Show password');
+  pw.disabled = !cred.enabled;
+  eye.disabled = !cred.enabled;
+  sw.addEventListener('change', () => {
+    cred.enabled = sw.checked;
+    cred.touched = true;
+    if (!sw.checked) { cred.password = ''; pw.value = ''; hidePw(); }
+    pw.disabled = !sw.checked;
+    eye.disabled = !sw.checked;
+  });
+  eye.addEventListener('click', async () => {
+    if (!canEdit()) return;
+    const d = draft; const id = entry.id;
+    const generation = ++revealGeneration;
+    if (!id) return;
+    if (pw.type === 'text') { hidePw(); return; }
+    if (!cred.hasPassword) { // empty or typed draft — reveal directly
+      revealedId = id;
+      pw.type = 'text'; pw.placeholder = '';
+      eye.setAttribute('aria-label', 'Hide password');
+      return;
+    }
+    try {
+      const res = await deps.api.revealOneKeyPassword(snapshot.revision, id);
+      // A newer input/hide/edit wins — never overwrite newer draft text.
+      if (generation !== revealGeneration || !canEdit()
+          || draft !== d || currentEntry() !== entry || !pw.isConnected) return;
+      if (res === null) { okmError('No stored password for this OneKey.'); return; }
+      revealedId = id;
+      pw.type = 'text'; pw.value = res; pw.placeholder = '';
+      eye.setAttribute('aria-label', 'Hide password');
+    } catch (err) { okmError(`Password: ${err.message}`); }
+  });
+  pwWrap.append(pw, eye);
+  pField.appendChild(pwWrap);
+  right.appendChild(pField);
+
+  // Public Key table — per-OS identity file *paths*; key material is never
+  // stored or read. Selected row + footer Modify/Clear.
+  const files = entry.identityFiles || {};
+  if (!pkSel || !IDENTITY_SYSTEMS.includes(pkSel)) pkSel = clientOs();
+  const pk = el('div', 'okm-field okm-ssh-section');
+  pk.appendChild(el('span', null, 'Public Key:'));
+  const pkTable = el('div', 'okm-ktable');
+  const pkHead = el('div', 'okm-krow okm-khead');
+  pkHead.append(el('span', null, 'System'), el('span', null, 'Identity File'));
+  pkTable.appendChild(pkHead);
+  const pkBody = el('div', 'okm-kbody');
+  for (const os of IDENTITY_SYSTEMS) {
+    const row = el('button', `okm-krow${pkSel === os ? ' selected' : ''}`);
+    row.type = 'button';
+    row.dataset.system = os;
+    row.addEventListener('click', () => { pkSel = os; renderEditor(); });
+    row.append(el('span', 'okm-os', OS_LABEL[os]),
+      el('span', 'okm-path', files[os] || (os === clientOs() ? entry.identityFile : '') || ''));
+    pkBody.appendChild(row);
+  }
+  pkTable.appendChild(pkBody);
+  const pkFoot = el('div', 'okm-kfoot');
+  const modify = el('button', 'pt-btn', 'Modify…');
+  modify.type = 'button';
+  modify.addEventListener('click', async () => {
+    if (!canEdit()) return;
+    const d = draft;
     try {
       const res = await deps.chooseIdentity();
       if (!res || res.canceled || !entry.id) return;
-      if (draft !== d || currentEntry() !== entry) return;
-      entry.identityFile = cleanIdentityFile(res.path); // store re-sanitizes on save
-      path.value = entry.identityFile;
+      if (draft !== d || currentEntry() !== entry || !canEdit()) return;
+      const next = { ...(entry.identityFiles || {}) };
+      next[pkSel] = cleanIdentityFile(res.path);
+      entry.identityFiles = cleanIdentityFiles(next);
+      if (pkSel === clientOs()) entry.identityFile = '';
       okmError('');
+      renderEditor();
     } catch (err) { okmError(`Identity file: ${err.message}`); }
   });
+  const selPath = files[pkSel] || (pkSel === clientOs() ? entry.identityFile : '');
   const clear = el('button', 'pt-btn', 'Clear');
   clear.type = 'button';
-  clear.addEventListener('click', () => { entry.identityFile = ''; path.value = ''; });
-  acts.append(choose, clear);
-  krow.append(path, acts);
-  table.appendChild(krow);
-  pk.appendChild(table);
+  clear.hidden = !selPath;
+  clear.addEventListener('click', () => {
+    const next = { ...(entry.identityFiles || {}) };
+    delete next[pkSel];
+    entry.identityFiles = cleanIdentityFiles(next);
+    if (pkSel === clientOs()) entry.identityFile = '';
+    renderEditor();
+  });
+  pkFoot.append(el('span', 'okm-spacer'), modify, clear);
+  pkTable.appendChild(pkFoot);
+  pk.appendChild(pkTable);
   right.appendChild(pk);
-  right.appendChild(el('div', 'quiet okm-note', SSH_NOTE));
+
+  // Keyboard Interactive challenge/response table — responses are stored in
+  // the vault and always displayed masked; add/modify asks for both fields
+  // via two sequential prompts (no response prefill).
+  const ki = el('div', 'okm-field okm-ssh-section');
+  ki.appendChild(el('span', null, 'Keyboard Interactive:'));
+  const kiTable = el('div', 'okm-ktable');
+  const kiHead = el('div', 'okm-krow okm-khead');
+  kiHead.append(el('span', null, 'Challenge'), el('span', null, 'Response'));
+  kiTable.appendChild(kiHead);
+  const kiBody = el('div', 'okm-kbody');
+  if (!cred.challenges.some((c) => c.id === kiSel)) kiSel = null;
+  for (const rule of cred.challenges) {
+    const row = el('button', `okm-krow${kiSel === rule.id ? ' selected' : ''}`);
+    row.type = 'button';
+    row.addEventListener('click', () => { kiSel = rule.id; renderEditor(); });
+    row.append(el('span', 'okm-chal', rule.challenge), el('span', 'okm-path', '••••••••'));
+    kiBody.appendChild(row);
+  }
+  kiTable.appendChild(kiBody);
+  const kiFoot = el('div', 'okm-kfoot');
+  const askRule = async (rule) => {
+    if (!canEdit()) return null;
+    const challenge = await deps.promptDialog({
+      title: 'Keyboard Interactive Challenge', input: true,
+      prefill: rule ? rule.challenge : '', maxLength: 256,
+      note: 'Enter the exact challenge, including any spaces.',
+    });
+    if (challenge === null || !canEdit()) return null;
+    const response = await deps.promptDialog({
+      title: 'Keyboard Interactive Response', input: true, secret: true,
+      maxLength: 4096, note: 'Stored in the OS credential store.',
+    });
+    if (response === null) return null;
+    return { challenge, response };
+  };
+  const add = el('button', 'pt-btn', '+');
+  add.type = 'button'; add.setAttribute('aria-label', 'Add challenge rule');
+  add.disabled = cred.challenges.length >= MAX_RULES;
+  add.addEventListener('click', async () => {
+    const d = draft;
+    const got = await askRule(null);
+    if (!got || draft !== d || currentEntry() !== entry || !canEdit()) return;
+    cred.challenges.push({ id: crypto.randomUUID(), challenge: got.challenge, response: got.response });
+    cred.touched = true;
+    renderEditor();
+  });
+  const del = el('button', 'pt-btn', '−');
+  del.type = 'button'; del.setAttribute('aria-label', 'Remove challenge rule');
+  del.disabled = !kiSel;
+  del.addEventListener('click', () => {
+    cred.challenges = cred.challenges.filter((c) => c.id !== kiSel);
+    cred.touched = true; kiSel = null;
+    renderEditor();
+  });
+  const mod = el('button', 'pt-btn', 'Modify');
+  mod.type = 'button'; mod.disabled = !kiSel;
+  mod.addEventListener('click', async () => {
+    const rule = cred.challenges.find((c) => c.id === kiSel);
+    if (!rule) return;
+    const d = draft;
+    const got = await askRule(rule);
+    if (!got || draft !== d || currentEntry() !== entry || !canEdit()) return;
+    rule.challenge = got.challenge;
+    rule.response = got.response;
+    cred.touched = true;
+    renderEditor();
+  });
+  kiFoot.append(add, del, el('span', 'okm-spacer'), mod);
+  kiTable.appendChild(kiFoot);
+  ki.appendChild(kiTable);
+  right.appendChild(ki);
 }
 
 function renderAccountEditor(right, entry) {
@@ -263,8 +521,8 @@ function renderSessionsEditor(right) {
         bulkSel.appendChild(o);
       }
     }
-    bulkSel.disabled = picked.length === 0 || kinds.size > 1;
-    bulkBtn.disabled = picked.length === 0;
+    bulkSel.disabled = !canEdit() || picked.length === 0 || kinds.size > 1;
+    bulkBtn.disabled = bulkSel.disabled;
   };
   const renderRows = () => {
     const tokens = sessionFilter.toLowerCase().split(/\s+/).filter(Boolean);
@@ -316,6 +574,9 @@ function renderSessionsEditor(right) {
       table.appendChild(el('div', 'quiet', 'No bindable profiles — save an ssh/tcp/telnet/serial profile first.'));
     }
     rebuildBulk();
+    if (!canEdit()) {
+      for (const c of table.querySelectorAll('input, select')) c.disabled = true;
+    }
   };
   const bulkApply = () => {
     const picked = checkedRows();
@@ -349,6 +610,11 @@ function validateDraft() {
       try {
         e.user = cleanOneKeyUser(e.user);
         e.identityFile = cleanIdentityFile(e.identityFile);
+        e.identityFiles = cleanIdentityFiles(e.identityFiles);
+        const c = credDraft.get(e.id);
+        if (c && c.enabled && !c.hasPassword && !c.password) {
+          return `"${e.name}": password is enabled but no password was entered`;
+        }
       } catch (err) { return `"${e.name}": ${err.message}`; }
     } else {
       try {
@@ -371,17 +637,50 @@ function openPage(page) {
   }
   renderList();
   renderEditor();
-  updateToolbarState();
+}
+
+function buildCredDraft() {
+  credDraft = new Map();
+  for (const c of snapshot.credentials || []) {
+    credDraft.set(c.id, {
+      enabled: c.hasPassword, hasPassword: c.hasPassword,
+      password: '', challenges: structuredClone(c.challenges), touched: false,
+    });
+  }
+}
+
+// Legacy single-path identityFile migrates into the current OS column of a
+// draft on open (Cancel keeps the stored entry untouched).
+function migrateLegacyIdentity() {
+  const os = clientOs();
+  for (const e of draft.entries) {
+    if (e.kind !== 'ssh' || !e.identityFile) continue;
+    e.identityFiles = { ...(e.identityFiles || {}), [os]: e.identityFiles?.[os] || e.identityFile };
+    e.identityFile = '';
+  }
+}
+
+function rebuildDraft() {
+  draft = structuredClone(snapshot.store || loadOneKeys());
+  draft.version = ONEKEYS_VERSION;
+  migrateLegacyIdentity();
+  buildCredDraft();
+  revealedId = null; pkSel = null; kiSel = null;
+  renderList(); renderEditor();
 }
 
 export function openManager(opener) {
   const dlg = $('onekey-manager');
   if (dlg.open) return; // already open — no duplicate draft/showModal
+  if (!loaded) void refreshOneKeys(); // retry a failed vault read on reopen
   managerOpener = opener || document.activeElement;
-  draft = structuredClone(loadOneKeys());
+  draft = structuredClone(snapshot.store || loadOneKeys());
   draft.version = ONEKEYS_VERSION;
+  migrateLegacyIdentity();
+  buildCredDraft();
   selectedId = null;
   sessionFilter = ''; sessionChecked = new Set();
+  editing = false; saving = false; revealedId = null; pkSel = null; kiSel = null;
   okmError('');
   dlg.showModal();
   openPage('ssh');
@@ -389,16 +688,18 @@ export function openManager(opener) {
 }
 
 async function onAdd() {
+  if (!canEdit()) return;
   if (draft.entries.length >= MAX_ENTRIES) {
     okmError(`OneKey limit reached (${MAX_ENTRIES}).`);
     return;
   }
+  const d = draft;
   const name = await deps.promptDialog({
     title: `Add ${activePage === 'ssh' ? 'SSH' : 'Account'} OneKey`,
     okLabel: 'Add', input: true, prefill: '',
     note: 'Unique name, up to 64 characters.',
   });
-  if (name === null) return;
+  if (name === null || draft !== d || !canEdit()) return;
   try {
     const entry = activePage === 'ssh'
       ? makeSshEntry({ name })
@@ -415,7 +716,7 @@ async function onAdd() {
     draft.entries.push(entry);
     selectedId = entry.id;
     okmError('');
-    renderList(); renderEditor(); updateToolbarState();
+    renderList(); renderEditor();
   } catch (err) {
     okmError(err.message);
   }
@@ -423,11 +724,12 @@ async function onAdd() {
 
 async function onRename() {
   const entry = currentEntry();
-  if (!entry) return;
+  if (!entry || !canEdit()) return;
+  const d = draft;
   const name = await deps.promptDialog({
     title: `Rename ${entry.kind} OneKey`, okLabel: 'Rename', input: true, prefill: entry.name,
   });
-  if (name === null) return;
+  if (name === null || draft !== d || !canEdit()) return;
   try {
     const clean = cleanEntryName(name);
     if (draft.entries.some((e) => e !== entry && e.kind === entry.kind
@@ -436,7 +738,7 @@ async function onRename() {
       return;
     }
     entry.name = clean;
-    renderList(); renderEditor(); updateToolbarState();
+    renderList(); renderEditor();
   } catch (err) { okmError(err.message); }
 }
 
@@ -449,16 +751,18 @@ function onDuplicate() {
   // candidate is actually free (a 64-char name must still duplicate).
   for (let i = 1; ; i++) {
     const suffix = i === 1 ? ' copy' : ` copy ${i}`;
-    const cand = `${entry.name.slice(0, MAX_NAME - suffix.length)}${suffix}`;
+    const candidate = `${entry.name.slice(0, 64 - suffix.length)}${suffix}`;
     if (!draft.entries.some((e) => e.kind === copy.kind
-      && e.name.toLowerCase() === cand.toLowerCase())) {
-      copy.name = cand;
+      && e.name.toLowerCase() === candidate.toLowerCase())) {
+      copy.name = candidate;
       break;
     }
   }
   draft.entries.push(copy);
+  // Duplicated entries get no credentials — the vault keys rows by entry id.
+  credDraft.delete(copy.id);
   selectedId = copy.id;
-  renderList(); renderEditor(); updateToolbarState();
+  renderList(); renderEditor();
 }
 
 function onRemove() {
@@ -470,22 +774,54 @@ function onRemove() {
   openPage(activePage);
 }
 
-function onOk() {
+async function onOk() {
   const err = validateDraft();
   if (err) { okmError(`OneKeys not saved: ${err}`); return; }
-  if (saveOneKeys(draft)) {
+  // Only touched credential rows cross IPC; untouched rows never emit nulls.
+  const edits = [];
+  for (const e of draft.entries) {
+    if (e.kind !== 'ssh') continue;
+    const c = credDraft.get(e.id);
+    if (!c || !c.touched) continue;
+    edits.push({
+      id: e.id,
+      password: !c.enabled ? null : (c.password || undefined),
+      challenges: c.challenges.map(({ id, challenge, response }) => ({ id, challenge, response })),
+    });
+  }
+  saving = true;
+  const d = draft; // a forced close while awaiting must not report on this draft
+  applyEditing();
+  try {
+    const res = await deps.api.saveOneKeys(snapshot.revision, draft, edits);
+    if (draft !== d || !$('onekey-manager').open) return;
+    snapshot = { ...res, store: res.store ?? snapshot.store };
+    // First successful native save retires the legacy localStorage copy.
+    try { localStorage.removeItem(ONEKEYS_STORAGE_KEY); } catch { /* private mode */ }
     closeManager();
     deps.setStatus('OneKeys saved.');
     if (deps.onSaved) deps.onSaved();
-  } else {
-    okmError('Could not persist OneKeys (storage unavailable).');
+  } catch (err) {
+    if (draft === d && $('onekey-manager').open) {
+      okmError(`OneKeys not saved: ${err.message}`);
+      renderEditor(); // restore genuine control states
+    }
+  } finally {
+    saving = false;
+    if ($('onekey-manager').open) applyEditing();
   }
 }
 
 export function closeManager() {
   const dlg = $('onekey-manager');
+  // Wipe any typed/revealed secret before the editor DOM drops its refs.
+  const pw = deps.$('okm-password');
+  if (pw) { pw.value = ''; pw.type = 'password'; }
   if (dlg.open) dlg.close();
   draft = null;
+  credDraft = new Map();
+  revealedId = null; pkSel = null; kiSel = null;
+  editing = false;
   if (managerOpener && managerOpener.focus) {
     try { managerOpener.focus(); } catch { /* gone */ }
     managerOpener = null;
@@ -498,18 +834,29 @@ export function wireManagerControls() {
   $('okm-dup').addEventListener('click', onDuplicate);
   $('okm-rename').addEventListener('click', onRename);
   $('okm-ok').addEventListener('click', onOk);
-  $('okm-cancel').addEventListener('click', closeManager);
-  $('okm-close')?.addEventListener('click', closeManager);
-  $('onekey-manager').addEventListener('cancel', () => { /* Escape == Cancel */ closeManager(); });
+  $('okm-cancel').addEventListener('click', () => { if (!saving) closeManager(); });
+  $('okm-close')?.addEventListener('click', () => { if (!saving) closeManager(); });
+  $('okm-lock').addEventListener('click', () => {
+    editing = !editing;
+    if (!editing) { revealedId = null; }
+    applyEditing();
+    renderEditor();
+  });
+  $('onekey-manager').addEventListener('cancel', (e) => {
+    /* Escape == Cancel, but never mid-save */
+    if (saving) { e.preventDefault(); return; }
+    closeManager();
+  });
   $('onekey-manager').addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
     e.preventDefault(); e.stopPropagation();
-    closeManager();
+    if (!saving) closeManager();
   });
   for (const b of document.querySelectorAll('.okm-tab')) {
     b.addEventListener('click', () => openPage(b.dataset.okm));
   }
 }
+
 
 // ---------- account response dialog ----------
 

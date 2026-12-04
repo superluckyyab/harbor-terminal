@@ -4,6 +4,7 @@ import { createReadStream } from 'node:fs';
 import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { smokeOnekeys } from './smoke-onekeys.mjs';
 import {
   startSshFixture, FIXTURE_USER, FIXTURE_PASSWORD, REMOTE_HOME, REMOTE_INBOX,
 } from './ssh-fixture.mjs';
@@ -93,7 +94,7 @@ async function installFixtureDialogs(inspector, { fingerprint, localDir, port, p
   }
 }
 
-export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, inspector, capture = async () => {} }) {
+export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, inspector, capture = async () => {}, profile }) {
   const out = path.join(scratch, 'outbound');
   const received = path.join(scratch, 'received');
   const serverDir = path.join(scratch, 'peer-files');
@@ -373,6 +374,8 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     `));
     assert.equal(fixture.authentications, 1);
     console.log('Packaged automatic ZMODEM: real rz and sz, multi-file byte equality, cancellation, >64 MiB staged resume and resumed SSH shell passed.');
+    await smokeOnekeys({ cdp, evaluate, waitFor, capture, fixture, profile });
+    console.log('Packaged OneKeys: locked Manager, vault save/reveal/cancel, endpoint detach and saved-password SSH login passed.');
   } catch (err) {
     console.error('Transfer status:', await evaluate("document.querySelector('#transfer-jobs .transfer-summary')?.textContent ?? ''").catch(() => ''), await text('zmodem-auto-text').catch(() => ''));
     console.error('lrzsz peers:', fixture.peerRuns);

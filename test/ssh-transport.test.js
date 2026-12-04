@@ -289,3 +289,45 @@ test('pause and resume keep shell bytes ordered and leave SFTP responsive', { ti
   await second;
   assert.equal(Buffer.concat(received).toString(), 'firstsecond');
 });
+
+test('saved OneKey password authenticates once with no ask after host trust', async (t) => {
+  const { port } = await startServer(t);
+  const got = { calls: 0 };
+  const { deps, calls } = depsFor(t, {
+    ask: () => { calls.ask.push(1); return Promise.resolve(['should-not-be-used']); },
+  });
+  deps.oneKeyAnswers = (username, prompts) => { got.calls += 1; return Promise.resolve(['testpass']); };
+  const tr = createSshTransport({ host: '127.0.0.1', user: 'u', port }, deps);
+  await tr.start();
+  assert.equal(calls.verify, 1);
+  assert.equal(got.calls, 1);
+  assert.equal(calls.ask.length, 0); // preset answered; no manual prompt
+  tr.kill();
+});
+
+test('stale saved password tries once, then falls back to manual ask', async (t) => {
+  const { port, seen } = await startServer(t);
+  const { deps, calls } = depsFor(t, {
+    ask: () => { calls.ask.push(1); return Promise.resolve(['testpass']); },
+  });
+  deps.oneKeyAnswers = () => Promise.resolve(['wrong-pass']);
+  const tr = createSshTransport({ host: '127.0.0.1', user: 'u', port }, deps);
+  await tr.start();
+  assert.equal(calls.ask.length, 1); // one manual prompt after the failed preset
+  assert.deepEqual(seen.methods, ['none', 'password', 'password']);
+  tr.kill();
+});
+
+test('rejected host key never calls the credential getter', async (t) => {
+  const { port } = await startServer(t);
+  let okCalls = 0;
+  const { deps, calls } = depsFor(t, {
+    verifyHost: () => { calls.verify += 1; return Promise.resolve(false); },
+  });
+  deps.oneKeyAnswers = () => { okCalls += 1; return Promise.resolve(['testpass']); };
+  const tr = createSshTransport({ host: '127.0.0.1', user: 'u', port }, deps);
+  await assert.rejects(tr.start());
+  assert.equal(okCalls, 0);
+  assert.equal(calls.ask.length, 0);
+  tr.kill();
+});

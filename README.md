@@ -62,6 +62,15 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   preferences to localStorage. Restore is manual-only and starts remote
   sessions on confirmation (a spawned tab may still be connecting) —
   nothing auto-opens on startup
+- Resizable dock edges: the left Explorer/Filer, right Session/Outline,
+  and bottom Shell/Sender edges have thin drag separators (pointer,
+  arrow-key ±8px, Home/End bounds, Enter/double-click reset, persisted in
+  `harbor.dock-sizes.v1`); the center workbench keeps a minimum reserve.
+- Terminal font zoom (View menu): ⌘+/⌘− on macOS and Ctrl++/Ctrl+- on
+  Windows match the installed WindTerm keymap (Cmd is also accepted on
+  macOS); the reset shortcut (⌘0/Ctrl+0) is a Harbor addition. Applies to
+  every pane, persists via `harbor.terminal-font.v1`, never while a text
+  field is focused
 - SSH forwarding manager: local (`-L`), remote (`-R`, server-side bind —
   sshd `GatewayPorts` policy applies, trusted servers only), and dynamic
   (`-D` SOCKS) modes; all binds fixed to 127.0.0.1, `ssh_config` bypassed
@@ -78,14 +87,19 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
 - Command Palette (⌘⇧P) over a safe action subset and an Open Tabs
   switcher (⌘⇧O) filtering live tabs by title/endpoint; Close Tabs to
   Right terminates the tabs after the active one with an explicit confirm
-- OneKeys (Tool > OneKeys…, ⌘T/⌘K): SSH presets (username + identity
-  *file path* — OpenSSH still handles the key itself) and Account presets
-  (literal sequential prompts + per-connection replies); bindings attach
-  to exact profile+endpoint fingerprints (incl. serial path and SSH
-  jump endpoint) via the Manager's Sessions page.
-  No credentials, key bytes, or replies are ever stored
-- Quick Bar (View ▸ Quick Bar) + Quick Commands manager (Tool menu): named
-  groups of send-text commands with labels, fixed icon glyphs, optional
+- OneKeys (Tool > OneKeys…, ⌘T/⌘K): SSH presets (username, per-OS identity
+  *file path* — OpenSSH still handles the key itself — and, for the
+  built-in SSH client only, an optional saved password plus
+  keyboard-interactive challenge/response rules kept in the OS credential
+  store behind the Manager's edit lock) and Account presets (literal
+  sequential prompts + per-connection replies); bindings attach to exact
+  profile+endpoint fingerprints (incl. serial path, SSH jump endpoint and
+  the dialog's user/jump-user/client fields) via the Manager's Sessions
+  page. Key bytes are never stored; Account replies are never persisted
+- Quick Bar (anchored in the status strip, options menu ▸ Quick Commands…
+  or Tool menu): named groups of send-text commands with labels, icon glyphs, a
+  Send/Send Literal × ±Enter Type selector, system scope (Options popup),
+  strict backslash escapes (strict set: \ \0 \a \b \t \n \v \f \r,
   backslash escapes (strict set: \\ \0 \a \b \t \n \v \f \r,
   octal \NNN, \xHH, \uHHHH, \cX, \mX), append-Enter, and per-command
   system scope. Sends go to the focused Sender target only — control-code
@@ -206,8 +220,12 @@ This is **not** a WindTerm clone and does not claim parity. Notable gaps:
   one authenticated connection carries the shell, SFTP, SCP and ZMODEM,
   and host keys are verified against Harbor's own SHA-256 trust store with
   an explicit trust prompt on first connect — `known_hosts` and
-  `ssh_config` are not consulted. No credentials are stored either way;
-  password/passphrase buffers are wiped after each attempt.
+  `ssh_config` are not consulted. Password/passphrase buffers are wiped
+  after each attempt; only explicit SSH OneKey presets may hold a saved
+  password or challenge responses — OS-encrypted via safeStorage in
+  `onekeys.v1.json`, usable by the Built-in client only (on an unsigned
+  macOS build the first save may show a system Keychain authorization
+  prompt — approving it is conditional consent, not a Harbor feature).
 - TCP and Telnet use direct sockets with strict host/port validation and a
   ~10s connect timeout; Telnet implements incremental RFC 854 parsing in
   `telnet.cjs`. Both display a plaintext warning before connecting.

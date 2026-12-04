@@ -164,6 +164,24 @@ jobs:
           ditto -x -k "$archive" "$extracted"
           executable="$extracted/Harbor Terminal.app/Contents/MacOS/Harbor Terminal"
           lipo "$executable" -verify_arch arm64
+          # Exercise real Keychain encryption without old ACLs tied to a
+          # different ad-hoc build. Only change settings on this CI runner.
+          previous_default="$(security default-keychain -d user 2>/dev/null | sed -E 's/^[[:space:]]*"|"$//g' || true)"
+          previous_keychains=()
+          while IFS= read -r keychain; do
+            previous_keychains+=("$keychain")
+          done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"|"$//g')
+          restore_keychains() {
+            security list-keychains -d user -s ${previous_keychains[@]+"${previous_keychains[@]}"}
+            security default-keychain -d user -s ${previous_default:+"$previous_default"}
+          }
+          trap restore_keychains EXIT
+          smoke_keychain="$extracted/smoke.keychain-db"
+          smoke_keychain_password="$(openssl rand -hex 24)"
+          security create-keychain -p "$smoke_keychain_password" "$smoke_keychain"
+          security list-keychains -d user -s "$smoke_keychain"
+          security default-keychain -d user -s "$smoke_keychain"
+          security unlock-keychain -p "$smoke_keychain_password" "$smoke_keychain"
           node .github/scripts/smoke-package.mjs "$executable"
           shasum -a 256 "$archive"
       - name: Smoke-test extracted Windows ZIP
