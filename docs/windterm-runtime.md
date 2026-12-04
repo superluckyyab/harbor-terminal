@@ -147,10 +147,11 @@ reference still differ; no pixel-equality claim is made.
   Electron 45 stores the OS key under service `harbor-terminal Safe
   Storage`, account `harbor-terminal Key`; its upstream migration can copy
   an older unsuffixed account to that name and then remove the old item.
-  The macOS packaged smoke pre-creates that disposable random key item in
-  a disposable keychain because a headless runner cannot approve the GUI
-  prompt; this validates real encryption/decryption, not production
-  signing or ACL behavior. The legacy `harbor.onekeys.v1` localStorage
+  The macOS packaged smoke uses Chromium's in-memory `--use-mock-keychain`
+  test double because a headless runner cannot approve the GUI prompt; this
+  still validates the async encryption/decryption and vault logic, not
+  production signing, real Keychain storage, or ACL behavior. The legacy
+  `harbor.onekeys.v1` localStorage
   copy is dropped on the first successful save. No reply, key, or
   plaintext credential material is ever persisted.
 - At a 1180×760 Harbor viewport the 704×657 Manager and 640×636 New

@@ -156,7 +156,6 @@ jobs:
         if: runner.os == 'macOS'
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
-          HARBOR_DEBUG_SAFE_STORAGE: '1'
         run: |
           set -euo pipefail
           archive="dist/Harbor-Terminal-$VERSION-macos-arm64.zip"
@@ -165,41 +164,6 @@ jobs:
           ditto -x -k "$archive" "$extracted"
           executable="$extracted/Harbor Terminal.app/Contents/MacOS/Harbor Terminal"
           lipo "$executable" -verify_arch arm64
-          # Exercise real Keychain encryption without old ACLs tied to a
-          # different ad-hoc build. Only change settings on this CI runner.
-          previous_default="$(security default-keychain -d user 2>/dev/null | sed -E 's/^[[:space:]]*"|"$//g' || true)"
-          previous_keychains=()
-          while IFS= read -r keychain; do
-            previous_keychains+=("$keychain")
-          done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"|"$//g')
-          restore_keychains() {
-            security list-keychains -d user -s ${previous_keychains[@]+"${previous_keychains[@]}"}
-            security default-keychain -d user -s ${previous_default:+"$previous_default"}
-          }
-          trap restore_keychains EXIT
-          smoke_keychain="$extracted/smoke.keychain-db"
-          smoke_keychain_password="$(openssl rand -hex 24)"
-          security create-keychain -p "$smoke_keychain_password" "$smoke_keychain"
-          security list-keychains -d user -s "$smoke_keychain"
-          security default-keychain -d user -s "$smoke_keychain"
-          security unlock-keychain -p "$smoke_keychain_password" "$smoke_keychain"
-          # Pre-create Electron's OSCrypt key item in this disposable keychain.
-          # Otherwise the ad-hoc build's first Keychain access opens a GUI
-          # authorization dialog that a headless CI runner cannot answer. The
-          # random key is disposable too; encryption/decryption itself is real.
-          safe_storage_key="$(openssl rand -base64 16 | tr -d '\r\n')"
-          security add-generic-password \
-            -a 'harbor-terminal Key' -s 'harbor-terminal Safe Storage' \
-            -w "$safe_storage_key" -A "$smoke_keychain"
-          cdhash="$(codesign -d --verbose=4 "$executable" 2>&1 | awk -F= '/^CDHash=/{print $2; exit}')"
-          if ! [[ "$cdhash" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Could not determine the smoke executable CDHash." >&2
-            exit 1
-          fi
-          security set-generic-password-partition-list \
-            -a 'harbor-terminal Key' -s 'harbor-terminal Safe Storage' \
-            -S "apple-tool:,apple:,cdhash:$cdhash" \
-            -k "$smoke_keychain_password" "$smoke_keychain"
           node .github/scripts/smoke-package.mjs "$executable"
           shasum -a 256 "$archive"
       - name: Smoke-test extracted Windows ZIP

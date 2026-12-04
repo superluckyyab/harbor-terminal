@@ -886,30 +886,21 @@ ipcMain.handle('filer:choose', async (event) => {
 // metadata with safeStorage-encrypted credential rows. Lazily created;
 // every grant re-checks frame ownership across each async boundary.
 let oneKeyStore = null;
-const debugSafeStorage = process.env.HARBOR_DEBUG_SAFE_STORAGE === '1'
-  ? (stage) => console.error(`[safeStorage smoke] ${stage}`)
-  : () => {};
 function getOneKeyStore() {
   if (!oneKeyStore) {
     oneKeyStore = createOneKeyStore(
       path.join(app.getPath('userData'), 'onekeys.v1.json'), {
         async encrypt(text) {
-          debugSafeStorage('encrypt: availability start');
           const available = ['darwin', 'win32'].includes(process.platform)
             && await safeStorage.isAsyncEncryptionAvailable();
-          debugSafeStorage(`encrypt: availability ${available}`);
           if (!available) {
             throw new Error('OS credential storage is unavailable');
           }
-          debugSafeStorage('encrypt: start');
           const cipher = await safeStorage.encryptStringAsync(text);
-          debugSafeStorage(`encrypt: done (${cipher.length} bytes)`);
           return cipher;
         },
         async decrypt(buffer) {
-          debugSafeStorage('decrypt: start');
           const { result } = await safeStorage.decryptStringAsync(buffer);
-          debugSafeStorage('decrypt: done');
           return result;
         },
       });

@@ -28,6 +28,9 @@ const child = spawn(executable, [
   `--user-data-dir=${profile}`,
   '--remote-debugging-address=127.0.0.1',
   '--remote-debugging-port=0',
+  // Chromium's own keychain test double keeps the encryption path real while
+  // avoiding GUI-only authorization for an unsigned CI build.
+  ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
   ...(rz ? ['--inspect=127.0.0.1:0'] : []),
   '--disable-gpu',
 ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
