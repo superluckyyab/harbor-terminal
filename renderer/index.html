@@ -22,12 +22,16 @@
 <div id="workbench-stack" class="workbench-stack">
 <div class="workbench" id="workbench">
   <aside class="dock dock-left" id="dock-left">
-    <section class="pane-box" id="explorer-box">
+    <div class="dock-tabs" role="tablist" aria-label="Explorer and Filer panels">
+      <button type="button" class="panel-tab active" id="dock-tab-explorer" role="tab" aria-selected="true" aria-controls="explorer-box" data-dock-side="left" data-dock-panel="explorer">Explorer</button>
+      <button type="button" class="panel-tab" id="dock-tab-filer" role="tab" aria-selected="false" aria-controls="filer-box" data-dock-side="left" data-dock-panel="filer" tabindex="-1">Filer</button>
+    </div>
+    <section class="pane-box" id="explorer-box" role="tabpanel" aria-labelledby="dock-tab-explorer">
       <header class="pane-head"><span class="sq sq-pink"></span>Explorer<span class="pane-tools"><button type="button" class="pt-btn" id="explorer-gear" title="Explorer">…</button></span></header>
       <input class="filter" id="explorer-filter" type="text" placeholder="Filter" aria-label="Filter open sessions">
       <ul class="dock-list" id="explorer-list"></ul>
     </section>
-    <section class="pane-box" id="filer-box">
+    <section class="pane-box" id="filer-box" role="tabpanel" aria-labelledby="dock-tab-filer" hidden>
       <header class="pane-head"><span class="sq sq-blue"></span>Filer</header>
       <div class="filer-toolbar">
         <input class="filter" id="filer-filter" type="text" placeholder="Filter" aria-label="Filter filer">
@@ -84,6 +88,7 @@
           <span class="ctx-sep">▸</span>
           <span id="ctx-target" class="ctx-target">no session</span>
           <span class="ctx-spacer"></span>
+          <button type="button" id="btn-remote-filer" class="ctx-btn" title="Open Remote Filer" aria-label="Open Remote Filer" disabled>▤</button>
           <button type="button" id="btn-reconnect" class="ctx-btn" title="Reconnect" aria-label="Reconnect" disabled>↻</button>
         </span>
       </div>
@@ -102,12 +107,16 @@
     </div>
   </div>
   <aside class="dock dock-right" id="dock-right">
-    <section class="pane-box" id="session-box">
+    <div class="dock-tabs" role="tablist" aria-label="Session and Outline panels">
+      <button type="button" class="panel-tab active" id="dock-tab-session" role="tab" aria-selected="true" aria-controls="session-box" data-dock-side="right" data-dock-panel="session">Session</button>
+      <button type="button" class="panel-tab" id="dock-tab-outline" role="tab" aria-selected="false" aria-controls="outline-box" data-dock-side="right" data-dock-panel="outline" tabindex="-1">Outline</button>
+    </div>
+    <section class="pane-box" id="session-box" role="tabpanel" aria-labelledby="dock-tab-session">
       <header class="pane-head"><span class="sq sq-blue"></span>Session<span class="pane-tools"><button type="button" class="pt-btn" id="btn-new-session-dock" title="New Session">+</button></span></header>
       <input class="filter" id="session-filter" type="text" placeholder="Filter" aria-label="Filter saved sessions">
       <ul class="dock-list" id="session-list"></ul>
     </section>
-    <section class="pane-box" id="outline-box">
+    <section class="pane-box" id="outline-box" role="tabpanel" aria-labelledby="dock-tab-outline" hidden>
       <header class="pane-head"><span class="sq sq-gray"></span>Outline<span class="pane-tools"><button type="button" class="pt-btn" id="btn-bookmark" title="Bookmark cursor line">+</button></span></header>
       <input class="filter" id="outline-filter" type="text" placeholder="Filter" aria-label="Filter outline">
       <div class="dock-body" id="outline-body"><span class="quiet">No outline</span></div>
@@ -165,14 +174,14 @@
   <div id="resize-bottom" class="dock-grip grip-bottom" role="separator" tabindex="0" aria-label="Resize bottom dock" aria-orientation="horizontal" aria-controls="dock-bottom"></div>
 </div>
 </div>
-<section id="transfer-dock" class="transfer-dock" aria-label="SFTP transfers" hidden>
+<section id="transfer-dock" class="transfer-dock" aria-label="File transfers" hidden>
   <header class="pane-head transfer-head">
     <span class="sq transfer-dot" aria-hidden="true"></span>Transfer
-    <span class="quiet" id="transfer-empty">No SFTP transfers.</span>
+    <span class="quiet" id="transfer-empty">No file transfers.</span>
     <span class="pane-tools"><button type="button" class="pt-btn" id="transfer-clear" disabled>Clear finished</button>
       <button type="button" class="pt-btn" id="transfer-hide" title="Hide Transfer" aria-label="Hide Transfer">×</button></span>
   </header>
-  <ol id="transfer-jobs" aria-label="Recent SFTP transfers"></ol>
+  <ol id="transfer-jobs" aria-label="Recent file transfers"></ol>
 </section>
 <div class="quickbar" id="quickbar" hidden>
   <details id="qb-options" class="pt-menu">
@@ -620,10 +629,10 @@
   <header class="modal-head"><span id="mouse-dlg-title">Terminal Mouse</span><button type="button" id="mouse-close" class="pt-btn" aria-label="Close">×</button></header>
   <div class="modal-body">
     <label class="check"><input type="checkbox" id="mouse-copyOnSelect"> Copy selection to clipboard on left-drag select</label>
-    <label class="check"><input type="checkbox" id="mouse-pasteOnRight"> Right-click pastes (single-line sends directly)</label>
+    <label class="check"><input type="checkbox" id="mouse-pasteOnRight"> Alt+right-click pastes; right-click opens terminal actions</label>
     <label class="check"><input type="checkbox" id="mouse-pasteOnMiddle"> Middle-click pastes (single-line sends directly)</label>
     <label class="check"><input type="checkbox" id="mouse-hideWhileTyping"> Hide pointer while typing</label>
-    <div class="note">All options are off by default and apply to terminal panes only. Paste never adds Enter; multi-line text still opens the review dialog.</div>
+    <div class="note">All options are off by default and apply to terminal panes only. Paste never adds Enter; multi-line text still opens the review dialog. Right-click opens the terminal action menu unless Alt is held for quick paste.</div>
     <div class="pt-actions">
       <button type="button" id="mouse-apply" class="pt-btn accent">Apply</button>
       <button type="button" id="mouse-cancel" class="pt-btn">Cancel</button>

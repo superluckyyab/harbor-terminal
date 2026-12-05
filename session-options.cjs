@@ -353,6 +353,14 @@ function resolveTunnel(options, platform = process.platform) {
   const user = validateUsername(options.user);
   const port = validatePort(options.port);
   const localPort = validateTcpPort(options.localPort);
+  // Validate every renderer-controlled field before resolving a platform
+  // executable, so invalid input reports the input error on every platform.
+  let remoteHost = null;
+  let remotePort = null;
+  if (mode !== 'dynamic') {
+    remoteHost = validateHost(options.remoteHost);
+    remotePort = validateTcpPort(options.remotePort);
+  }
   const executable = resolveOpenSshExecutable('ssh', platform);
   const args = [
     '-F', 'none',
@@ -368,8 +376,6 @@ function resolveTunnel(options, platform = process.platform) {
     args.push('-D', `127.0.0.1:${localPort}`);
     label = `SOCKS 127.0.0.1:${localPort}${via}`;
   } else {
-    const remoteHost = validateHost(options.remoteHost);
-    const remotePort = validateTcpPort(options.remotePort);
     const fwdHost = net.isIP(remoteHost) === 6 ? `[${remoteHost}]` : remoteHost;
     if (mode === 'local') {
       args.push('-L', `127.0.0.1:${localPort}:${fwdHost}:${remotePort}`);

@@ -247,8 +247,10 @@ test('trash snapshot/verify pins dev+ino: replacement or emptied dir is refused'
   assert.equal(snap.kind, 'file');
   // same entry verifies
   assert.equal(await trashVerify(real, '', 'victim.txt', snap), snap.abs);
-  // replaced entry (same name, new inode) is refused
-  await fsp.unlink(snap.abs);
+  // replaced entry (same name, new inode) is refused. Keep the original
+  // inode allocated under a backup name so the filesystem cannot reuse it
+  // for the replacement between unlink and create.
+  await fsp.rename(snap.abs, path.join(real, 'victim.original'));
   await fsp.writeFile(snap.abs, 'v2');
   await assert.rejects(trashVerify(real, '', 'victim.txt', snap), /changed/);
 

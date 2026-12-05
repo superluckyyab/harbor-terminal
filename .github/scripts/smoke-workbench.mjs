@@ -26,6 +26,17 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
     await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: at.x, y: at.y, button: 'left', clickCount: 1 });
     await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', clickCount: 1 });
   }
+  async function trustedRightClick(selector) {
+    const at = await point(selector);
+    assert.ok(at, `${selector} hit-testable`);
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: at.x, y: at.y, button: 'right', clickCount: 1 });
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'right', clickCount: 1 });
+  }
+  async function clickAt(at, label) {
+    assert.ok(at, `${label} hit-testable`);
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+  }
   async function drag(selector, dx, dy) {
     const at = await point(selector);
     assert.ok(at, `grip ${selector} hit-testable`);
@@ -93,6 +104,18 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
   assert.equal(await evaluate(
     `document.querySelectorAll('#terminal-area .pane.active .xterm, #terminal-area .pane.split-secondary .xterm').length`),
     2, 'active + split-secondary center panes');
+  const typeKeys = async (text) => {
+    for (const key of text) {
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key, text: key });
+      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key });
+    }
+  };
+  const pressEnterKey = async () => {
+    await cdp('Input.dispatchKeyEvent', {
+      type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
+    });
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
+  };
   const mod = process.platform === 'darwin' ? 4 : 2; // meta / ctrl
   const originalFonts = await fontSizes();
   assert.deepEqual(originalFonts, ['13px', '13px', '13px'], 'fresh terminals use the larger default');
@@ -109,6 +132,58 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
   await sleep(200);
   assert.deepEqual(await fontSizes(), originalFonts, 'filter input blocks zoom');
   await evaluate(`${byId('explorer-filter')}.blur()`);
+
+  // ---- per-terminal typed Outline isolation ----
+  const centerRowText = `[...document.querySelectorAll('#terminal-area .xterm-rows > div')].map(r => r.textContent).join(' ')`;
+  const typeCommand = async (command, marker) => {
+    await typeKeys(command);
+    await pressEnterKey();
+    await waitFor(`${marker} output`, () => evaluate(`${centerRowText}.includes(${JSON.stringify(marker)})`));
+  };
+  const outlineText = `document.getElementById('outline-body').textContent`;
+  await evaluate(`document.getElementById('dock-tab-outline').click()`);
+  await evaluate(`document.querySelector('#terminal-area .pane.active .xterm textarea').focus()`);
+  await typeCommand('echo __outline_two__', '__outline_two__');
+  await evaluate(`document.querySelectorAll('#tabs .tab')[0].click()`);
+  await waitFor('first center tab active', () => evaluate(
+    `document.querySelectorAll('#tabs .tab')[0]?.getAttribute('aria-selected') === 'true'`));
+  await waitFor('first center terminal focused', () => evaluate(
+    `document.querySelector('#terminal-area .pane.active .xterm textarea') === document.activeElement`));
+  await typeCommand('echo __outline_one__', '__outline_one__');
+  await waitFor('first terminal outline only', () => evaluate(
+    `${outlineText}.includes('echo __outline_one__')`));
+  assert.equal(await evaluate(`${outlineText}.includes('echo __outline_two__')`), false,
+    'second terminal command is isolated from the first outline');
+  await evaluate(`document.querySelectorAll('#tabs .tab')[1].click()`);
+  await waitFor('second center terminal focused', () => evaluate(
+    `document.querySelector('#terminal-area .pane.active .xterm textarea') === document.activeElement`));
+  await waitFor('second terminal outline only', () => evaluate(
+    `${outlineText}.includes('echo __outline_two__')`));
+  assert.equal(await evaluate(`${outlineText}.includes('echo __outline_one__')`), false,
+    'first terminal command is isolated from the second outline');
+
+  // ---- terminal right-click properties menu ----
+  await trustedRightClick('#terminal-area .pane.active');
+  await waitFor('terminal context menu', () => evaluate(`Boolean(document.querySelector('.popup-menu'))`));
+  const menuText = await evaluate(`[...document.querySelectorAll('.popup-menu button')].map(b => b.textContent).join('|')`);
+  for (const item of ['Copy', 'Paste…', 'Select All', 'Open Remote Filer', 'Rename…', 'Duplicate', 'Reconnect', 'Properties…', 'Close']) {
+    assert.ok(menuText.includes(item), `terminal menu contains ${item}`);
+  }
+  assert.equal(await evaluate(`[...document.querySelectorAll('.popup-menu button')].find(b => b.textContent === 'Open Remote Filer').disabled`),
+    true, 'local terminal cannot open a Remote Filer');
+  const propertiesAt = await evaluate(`(() => {
+    const b = [...document.querySelectorAll('.popup-menu button')].find(x => x.textContent === 'Properties…');
+    const r = b.getBoundingClientRect();
+    const x = Math.round(r.x + r.width / 2), y = Math.round(r.y + r.height / 2);
+    return b.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+  })()`);
+  await clickAt(propertiesAt, 'terminal Properties menu item');
+  await waitFor('terminal properties dialog', () => evaluate(`document.getElementById('prompt-dialog').open
+    && document.getElementById('prompt-title').textContent === 'Terminal Properties'`));
+  assert.match(await evaluate(`document.getElementById('prompt-note').textContent`), /Protocol: local/);
+  assert.match(await evaluate(`document.getElementById('prompt-note').textContent`), /Credential secrets are never shown/);
+  await trustedClick('#prompt-close');
+  await waitFor('terminal properties closed', () => evaluate(`!document.getElementById('prompt-dialog').open`));
 
   // ---- Quick Commands: manager + scoped bar send ----
   await evaluate(`(() => {
@@ -230,8 +305,6 @@ async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
               ['.menu-label', '.menubar'], ['#bottom-tabs .tab', '#bottom-shell-view .tab-bar'],
               ['#qb-options > summary', '#quickbar'], ['#qb-buttons .qb-cmd', '#quickbar'],
               ['#status', '.status-strip'], ['#st-clock', '.status-strip'],
-              ['#explorer-list li.quiet', '#explorer-list'], ['#session-list li.quiet', '#session-list'],
-              ['#filer-body .quiet', '#filer-body'], ['#outline-body .quiet', '#outline-body'],
             ]) {
               const node = el(selector);
               if (!node) { out.push(selector + ' is missing'); continue; }
@@ -243,6 +316,28 @@ async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
               if (parseFloat(getComputedStyle(node).fontSize) < 12 || text.height <= 0 ||
                   text.top < edge.top - 1 || text.bottom > edge.bottom + 1 ||
                   text.left < edge.left - 1 || text.right > edge.left + parent.clientLeft + parent.clientWidth + 1) {
+                out.push(selector + ' text is too small or clipped');
+              }
+            }
+            for (const [tab, selector, container] of [
+              ['dock-tab-explorer', '#explorer-list li.quiet', '#explorer-list'],
+              ['dock-tab-filer', '#filer-body .quiet', '#filer-body'],
+              ['dock-tab-session', '#session-list li.quiet', '#session-list'],
+              ['dock-tab-outline', '#outline-body .quiet, #outline-body li', '#outline-body'],
+            ]) {
+              document.getElementById(tab).click();
+              const node = el(selector);
+              if (!node) { out.push(selector + ' is missing'); continue; }
+              const parent = el(container);
+              const edge = parent.getBoundingClientRect();
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              const text = range.getBoundingClientRect();
+              // Long command rows intentionally ellipsize horizontally in a
+              // narrow dock; readability regression coverage here is font
+              // size and vertical clipping, not full-width visibility.
+              if (parseFloat(getComputedStyle(node).fontSize) < 12 || text.height <= 0 ||
+                  text.top < edge.top - 1 || text.bottom > edge.bottom + 1) {
                 out.push(selector + ' text is too small or clipped');
               }
             }
@@ -261,6 +356,8 @@ async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
       }
       await capture(`readable-workbench-${width}x${height}`);
     }
+    assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem('harbor.dock-tabs.v1'))`),
+      { left: 'filer', right: 'outline' }, 'stacked panel selection persists');
   } finally {
     await cdp('Emulation.clearDeviceMetricsOverride');
     if (!await transferHidden()) await evaluate(toggleTransfer);

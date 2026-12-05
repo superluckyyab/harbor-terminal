@@ -1,4 +1,4 @@
-// SFTP Transfer dock: one bounded history of main-driven transfer-state
+// File Transfer dock: one bounded history of main-driven transfer-state
 // events. Main owns the job; this only renders bounded, sanitized fields.
 
 const MAX_JOBS = 20;
@@ -34,7 +34,7 @@ export function createTransferDock({ $, api, fmtBytes, setStatus, layout, refres
       cancelPending: false, cancelable: false, since: null, phase: m.phase };
     const up = m.direction === 'upload';
     item.querySelector('.transfer-icon').textContent = up ? '\u2191' : '\u2193';
-    job.progress.setAttribute('aria-label', up ? 'SFTP upload progress' : 'SFTP download progress');
+    job.progress.setAttribute('aria-label', up ? 'upload progress' : 'download progress');
     job.cancel.addEventListener('click', async (e) => {
       if (!e.isTrusted || job.cancel.disabled || FINAL.has(job.phase)) return;
       job.cancelPending = job.cancel.disabled = true;

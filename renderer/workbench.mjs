@@ -4,6 +4,7 @@
 
 export const DOCK_SIZE_KEY = 'harbor.dock-sizes.v1';
 export const TERMINAL_FONT_KEY = 'harbor.terminal-font.v1';
+export const DOCK_TAB_KEY = 'harbor.dock-tabs.v1';
 export const DEFAULT_FONT_SIZE = 13;
 
 // A stored dock-size payload: object only, integer pixels, per-edge bounds.
@@ -15,6 +16,16 @@ export function cleanDockSizes(raw) {
     if (typeof v !== 'number' || !Number.isInteger(v) || v > 1920) continue;
     if (name === 'bottom' ? v >= 90 : v >= 96) out[name] = v;
   }
+  return out;
+}
+
+// Stacked side-dock panels. Unknown/malformed entries fall back to the
+// first panel in each pair; persisted objects never gain extra keys.
+export function cleanDockTabs(raw) {
+  const out = { left: 'explorer', right: 'session' };
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  if (raw.left === 'filer') out.left = 'filer';
+  if (raw.right === 'outline') out.right = 'outline';
   return out;
 }
 

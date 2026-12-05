@@ -79,8 +79,21 @@ body {
 .dock { display: flex; flex-direction: column; background: var(--chrome); min-width: 0; }
 .dock-left { flex: 0 0 16.5%; border-right: 1px solid var(--sep-left); box-shadow: inset -1px 0 0 var(--sep-left2); min-width: 110px; }
 .dock-right { flex: 0 0 16.5%; border-left: 1px solid var(--sep-right); min-width: 110px; }
-.pane-box { display: flex; flex-direction: column; flex: 1 1 50%; min-height: 0; }
-.pane-box + .pane-box { border-top: 1px solid var(--sep-right); }
+.pane-box { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.pane-box[hidden] { display: none; }
+.dock-tabs {
+  display: flex; align-items: stretch; height: 25px; flex: 0 0 25px;
+  background: var(--bar); border-bottom: 1px solid var(--border);
+}
+.panel-tab {
+  flex: 1; border: none; border-right: 1px solid var(--border); background: transparent;
+  color: var(--muted); font: inherit; font-size: var(--ui-font-size); padding: 0 8px;
+  text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.panel-tab:last-child { border-right: none; }
+.panel-tab:hover { color: var(--text); background: var(--bar2); }
+.panel-tab.active { color: var(--text); background: var(--chrome); box-shadow: inset 0 -2px 0 var(--accent); }
+.panel-tab:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .pane-head {
   display: flex; align-items: center; height: 24px; flex: 0 0 24px; padding: 0 6px;
   background: var(--chrome); color: var(--text); font-size: 11px;
@@ -281,16 +294,37 @@ dialog.pastemodal .okm-error { margin: 0 10px 4px; }
 /* ---------- status strip ---------- */
 .status-strip {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  min-height: 26px; flex: 0 0 auto; padding: 2px 10px;
+  height: 28px; min-height: 28px; max-height: 28px; flex: 0 0 28px; padding: 0 10px;
+  box-sizing: border-box; overflow: hidden;
   background: var(--chrome); border-top: 1px solid var(--line-status);
-  font: var(--ui-font-size)/18px Menlo, Consolas, monospace;
+  font: var(--ui-font-size)/28px Menlo, Consolas, monospace;
 }
-.status-msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 28px; }
 .status-msg.error { color: var(--danger); }
 .status-right { display: flex; align-items: center; min-width: 0; max-width: 70%; gap: 10px; white-space: nowrap; }
 .st { flex: none; color: var(--muted); }
 #st-session { flex: 0 1 auto; min-width: 0; max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
 .st-brand { color: var(--text); }
+
+
+/* ---------- transient context menus ---------- */
+.popup-menu {
+  position: fixed; z-index: 380; min-width: 170px; max-width: min(300px, calc(100vw - 8px));
+  max-height: calc(100vh - 8px); overflow-y: auto; padding: 3px 0;
+  background: var(--bar2); border: 1px solid var(--border);
+  box-shadow: 0 4px 14px var(--shadow); font: inherit;
+}
+.popup-menu button {
+  display: block; width: 100%; border: none; background: none; color: var(--text);
+  font: inherit; text-align: left; padding: 4px 14px; white-space: nowrap;
+}
+.popup-menu button:hover:not(:disabled), .popup-menu button:focus-visible {
+  background: var(--accent); color: var(--accent-text); outline: none;
+}
+.popup-menu button:disabled { color: var(--muted); }
+.popup-menu button.danger:hover:not(:disabled),
+.popup-menu button.danger:focus-visible { background: var(--danger); color: #fff; }
+.popup-menu .sep { height: 1px; margin: 3px 0; background: var(--border); }
 
 /* ---------- modal ---------- */
 .modal-overlay {
@@ -330,6 +364,9 @@ dialog.pastemodal .okm-error { margin: 0 10px 4px; }
 }
 .modal-actions { display: flex; justify-content: flex-end; padding-top: 4px; }
 dialog.modal { padding: 0; margin: auto; color: var(--text); }
+#prompt-note { padding: 9px 12px 4px; font-size: 11px; line-height: 1.45; white-space: pre-line; overflow-wrap: anywhere; }
+#prompt-input, #prompt-select { width: calc(100% - 24px); margin: 5px 12px 0; box-sizing: border-box; }
+#prompt-dialog .modal-actions { padding: 9px 12px 11px; }
 dialog.modal::backdrop { background: rgba(0,0,0,.45); }
 dialog.palette { width: min(440px, 92vw); }
 dialog.palette .filter { margin: 8px 10px 4px; width: calc(100% - 20px); box-sizing: border-box; }

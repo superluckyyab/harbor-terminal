@@ -21,6 +21,7 @@ const tf = require('./transfer-file.cjs');
 const { createSshZmodem } = require('./ssh-zmodem.cjs');
 const { validZPolicy, MAX_Z_FILES, MAX_Z_SIZE } = require('./zmodem-stream.cjs');
 const { pinDownloadFolder, createZDownload } = require('./zmodem-download.cjs');
+const { uploadZmodemExec } = require('./zmodem-exec.cjs');
 const { planSftpDrop, uploadSftpDrop } = require('./sftp-drop.cjs');
 const os = require('node:os');
 const fs = require('node:fs');
@@ -711,7 +712,7 @@ async function runSftpTransfer(event, id, entry, direction, browser, run) {
       : String(err?.message || 'Transfer failed').slice(0, 180);
     final = { phase: 'failed', text: `${verb} failed: ${reason}`
       + (st.mayLeavePartial ? '. Partial files or folders may remain.' : '') };
-    return { failed: true };
+    return { failed: true, reason };
   } finally {
     st.client?.disconnect();
     if (browser) remoteRelease(wcId, browser);
@@ -729,6 +730,62 @@ async function confirmSftpUpload(event, st, message, names) {
   });
   st.check();
   return res.response === 1;
+}
+
+async function confirmZmodemUpload(event, st, message, names) {
+  const res = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
+    type: 'question', buttons: ['Cancel', 'Upload'], defaultId: 0, cancelId: 0,
+    title: 'ZMODEM upload fallback', message,
+    detail: `${names}\n\nSFTP is unavailable on this host. Harbor will start the fixed remote command "rz" on a separate channel of the existing SSH connection. Files normally land in the remote account's login directory; folders cannot be sent. Existing files are skipped by the receiver.`,
+    signal: st.abort.signal, noLink: true,
+  });
+  st.check();
+  return res.response === 1;
+}
+
+// Pane-drop fallback for built-in SSH when the SFTP subsystem cannot even
+// open. This uses a dedicated `rz` exec channel on the same authenticated
+// connection; it never writes commands or file bytes into the interactive
+// terminal. Only reached before SFTP has resolved a destination or mutated
+// anything, and only for file drops (folders remain SFTP-only).
+async function runZmodemDropUpload(event, id, entry, paths) {
+  return runSftpTransfer(event, id, entry, 'upload', null, async (st) => {
+    st.update({ text: 'Preparing ZMODEM fallback...', cancelable: true });
+    const prepared = await prepareZmodemFiles(paths, st.check);
+    st.check();
+    const names = prepared.files.slice(0, 8)
+      .map((x) => JSON.stringify(x.name).slice(0, 140)).join(', ');
+    st.update({ text: 'Confirm ZMODEM upload...', bytes: 0, total: prepared.totalBytes });
+    if (!await confirmZmodemUpload(event, st,
+      `Upload ${prepared.files.length} file(s) to ${sshEndpoint(entry.remote)} using ZMODEM?`,
+      `${names}${prepared.files.length > 8 ? ', …' : ''}`)) return { canceled: true };
+
+    st.update({ text: 'Starting remote rz...', bytes: 0, total: prepared.totalBytes });
+    const channel = await entry.pty.openExec('rz'); // fixed command — no renderer input
+    // Register the cleanup before the cancellation check: an abort racing
+    // the open must still destroy the freshly accepted exec channel.
+    st.client = { disconnect: () => { try { channel.destroy(); } catch { /* gone */ } } };
+    st.check();
+    st.mayLeavePartial = true;
+    const starts = [];
+    let acc = 0;
+    for (const f of prepared.files) { starts.push(acc); acc += f.size; }
+    const result = await uploadZmodemExec(channel, prepared.files, {
+      policy: 'skip', signal: st.abort.signal,
+      onProgress: (ev) => {
+        if (typeof ev.sent !== 'number') return;
+        const base = Number.isSafeInteger(ev.index) && starts[ev.index] !== undefined ? starts[ev.index] : 0;
+        st.progress(`Uploading ${ev.file || 'files'} via ZMODEM...`, base + ev.sent, prepared.totalBytes);
+      },
+    });
+    st.check();
+    const count = result.count ?? prepared.files.length;
+    const bytes = result.sent ?? prepared.totalBytes;
+    const skipped = result.skipped ? `, ${result.skipped} skipped` : '';
+    const resumed = result.resumed ? `, ${result.resumed} resumed` : '';
+    return { text: `Uploaded ${count}/${prepared.files.length} file(s)${skipped}${resumed}, ${bytes} bytes via ZMODEM (SFTP unavailable).`,
+      bytes };
+  });
 }
 
 async function handleFileDrop(event, surface, id, paths) {
@@ -790,11 +847,13 @@ async function handleFileDrop(event, surface, id, paths) {
     if ((surface === 'filer' && !browser) || (browser && !browser.client)) {
       throw new Error('Remote filer is not connected');
     }
-    await runSftpTransfer(event, id, entry, 'upload', browser, async (st) => {
+    let sftpReady = false;
+    const sftpResult = await runSftpTransfer(event, id, entry, 'upload', browser, async (st) => {
       if (!browser) {
         await st.open();
         st.cwd = await st.client.realpath('.');
         st.check();
+        sftpReady = true;
       }
       const plan = await planSftpDrop(paths, st.check);
       st.check();
@@ -819,6 +878,15 @@ async function handleFileDrop(event, surface, id, paths) {
         + `, ${result.bytes} bytes to ${st.cwd}.`,
         bytes: result.bytes, refreshFiler: Boolean(browser) };
     });
+    // Only a pre-destination SFTP failure may fall back. Once the subsystem
+    // has resolved a cwd — and especially once planning/confirmation or any
+    // remote mutation has started — the error stays an SFTP failure rather
+    // than silently changing transport or destination.
+    if (sftpResult?.failed && surface === 'pane' && !browser && !sftpReady
+        && entry.builtinSsh && sessions.get(id) === entry && isOwnFrame(event)) {
+      report({ text: `SFTP unavailable (${sftpResult.reason}); trying ZMODEM rz on a separate channel…` });
+      await runZmodemDropUpload(event, id, entry, paths);
+    }
   } catch (err) {
     report({ text: `Upload rejected: ${String(err?.message || 'Transfer failed').slice(0, 180)}` });
   }
@@ -1975,7 +2043,7 @@ function doneAutoZ(entry, r) {
 // slab cache serves the whole batch so re-reads stay cheap. Callers pass
 // a grant() that throws when the offer/state is no longer exact.
 const Z_NAME_MSG = 'ZMODEM requires ASCII letters/digits/dot/underscore/hyphen in file names';
-async function sendAutoZ(st, paths, grant, policy = 'skip') {
+async function prepareZmodemFiles(paths, grant) {
   if (!Array.isArray(paths) || paths.length === 0
     || paths.length > MAX_Z_FILES) {
     throw new Error(`Select 1-${MAX_Z_FILES} files`);
@@ -2013,6 +2081,15 @@ async function sendAutoZ(st, paths, grant, policy = 'skip') {
       return bytes.subarray(0, len);
     },
   }));
+  return { files, totalBytes: sources.reduce((n, src) => n + src.size, 0) };
+}
+
+// Snapshot every picked local file (validated, pinned, bounded reads on
+// demand), then hand streaming descriptors to the live arbiter. A single
+// slab cache serves the whole batch so re-reads stay cheap. Callers pass
+// a grant() that throws when the offer/state is no longer exact.
+async function sendAutoZ(st, paths, grant, policy = 'skip') {
+  const { files } = await prepareZmodemFiles(paths, grant);
   grant();
   st.phase = 'wire';
   if (!st.entry.autoZ?.send(files, policy)) throw new Error('offer expired');

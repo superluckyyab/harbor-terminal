@@ -12,7 +12,8 @@ import { createSendTrigger, validateTriggerPattern, TRIGGER_REPLY_MAX } from './
 import { initScreenLockUI } from './screen-lock-ui.mjs';
 import { initSshAuth } from './ssh-auth-ui.mjs';
 import { attachShellOutline } from './shell-outline.mjs';
-import { installDockResizers, fontShortcut, normalizeFontSize, DEFAULT_FONT_SIZE, TERMINAL_FONT_KEY } from './workbench.mjs';
+import { createTypedCommandRecorder } from './typed-outline.mjs';
+import { installDockResizers, fontShortcut, normalizeFontSize, DEFAULT_FONT_SIZE, TERMINAL_FONT_KEY, cleanDockTabs, DOCK_TAB_KEY } from './workbench.mjs';
 import { createTransferDock } from './transfer-dock.mjs';
 import { MOUSE_PREFS_KEY, MOUSE_PREFS, parseMousePrefs } from './terminal-mouse.mjs';
 'use strict';
@@ -142,6 +143,56 @@ function setStatus(message, isError = false) {
   statusEl.textContent = message;
   statusEl.title = message;
   statusEl.classList.toggle('error', isError);
+}
+
+// ---------- stacked side-dock panels ----------
+const dockTabDefaults = { left: 'explorer', right: 'session' };
+let dockTabs = { ...dockTabDefaults };
+try {
+  dockTabs = cleanDockTabs(JSON.parse(localStorage.getItem(DOCK_TAB_KEY) || 'null'));
+} catch { dockTabs = { ...dockTabDefaults }; }
+
+function persistDockTabs() {
+  try { localStorage.setItem(DOCK_TAB_KEY, JSON.stringify(dockTabs)); } catch { /* private mode */ }
+}
+
+function activateDockPanel(side, panel, { persist = true } = {}) {
+  const valid = side === 'left' ? ['explorer', 'filer'] : side === 'right' ? ['session', 'outline'] : [];
+  if (!valid.includes(panel)) return;
+  dockTabs[side] = panel;
+  for (const name of valid) {
+    const box = $(`${name}-box`);
+    const tab = $(`dock-tab-${name}`);
+    const active = name === panel;
+    if (box) box.hidden = !active;
+    if (tab) {
+      tab.classList.toggle('active', active);
+      tab.setAttribute('aria-selected', active ? 'true' : 'false');
+      tab.tabIndex = active ? 0 : -1;
+    }
+  }
+  if (persist) persistDockTabs();
+  if (panel === 'filer') rebuildFiler();
+  if (panel === 'outline') rebuildOutline();
+}
+
+function initDockTabs() {
+  for (const btn of document.querySelectorAll('.panel-tab[data-dock-panel]')) {
+    btn.addEventListener('click', () => {
+      activateDockPanel(btn.dataset.dockSide, btn.dataset.dockPanel);
+    });
+    btn.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      const side = btn.dataset.dockSide;
+      const order = side === 'left' ? ['explorer', 'filer'] : ['session', 'outline'];
+      const next = order[(order.indexOf(dockTabs[side]) + 1) % order.length];
+      activateDockPanel(side, next);
+      $(`dock-tab-${next}`)?.focus();
+    });
+  }
+  activateDockPanel('left', dockTabs.left, { persist: false });
+  activateDockPanel('right', dockTabs.right, { persist: false });
 }
 
 // ---------- profiles ----------
@@ -774,6 +825,173 @@ function buildRequest() {
   return { request, title: label || host, displayTitle, accountEntry, endpoint: ctxLabel(request, host) };
 }
 
+
+// ---------- saved-profile direct open and management ----------
+let profileOpenBusy = false;
+
+function validProfileName(name, { existing = null, profiles = null } = {}) {
+  // eslint-disable-next-line no-control-regex
+  if (typeof name !== 'string' || name.trim().length < 1 || name.length > 64 || /[\x00-\x1f\x7f]/.test(name)) {
+    throw new Error('Name must be 1–64 characters without control characters.');
+  }
+  const clean = name.trim();
+  if (profiles && clean !== existing && Object.prototype.hasOwnProperty.call(profiles, clean)) {
+    throw new Error(`A profile named "${clean}" already exists.`);
+  }
+  return clean;
+}
+
+// One-click open from the Session dock. The profile is copied through the
+// same validated form/build path as the modal, so endpoint validation,
+// OneKey binding fingerprints, and Account reply collection cannot diverge.
+async function openProfileDirect(name, prof) {
+  if (profileOpenBusy) return;
+  if (modalOverlay.open) {
+    setStatus('Close New Session before opening a saved profile.', true);
+    return;
+  }
+  profileOpenBusy = true;
+  try {
+    applyProfile(prof, name);
+    profileNameInput.value = name;
+    profileSelect.value = name;
+    const built = buildRequest();
+    if (built.error) {
+      setStatus(`Profile "${name}": ${built.error}`, true);
+      profileOpenBusy = false;
+      return;
+    }
+    if (built.accountEntry) {
+      const responses = await askAccountResponses(built.accountEntry, built.endpoint || built.title);
+      if (!responses) { profileOpenBusy = false; return; }
+      void createTab(built.request, built.title, 'center', {
+        displayTitle: built.displayTitle,
+        account: { rules: built.accountEntry.rules, responses },
+      });
+    } else {
+      void createTab(built.request, built.title, 'center', { displayTitle: built.displayTitle });
+    }
+    setStatus(`Opening "${name}"…`);
+    // createTab synchronously claims its tab slot before the async connect;
+    // a short cooldown only suppresses accidental double-clicks.
+    setTimeout(() => { profileOpenBusy = false; }, 600);
+  } catch (err) {
+    profileOpenBusy = false;
+    setStatus(`Profile "${name}": ${err.message}`, true);
+  }
+}
+
+async function renameProfile(name) {
+  const profiles = loadProfiles();
+  const prof = profiles[name];
+  if (!prof) return;
+  const v = await promptDialog({
+    title: 'Rename Saved Session', input: true, prefill: name, okLabel: 'Rename',
+    note: 'Rename the saved connection entry. Endpoint fields and group are unchanged; exact OneKey bindings may detach because the profile name is part of their fingerprint.',
+  });
+  if (v === null) return;
+  try {
+    const next = validProfileName(v, { existing: name, profiles });
+    delete profiles[name];
+    profiles[next] = prof;
+    if (!storeProfiles(profiles)) return;
+    refreshProfileSelect();
+    setStatus(`Profile renamed to "${next}".`);
+  } catch (err) { setStatus(err.message, true); }
+}
+
+async function moveProfileToGroup(name) {
+  const profiles = loadProfiles();
+  const prof = profiles[name];
+  if (!prof) return;
+  const v = await promptDialog({
+    title: 'Move Saved Session to Group', input: true, prefill: prof.group || '', okLabel: 'Move',
+    note: 'Enter one group name, or leave empty for Ungrouped.',
+  });
+  if (v === null) return;
+  try {
+    const group = cleanGroup(v);
+    if (group) prof.group = group;
+    else delete prof.group;
+    if (!storeProfiles(profiles)) return;
+    refreshProfileSelect();
+    setStatus(group ? `Profile "${name}" moved to "${group}".` : `Profile "${name}" is ungrouped.`);
+  } catch (err) { setStatus(err.message, true); }
+}
+
+function duplicateProfile(name) {
+  const profiles = loadProfiles();
+  const prof = profiles[name];
+  if (!prof) return;
+  if (Object.keys(profiles).length >= MAX_PROFILES) {
+    setStatus(`Profile limit reached (${MAX_PROFILES}).`, true);
+    return;
+  }
+  let base = `${name} copy`.slice(0, 64);
+  let next = base;
+  for (let i = 2; profiles[next] && i < 100; i += 1) next = `${base.slice(0, 58)} ${i}`;
+  if (profiles[next]) { setStatus('Could not choose a unique copy name.', true); return; }
+  profiles[next] = { ...prof };
+  if (!storeProfiles(profiles)) return;
+  refreshProfileSelect();
+  setStatus(`Profile duplicated as "${next}".`);
+}
+
+async function removeProfile(name) {
+  const profiles = loadProfiles();
+  if (!profiles[name]) return;
+  const ok = await promptDialog({
+    title: 'Remove Saved Session', okLabel: 'Remove',
+    note: `Remove "${name}" from the Session dock? This does not close any terminal already open.`,
+  });
+  if (ok !== true) return;
+  delete profiles[name];
+  if (!storeProfiles(profiles)) return;
+  refreshProfileSelect();
+  setStatus(`Profile "${name}" removed.`);
+}
+
+function profilePropertiesText(name, prof) {
+  const rows = [
+    `Name: ${name}`,
+    `Protocol: ${prof.protocol || 'local'}`,
+    prof.label ? `Label: ${prof.label}` : null,
+    `Group: ${prof.group || 'Ungrouped'}`,
+    prof.description ? `Description: ${prof.description}` : null,
+    prof.host ? `Host: ${prof.host}${prof.port ? `:${prof.port}` : ''}` : null,
+    prof.user ? `User: ${prof.user}` : null,
+    prof.path ? `Device: ${prof.path}` : null,
+    prof.jumpHost ? `Jump: ${prof.jumpHost}${prof.jumpPort ? `:${prof.jumpPort}` : ''}` : null,
+    prof.sshClient ? `SSH client: ${prof.sshClient === 'builtin' ? 'Built-in SSH' : 'System OpenSSH'}` : null,
+    prof.terminalType ? `Terminal: ${prof.terminalType}` : null,
+    prof.encoding ? `Encoding: ${prof.encoding}` : null,
+    'Secrets: never stored in the profile metadata',
+  ].filter(Boolean);
+  return rows.join('\n');
+}
+
+function showProfileProperties(name, prof) {
+  void promptDialog({
+    title: 'Saved Session Properties', okLabel: 'Close',
+    note: profilePropertiesText(name, prof),
+  });
+}
+
+function showProfileMenu(x, y, name, prof) {
+  showPopupMenu(x, y, [
+    { label: 'Open', action: () => void openProfileDirect(name, prof) },
+    { label: 'Edit…', action: () => openModal(null, { prof, name }) },
+    'sep',
+    { label: 'Rename…', action: () => void renameProfile(name) },
+    { label: 'Move to Group…', action: () => void moveProfileToGroup(name) },
+    { label: 'Duplicate', action: () => duplicateProfile(name) },
+    'sep',
+    { label: 'Properties…', action: () => showProfileProperties(name, prof) },
+    'sep',
+    { label: 'Remove…', action: () => void removeProfile(name), danger: true },
+  ]);
+}
+
 // ---------- docks ----------
 
 function rebuildExplorer() {
@@ -842,9 +1060,15 @@ function renderSessionDock() {
       const span = document.createElement('span');
       span.textContent = prof.label ? `${prof.label} (${name})` : name;
       btn.append(sq, span);
-      btn.addEventListener('click', () => {
-        openModal(btn, { prof, name });
-        setStatus(`Profile "${name}" loaded; press Connect to open it.`);
+      btn.title = 'Open this saved session (right-click for actions)';
+      btn.addEventListener('click', (e) => {
+        if (!e.isTrusted) return;
+        void openProfileDirect(name, prof);
+      });
+      btn.addEventListener('contextmenu', (e) => {
+        if (!e.isTrusted) return;
+        e.preventDefault();
+        showProfileMenu(e.clientX, e.clientY, name, prof);
       });
       li.appendChild(btn);
       sessionList.appendChild(li);
@@ -999,19 +1223,41 @@ async function filerChoose() {
   }
 }
 
+function outlineTargetRecord() {
+  if (senderTargetId !== null) {
+    const focused = centerTabs.get(senderTargetId) ?? bottomTabs.get(senderTargetId);
+    if (focused && !focused.disposed) return focused;
+  }
+  return centerTabs.get(activeId);
+}
+
+function mergedOutlineEntries(t) {
+  if (!t || t.disposed) return [];
+  const shell = t.shellOutline ? t.shellOutline.entries : [];
+  const typed = t.typedEntries || [];
+  return [...t.bookmarks, ...shell, ...typed]
+    .filter((b) => b.marker && !b.marker.isDisposed)
+    .sort((a, b) => a.marker.line - b.marker.line)
+    .filter((b) => {
+      if (!b.typed) return true;
+      // Shell-integration OSC 133 is authoritative when both mechanisms saw
+      // the same prompt; suppress the adjacent typed echo duplicate.
+      return !shell.some((x) => x.kind === 'command' && x.label === b.label
+        && x.marker && !x.marker.isDisposed
+        && Math.abs(x.marker.line - b.marker.line) <= 1);
+    });
+}
+
 function rebuildOutline() {
   const q = outlineFilter.value.trim().toLowerCase();
   outlineBody.innerHTML = '';
-  const t = centerTabs.get(activeId);
-  const items = !t || t.disposed ? []
-    : [...t.bookmarks, ...(t.shellOutline ? t.shellOutline.entries : [])]
-      .filter((b) => b.marker && !b.marker.isDisposed)
-      .sort((a, b) => a.marker.line - b.marker.line);
+  const t = outlineTargetRecord();
+  const items = mergedOutlineEntries(t);
   if (!t || t.disposed || items.length === 0) {
     const span = document.createElement('span');
     span.className = 'quiet';
     span.textContent = t && !t.disposed && items.length === 0
-      && (t.bookmarks.length || (t.shellOutline && t.shellOutline.entries.length))
+      && (t.bookmarks.length || (t.shellOutline && t.shellOutline.entries.length) || (t.typedEntries && t.typedEntries.length))
       ? 'No matching entries' : 'No outline';
     outlineBody.appendChild(span);
     outlineBody.classList.add('dock-empty');
@@ -1086,12 +1332,14 @@ function updateCtxRow() {
     ctxChip.className = 'ctx-chip';
     ctxTarget.textContent = 'no session';
     reconnectBtn.disabled = true;
+    $('btn-remote-filer').disabled = true;
     return;
   }
   ctxChip.textContent = t.kind;
   ctxChip.className = `ctx-chip proto-${t.kind}`;
   ctxTarget.textContent = ctxLabel(t.request, t.nameSpan.textContent);
   reconnectBtn.disabled = !t.exited;
+  $('btn-remote-filer').disabled = !((t.kind === 'ssh' || t.kind === 'sftp') && t.sessionReady && !t.exited);
 }
 
 const DEFAULT_PORTS = { ssh: '22', sftp: '22', telnet: '23' };
@@ -1318,6 +1566,9 @@ function disposeTab(id, zone = 'center') {
   for (const b of t.bookmarks) {
     try { b.marker.dispose(); } catch { /* noop */ }
   }
+  for (const b of t.typedEntries || []) {
+    try { b.marker.dispose(); } catch { /* noop */ }
+  }
   t.resizeObserver.disconnect();
   t.term.dispose();
   t.li.remove();
@@ -1439,15 +1690,44 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     title: uiOpts.displayTitle || title, request,
     kind: request.type, zone,
     disposed: false, exited: false, sessionReady: false,
-    cleanupFns: [], bookmarks: [], resizeObserver: null, shellOutline: null,
+    cleanupFns: [], bookmarks: [], typedEntries: [], resizeObserver: null,
+    shellOutline: null, typedOutline: null,
   };
   if (zone === 'center' && ['local', 'ssh', 'tmux'].includes(record.kind)) {
     try {
       record.shellOutline = attachShellOutline(term, () => {
-        if (record.id === activeId && !record.disposed) rebuildOutline();
+        if (outlineTargetRecord() === record && !record.disposed) rebuildOutline();
       });
       record.cleanupFns.push(() => { if (record.shellOutline) record.shellOutline.dispose(); });
     } catch { record.shellOutline = null; }
+  }
+  if (record.kind !== 'tunnel') {
+    try {
+      record.typedOutline = createTypedCommandRecorder({
+        captureMarker: () => {
+          if (record.disposed || record.exited || term.buffer.active.type !== 'normal'
+              || typeof term.registerMarker !== 'function') return null;
+          return term.registerMarker(0);
+        },
+        onCommand: (text, marker) => {
+          if (record.disposed || marker.isDisposed) return;
+          const entry = { marker, label: text, kind: 'command', typed: true };
+          record.typedEntries.push(entry);
+          marker.onDispose(() => {
+            const i = record.typedEntries.indexOf(entry);
+            if (i >= 0) record.typedEntries.splice(i, 1);
+            if (outlineTargetRecord() === record && !record.disposed) queueMicrotask(rebuildOutline);
+          });
+          while (record.typedEntries.length > 100) {
+            const old = record.typedEntries.shift();
+            try { old.marker.dispose(); } catch { /* gone */ }
+          }
+          if (outlineTargetRecord() === record) rebuildOutline();
+        },
+        onDiscard: (marker) => { try { marker?.dispose(); } catch { /* gone */ } },
+      });
+      record.cleanupFns.push(() => { if (record.typedOutline) record.typedOutline.dispose(); });
+    } catch { record.typedOutline = null; }
   }
   record.displayTitle = uiOpts.displayTitle || null;
   if (uiOpts.color && TAB_COLORS.includes(uiOpts.color)) {
@@ -1469,6 +1749,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     window.harbor.onData(id, (data) => {
       if (record.disposed) return;
       term.write(data);
+      if (record.typedOutline) record.typedOutline.output(data);
       // An armed trigger sees decoded output only — never screen content,
       // never input, never another session.
       const trig = record.sendTrigger;
@@ -1583,7 +1864,9 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   }
 
   term.onData((data) => {
-    if (!record.disposed && record.sessionReady && !record.localMode && !record.readOnly) {
+    if (!record.disposed && record.sessionReady && !record.exited
+        && !record.localMode && !record.readOnly) {
+      if (record.typedOutline) record.typedOutline.input(data);
       window.harbor.write(id, data).catch(() => {});
     }
   });
@@ -1682,6 +1965,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     if (!record.disposed) {
       senderTargetId = id;
       updateSenderTarget();
+      rebuildOutline();
     }
   };
   pane.addEventListener('pointerdown', chooseAsTarget);
@@ -1712,6 +1996,11 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     }
     selectTab(id, { asSecondary: splitEnabled && e.shiftKey });
   });
+  tabBtn.addEventListener('contextmenu', (e) => {
+    if (!e.isTrusted) return;
+    e.preventDefault();
+    showTerminalMenu(record, e);
+  });
 
   // Built-in SSH prompts must be subscribed before createSession — main
   // may emit 'ssh:prompt' / 'ssh:prompt-closed' during connection setup.
@@ -1733,8 +2022,8 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     }
     if (!record.exited) {
       record.sessionReady = true;
-    refreshDropTargets();
       record.modemCapable = result.canModem === true;
+      refreshDropTargets();
       if (record.accountFlush) record.accountFlush();
       record.spawnLabel = result.label || null;
       record.title = record.displayTitle || result.label || title;
@@ -2014,7 +2303,12 @@ function wireTerminalMouse(record) {
   }, true);
 
   host.addEventListener('contextmenu', (e) => {
-    if (e.isTrusted && e.button === 2) mousePaste(e, record, 'pasteOnRight');
+    if (!e.isTrusted || (e.button !== 2 && e.button !== -1)) return;
+    if (mousePrefs.pasteOnRight && e.altKey) {
+      mousePaste(e, record, 'pasteOnRight', { allowAlt: true });
+      return;
+    }
+    showTerminalMenu(record, e);
   }, true);
 
   const clearPin = () => {
@@ -2064,9 +2358,9 @@ window.addEventListener('blur', () => { mouseCopyRecord = null; });
 
 // Right/middle-click paste: only for the opt-in pref, trusted button, no
 // modifiers, live writable target not under remote mouse tracking.
-function mousePaste(e, record, pref) {
+function mousePaste(e, record, pref, { allowAlt = false } = {}) {
   if (!e.isTrusted || !mousePrefs[pref] || anyDialogOpen()) return;
-  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  if ((e.altKey && !allowAlt) || e.ctrlKey || e.metaKey || e.shiftKey) return;
   if (record.disposed || record.exited || record.readOnly || record.localMode
     || !record.sessionReady || record.term.modes.mouseTrackingMode !== 'none') return;
   e.preventDefault();
@@ -2103,6 +2397,66 @@ function describeEndpoint(req) {
   if (req.type === 'serial') return `${req.path}`;
   const h = req.host ? `${req.user ? `${req.user}@` : ''}${req.host}${req.port ? `:${req.port}` : ''}` : '';
   return req.type ? `${req.type} ${h}`.trim() : h;
+}
+
+
+function terminalPropertiesText(t) {
+  const rows = [
+    `Title: ${t.nameSpan.textContent}`,
+    `Protocol: ${t.kind}`,
+    `Endpoint: ${describeEndpoint(t.request) || ctxLabel(t.request, t.title)}`,
+    `State: ${t.disposed ? 'closed' : t.exited ? 'exited' : t.sessionReady ? 'running' : 'starting'}`,
+    `Zone: ${t.zone === 'bottom' ? 'bottom Shell dock' : 'center workbench'}`,
+    `Terminal size: ${t.term.cols}×${t.term.rows}`,
+    t.request?.terminalType ? `Terminal type: ${t.request.terminalType}` : null,
+    t.request?.encoding ? `Encoding: ${t.request.encoding}` : null,
+    t.request?.system ? `System hint: ${t.request.system}` : null,
+    t.request?.sshClient ? `SSH client: ${t.request.sshClient === 'builtin' ? 'Built-in SSH' : 'System OpenSSH'}` : null,
+    `Outline commands: ${(t.typedEntries || []).length + (t.shellOutline ? t.shellOutline.entries.length : 0)}`,
+    `Session log: ${t.logActive ? 'recording' : 'off'}`,
+    'Credential secrets are never shown in properties.',
+  ].filter(Boolean);
+  return rows.join('\n');
+}
+
+function showTerminalProperties(t) {
+  void promptDialog({
+    title: 'Terminal Properties', okLabel: 'Close',
+    note: terminalPropertiesText(t),
+  });
+}
+
+function closeTerminalRecord(t) {
+  if (!t || t.disposed) return;
+  window.harbor.close(t.id).catch(() => {});
+  disposeTab(t.id, t.zone || 'center');
+}
+
+// Right-click properties/actions menu for the exact terminal under the
+// pointer. Nothing in this menu is target-recomputed after it opens.
+function showTerminalMenu(t, e) {
+  if (!t || t.disposed || anyDialogOpen()) return;
+  if (t.term.modes.mouseTrackingMode !== 'none') return; // tmux/vim owns right-clicks
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  let hasSelection = false;
+  try { hasSelection = t.term.hasSelection(); } catch { hasSelection = false; }
+  const writable = !t.exited && t.sessionReady && !t.readOnly && !t.localMode;
+  const remoteOk = (t.kind === 'ssh' || t.kind === 'sftp') && writable;
+  showPopupMenu(e.clientX, e.clientY, [
+    { label: 'Copy', disabled: !hasSelection, action: () => void copyTerminalSelection(t) },
+    { label: 'Paste…', disabled: !writable, action: () => void openPasteDialog(undefined, t, { quick: true }) },
+    { label: 'Select All', action: () => { try { t.term.selectAll(); t.term.focus(); } catch { /* gone */ } } },
+    'sep',
+    { label: 'Open Remote Filer', disabled: !remoteOk, action: () => void openRemoteFilerFor(t) },
+    'sep',
+    { label: 'Rename…', action: () => void renameTabRecord(t) },
+    { label: 'Duplicate', disabled: t.kind === 'tunnel', action: () => duplicateTabRecord(t) },
+    { label: 'Reconnect', disabled: !(t.zone === 'center' && t.exited), action: () => reconnectTab(t.id) },
+    { label: 'Properties…', action: () => showTerminalProperties(t) },
+    'sep',
+    { label: 'Close', action: () => closeTerminalRecord(t), danger: true },
+  ]);
 }
 
 function closePasteDialog() {
@@ -2530,15 +2884,14 @@ function promptDialog({ title, note = '', input = false, choices = null, prefill
 
 // ---------- session management: rename / duplicate / workspace ----------
 
-async function renameActiveTab() {
-  const t = activeId !== null ? centerTabs.get(activeId) : null;
-  if (!t || t.disposed) { setStatus('No active center tab to rename.', true); return; }
+async function renameTabRecord(t) {
+  if (!t || t.disposed) { setStatus('No live tab to rename.', true); return; }
   const v = await promptDialog({
     title: 'Rename Tab', input: true, prefill: t.title, okLabel: 'Rename',
     note: `Display name only — the endpoint (${ctxLabel(t.request, t.title)}) is unchanged.`,
   });
   if (v === null) return; // canceled
-  if (t.disposed || centerTabs.get(t.id) !== t) return; // tab closed while the dialog was open
+  if (t.disposed || (centerTabs.get(t.id) !== t && bottomTabs.get(t.id) !== t)) return;
   const name = v.trim();
   // eslint-disable-next-line no-control-regex
   if (name.length < 1 || name.length > 64 || /[\x00-\x1f\x7f]/.test(name)) {
@@ -2552,15 +2905,26 @@ async function renameActiveTab() {
   refreshDocks();
 }
 
-function duplicateActiveTab() {
+async function renameActiveTab() {
   const t = activeId !== null ? centerTabs.get(activeId) : null;
-  if (!t || t.disposed || !t.request) { setStatus('No active center tab to duplicate.', true); return; }
+  if (!t || t.disposed) { setStatus('No active center tab to rename.', true); return; }
+  await renameTabRecord(t);
+}
+
+function duplicateTabRecord(t) {
+  if (!t || t.disposed || !t.request) { setStatus('No live tab to duplicate.', true); return; }
   if (t.request.type === 'tunnel') {
     setStatus('Tunnels cannot be duplicated — each would bind the same port.', true);
     return;
   }
   const title = `${t.title} (copy)`.slice(0, 64);
-  createTab({ ...t.request }, title, 'center', { displayTitle: title, color: t.color });
+  createTab({ ...t.request }, title, t.zone || 'center', { displayTitle: title, color: t.color });
+}
+
+function duplicateActiveTab() {
+  const t = activeId !== null ? centerTabs.get(activeId) : null;
+  if (!t || t.disposed) { setStatus('No active center tab to duplicate.', true); return; }
+  duplicateTabRecord(t);
 }
 
 function saveWorkspace() {
@@ -3199,6 +3563,79 @@ function closeMenus() {
   }
 }
 
+// ---------- transient context menus ----------
+let popupMenu = null; // { el, cleanups[] }
+function closePopupMenu() {
+  if (!popupMenu) return;
+  const cur = popupMenu;
+  popupMenu = null;
+  for (const fn of cur.cleanups) { try { fn(); } catch { /* gone */ } }
+  cur.el.remove();
+}
+
+// Small trusted-click popup used by saved sessions and terminals. Every
+// label is textContent; the exact record/profile is captured by the caller,
+// so later focus changes cannot retarget the action.
+function showPopupMenu(x, y, items) {
+  closePopupMenu();
+  closeMenus();
+  const el = document.createElement('div');
+  el.className = 'popup-menu';
+  el.setAttribute('role', 'menu');
+  const cleanups = [];
+  const add = (target, type, fn, opts) => {
+    target.addEventListener(type, fn, opts);
+    cleanups.push(() => target.removeEventListener(type, fn, opts));
+  };
+  for (const item of items) {
+    if (item === 'sep' || item?.sep) {
+      const sep = document.createElement('div');
+      sep.className = 'sep';
+      el.appendChild(sep);
+      continue;
+    }
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = item.label;
+    b.disabled = !!item.disabled;
+    if (item.danger) b.className = 'danger';
+    b.setAttribute('role', 'menuitem');
+    b.addEventListener('click', (e) => {
+      if (!e.isTrusted || b.disabled) return;
+      closePopupMenu();
+      item.action?.();
+    });
+    el.appendChild(b);
+  }
+  document.body.appendChild(el);
+  popupMenu = { el, cleanups };
+  const closeOutside = (e) => { if (!el.contains(e.target)) closePopupMenu(); };
+  const key = (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); closePopupMenu(); return; }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const buttons = [...el.querySelectorAll('button:not(:disabled)')];
+    if (buttons.length === 0) return;
+    e.preventDefault();
+    const at = buttons.indexOf(document.activeElement);
+    const next = e.key === 'Home' ? 0
+      : e.key === 'End' ? buttons.length - 1
+      : e.key === 'ArrowDown' ? (at + 1 + buttons.length) % buttons.length
+      : (at - 1 + buttons.length) % buttons.length;
+    buttons[next].focus();
+  };
+  // Capture phase: a terminal/pane handler must not swallow the outside close.
+  add(document, 'pointerdown', closeOutside, true);
+  add(document, 'keydown', key, true);
+  add(window, 'blur', closePopupMenu);
+  add(window, 'resize', closePopupMenu);
+  const r = el.getBoundingClientRect();
+  el.style.left = `${Math.max(2, Math.min(x, window.innerWidth - r.width - 2))}px`;
+  el.style.top = `${Math.max(2, Math.min(y, window.innerHeight - r.height - 2))}px`;
+  const first = el.querySelector('button:not(:disabled)');
+  if (first) first.focus();
+  return closePopupMenu;
+}
+
 function buildMenus() {
   const host = $('menu-items');
   for (const [label, items] of MENUS) {
@@ -3411,6 +3848,10 @@ splitBtn.addEventListener('click', () => setSplit(!splitEnabled, 'columns'));
 
 $('btn-search').addEventListener('click', () => toggleSearch());
 $('btn-find2').addEventListener('click', () => toggleSearch());
+$('btn-remote-filer').addEventListener('click', () => {
+  const t = centerTabs.get(activeId);
+  if (t) void openRemoteFilerFor(t);
+});
 $('search-close').addEventListener('click', () => toggleSearch(false));
 $('search-next').addEventListener('click', () => doSearch('next'));
 $('search-prev').addEventListener('click', () => doSearch('prev'));
@@ -3541,11 +3982,16 @@ $('fa-delete').addEventListener('click', () => {
 
 // The remote browser can only attach to a live center ssh/sftp tab that the
 // user already opened; the main process revalidates ownership.
-function remoteTarget() {
-  const t = activeId && centerTabs.get(activeId);
-  if (t && !t.disposed && !t.exited && (t.kind === 'ssh' || t.kind === 'sftp')) {
-    return { id: activeId, label: t.nameSpan.textContent,
-      builtin: t.request?.sshClient === 'builtin' };
+function remoteTarget(preferred) {
+  const candidates = [];
+  if (preferred) candidates.push(preferred);
+  if (activeId) candidates.push(centerTabs.get(activeId));
+  if (senderTargetId) candidates.push(centerTabs.get(senderTargetId) ?? bottomTabs.get(senderTargetId));
+  for (const t of candidates) {
+    if (t && !t.disposed && !t.exited && t.sessionReady && (t.kind === 'ssh' || t.kind === 'sftp')) {
+      return { id: t.id, label: t.nameSpan.textContent,
+        builtin: t.request?.sshClient === 'builtin' };
+    }
   }
   return null;
 }
@@ -3865,8 +4311,8 @@ function remoteDrop(message) {
   rebuildFiler();
 }
 
-async function remoteConnect() {
-  const target = remoteTarget();
+async function remoteConnect(preferred) {
+  const target = remoteTarget(preferred);
   if (!target) {
     setStatus('Remote: select a live SSH or SFTP tab first.', true);
     renderRemoteFiler();
@@ -3883,6 +4329,29 @@ async function remoteConnect() {
     setStatus(`Remote connect: ${err.message}`, true);
     rebuildFiler();
   }
+}
+
+
+// Direct terminal → Remote Filer handoff: reveal the stacked Filer panel,
+// pin the exact terminal record supplied by the user's click (never whatever
+// happens to become active later), and browse its authenticated SSH/SFTP
+// connection from the login directory. Main replaces any previous browser
+// atomically for this window.
+async function openRemoteFilerFor(record) {
+  const target = remoteTarget(record);
+  if (!target || target.id !== record?.id) {
+    setStatus('Remote Filer requires a live SSH or SFTP terminal.', true);
+    return;
+  }
+  document.body.classList.remove('hide-left');
+  closeFilerForm();
+  remoteSel = null;
+  filerMode = 'remote';
+  $('filer-mode-remote').classList.add('active');
+  $('filer-mode-local').classList.remove('active');
+  activateDockPanel('left', 'filer');
+  rebuildFiler();
+  await remoteConnect(record);
 }
 
 async function remoteDisconnect() {
@@ -4558,6 +5027,7 @@ const screenLockUI = initScreenLockUI({
   onLocked: () => {
     mouseCopyRecord = null;
     closeMenus();
+    closePopupMenu();
     pasteGen += 1;
     closePasteDialog();
     closeTriggerDialog();
@@ -4610,6 +5080,7 @@ const screenLockUI = initScreenLockUI({
   },
 });
 
+initDockTabs();
 quickBar.setVisible(
   (() => { try { return localStorage.getItem('harbor.quickbar.visible') !== '0'; } catch { return true; } })(),
   { announce: false });

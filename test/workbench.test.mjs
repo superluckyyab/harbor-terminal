@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  cleanDockSizes, dockBounds, fontShortcut, normalizeFontSize,
+  cleanDockSizes, cleanDockTabs, dockBounds, fontShortcut, normalizeFontSize,
   DEFAULT_FONT_SIZE,
 } from '../renderer/workbench.mjs';
 
@@ -41,6 +41,13 @@ test('cleanDockSizes: object only, integer px, per-edge bounds, unknown dropped'
   assert.deepEqual(cleanDockSizes({ left: 200, right: 96, bottom: 90, evil: 500 }), { left: 200, right: 96, bottom: 90 });
   assert.deepEqual(cleanDockSizes({ left: 95.5, right: 95, bottom: 89, other: 1 }), {});
   assert.deepEqual(cleanDockSizes({ left: 2000 }), {});
+});
+
+test('cleanDockTabs: pair allowlist with safe defaults', () => {
+  assert.deepEqual(cleanDockTabs(null), { left: 'explorer', right: 'session' });
+  assert.deepEqual(cleanDockTabs({ left: 'filer', right: 'outline', extra: 'x' }), { left: 'filer', right: 'outline' });
+  assert.deepEqual(cleanDockTabs({ left: 'outline', right: 'filer' }), { left: 'explorer', right: 'session' });
+  assert.deepEqual(cleanDockTabs('filer'), { left: 'explorer', right: 'session' });
 });
 
 test('dockBounds: side/bottom clamps vs compact + modal bars', () => {

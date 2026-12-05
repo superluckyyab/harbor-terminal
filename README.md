@@ -4,8 +4,8 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
 
 - WindTerm-inspired workbench layout: menu bar (Session/Edit/Search/
   Selection/Goto/View/Mode/Tool/Window/Help), Explorer + Filer and
-  Session + Outline side docks, Sender + Shell bottom dock, context row,
-  and a status strip
+  Session + Outline side docks (each pair stacked behind persistent panel
+  tabs), Sender + Shell bottom dock, context row, and an unclipped status strip
 - Multiple terminal tabs (create, switch, close) plus a two-column split view
 - Local interactive shell (system default shell per platform)
 - SSH via a built-in SSH2 client (agent, key files, password and
@@ -17,19 +17,23 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   NAWS, TTYPE) — both plaintext protocols, warned about in the UI
 - Serial ports via `serialport` (8-N-1, standard baud rates, device list
   with refresh)
-- Saved connection profiles (localStorage; hosts/ports/users/paths/baud
+- Saved connection profiles with one-click open, grouping, label/rename,
+  duplicate, and properties actions (localStorage; hosts/ports/users/paths/baud
   only — never passwords, keys, or commands)
 - In-terminal search (Ctrl/Cmd+F, previous/next)
-- Outline bookmarks: mark the active buffer line and jump back to it;
-  semantic shell commands appear automatically when the shell emits
-  OSC 133 markers (local/SSH/tmux)
+- Outline bookmarks: mark the active buffer line and jump back to it.
+  Commands typed in each terminal are kept in that terminal's own Outline,
+  isolated from other tabs and published only after matching terminal echo
+  (so no-echo password input is not captured); semantic shell commands also
+  appear automatically when the shell emits OSC 133 markers (local/SSH/tmux)
 - Screen lock: opaque in-app cover with a scrypt master-password verifier
   (app privacy only — not an OS lock, no encryption; Ctrl+Alt+L)
 - Search Online: send the query or terminal selection to a fixed provider
   in the default browser (gesture-gated, nothing stored)
-- Terminal Mouse (opt-in, off by default): copy-on-select, right/middle
+- Terminal Mouse (opt-in, off by default): copy-on-select, Alt+right/middle
   click quick-paste (single-line only, no Enter, review dialog for
-  controls/multi-line), hide pointer while typing
+  controls/multi-line), hide pointer while typing. Normal right-click opens
+  the exact terminal's action/properties menu
 - Sender panel: sends explicit typed text to the active terminal (optional
   Enter suffix), disabled with no live target
 - Focus Mode and per-dock View toggles
@@ -42,7 +46,8 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   symlinks are refused, no rename/move, no recursion, files are never
   opened or launched
 - Remote SFTP Filer: graphical browse/download/upload bound to a live SSH
-  or SFTP tab. The built-in SSH client reuses the authenticated connection;
+  or SFTP tab, opened directly from the terminal context row or right-click
+  menu. The built-in SSH client reuses the authenticated connection;
   System OpenSSH uses a separate `ssh -s sftp` channel in BatchMode with
   the configured keys or agent. Drop files or entire folders into the
   Remote Filer or onto an SSH pane after a native confirmation. Nested
@@ -55,7 +60,8 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   single file or empty folder — always after an explicit native
   confirmation naming host + path; no recursive delete. One remote browser per
   window, torn down with its session
-- Session management: rename a tab's display name, duplicate an active
+- Session management: saved-session one-click open/group/rename/actions,
+  rename a tab's display name, duplicate an active
   session (tunnels excluded — each would rebind the same port), and an
   explicit Save/Restore Workspace that snapshots whitelisted session
   descriptors (no credentials, output, or tunnels) plus split/pane
@@ -136,7 +142,7 @@ listed above.
 
 ### SSH file transfers
 
-- **Transfer dock:** SFTP drops and Remote Filer uploads/downloads open the
+- **Transfer dock:** SFTP/ZMODEM drops and Remote Filer uploads/downloads open the
   bottom Transfer dock. Uploads require a native confirmation naming the SSH
   target and remote directory. The dock shows byte progress, observed
   average rate and time remaining when known, and the SSH target. Use
@@ -151,11 +157,17 @@ listed above.
   the SFTP login directory if no matching Filer is connected. Harbor does
   not guess the shell's current directory. Drop limits are 256 selected
   paths, 4,096 total entries, 32 nested levels, and just under 4 GiB of
-  file data. Links and special files are not uploaded.
+  file data. Links and special files are not uploaded. On a built-in SSH
+  pane, if the SFTP subsystem cannot open before any destination is resolved,
+  Harbor offers a confirmed ZMODEM fallback on a separate `rz` channel of the
+  same authenticated connection; once SFTP planning or mutation has started,
+  failures never silently change transport or destination.
 - **ZMODEM upload:** Run `rz` (or `lrz`) on the SSH host. Drop regular
   files onto the requesting terminal for the default **Skip** policy, or
   set a policy and select **Choose files...**. A remote `rz` offer
-  accepts files, not directories. Use SFTP to upload directories.
+  accepts files, not directories. Use SFTP to upload directories. The
+  SFTP-unavailable fallback uses regular files in the remote login directory;
+  folders and unsafe/non-ASCII ZMODEM leaf names remain SFTP-only.
 - **ZMODEM download:** Run `sz filename` (or `lsz filename`) on the SSH
   host, select a conflict policy, and choose a local folder. To continue
   an interrupted download, start `sz` with the same file again, select
