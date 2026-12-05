@@ -166,10 +166,15 @@ reference still differ; no pixel-equality claim is made.
 - Dock edges: thin separators resize the Explorer/Filer (left), Session/
   Outline (right) and Shell/Sender (bottom) docks — pointer drag, keyboard
   ±8px / Home / End, Enter or double-click reset, persisted pixel sizes;
-  the center keeps a 112px reserve (158px while the ZMODEM bar is up).
+  the bottom dock keeps a 112px minimum and its resize limit normally
+  reserves 124px for the workbench (180px with the ZMODEM bar).
   Font zoom follows the installed WindTerm keymap: Cmd/Ctrl +/-/0 (mac
   also accepts Ctrl); a single 6–32px size applies to every pane and is
-  persisted — not measured against any live WindTerm build.
+  persisted — not measured against any live WindTerm build. The default is
+  Upgrades keep a saved size; zoom reset restores the new 13px default.
+  As of dev.15 the larger chrome and separate Quick Bar/status rows
+  intentionally trade some of the historical compact geometry for
+  readability.
 - Quick Commands / Sync Input shapes follow older public WindTerm frames
   (quickbar_commands-2.png, sync_input_join_channels-2.png): group list +
   right-hand editor, per-pane channel banner. Scope differences are

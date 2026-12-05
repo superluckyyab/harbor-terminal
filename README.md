@@ -70,7 +70,8 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   Windows match the installed WindTerm keymap (Cmd is also accepted on
   macOS); the reset shortcut (⌘0/Ctrl+0) is a Harbor addition. Applies to
   every pane, persists via `harbor.terminal-font.v1`, never while a text
-  field is focused
+  field is focused. Defaults to 13px. Upgrades keep a saved size; Reset
+  Zoom restores the default.
 - SSH forwarding manager: local (`-L`), remote (`-R`, server-side bind —
   sshd `GatewayPorts` policy applies, trusted servers only), and dynamic
   (`-D` SOCKS) modes; all binds fixed to 127.0.0.1, `ssh_config` bypassed
@@ -96,7 +97,7 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   profile+endpoint fingerprints (incl. serial path, SSH jump endpoint and
   the dialog's user/jump-user/client fields) via the Manager's Sessions
   page. Key bytes are never stored; Account replies are never persisted
-- Quick Bar (anchored in the status strip, options menu ▸ Quick Commands…
+- Quick Bar (own row above the status strip, options menu ▸ Quick Commands…
   or Tool menu): named groups of send-text commands with labels, icon glyphs, a
   Send/Send Literal × ±Enter Type selector, system scope (Options popup),
   strict backslash escapes (strict set: \ \0 \a \b \t \n \v \f \r,

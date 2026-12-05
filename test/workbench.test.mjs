@@ -44,17 +44,18 @@ test('cleanDockSizes: object only, integer px, per-edge bounds, unknown dropped'
 });
 
 test('dockBounds: side/bottom clamps vs compact + modal bars', () => {
-  // 1024x566: side max = 512-112=400; bottom max = min(311, 566-112=454) = 311
+  // 1024x566: side max = 512-112=400; bottom max = min(311, 566-124=442) = 311
   assert.deepEqual(dockBounds('left', { width: 1024, height: 566, compact: false, modem: false }), [110, 400]);
   assert.deepEqual(dockBounds('right', { width: 680, height: 500, compact: true, modem: false }), [96, 228]);
-  assert.deepEqual(dockBounds('bottom', { width: 1024, height: 566, compact: false, modem: false }), [90, 311]);
-  // zmodem bar reserves 158 → bottom max = min(311, 408) = 311; narrow window binds reserve
-  assert.deepEqual(dockBounds('bottom', { width: 640, height: 300, compact: true, modem: true }), [90, 142]);
+  assert.deepEqual(dockBounds('bottom', { width: 1024, height: 566, compact: false, modem: false }), [112, 311]);
+  // At 300px, the 180px ZMODEM reserve limits the dock to 120px (below the 165px percentage cap).
+  assert.deepEqual(dockBounds('bottom', { width: 640, height: 300, compact: true, modem: true }), [112, 120]);
 });
 
 test('normalizeFontSize: clamp, integers, empty/bad → fallback (never 6)', () => {
   assert.equal(normalizeFontSize(10), 10);
   assert.equal(normalizeFontSize('12'), 12);
+  assert.equal(normalizeFontSize('9'), 9);
   assert.equal(normalizeFontSize(100), 32);
   assert.equal(normalizeFontSize(1), 6);
   assert.equal(normalizeFontSize(null), DEFAULT_FONT_SIZE);

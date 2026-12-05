@@ -4,7 +4,7 @@
 
 export const DOCK_SIZE_KEY = 'harbor.dock-sizes.v1';
 export const TERMINAL_FONT_KEY = 'harbor.terminal-font.v1';
-export const DEFAULT_FONT_SIZE = 9;
+export const DEFAULT_FONT_SIZE = 13;
 
 // A stored dock-size payload: object only, integer pixels, per-edge bounds.
 export function cleanDockSizes(raw) {
@@ -21,8 +21,8 @@ export function cleanDockSizes(raw) {
 // [min, max] rendered bounds for a dock edge at the current window size.
 export function dockBounds(name, { width, height, compact, modem }) {
   if (name === 'bottom') {
-    return [90, Math.max(90, Math.min(1920, Math.floor(height * 0.55),
-      Math.floor(height - (modem ? 158 : 112))))];
+    return [112, Math.max(112, Math.min(1920, Math.floor(height * 0.55),
+      Math.floor(height - (modem ? 180 : 124))))];
   }
   const min = compact ? 96 : 110;
   return [min, Math.max(min, Math.min(1920, Math.floor(width / 2 - 112)))];

@@ -63,7 +63,7 @@
         <button type="button" class="pt-btn" id="filer-form-cancel">Cancel</button>
       </form>
       <div class="filer-crumbs quiet" id="filer-crumbs" hidden></div>
-      <div class="dock-body dock-empty quiet" id="filer-body">No filer available</div>
+      <div class="dock-body dock-empty" id="filer-body"><span class="quiet">No folder</span></div>
     </section>
     <div id="resize-left" class="dock-grip grip-left" role="separator" tabindex="0" aria-label="Resize Explorer and Filer dock" aria-orientation="vertical" aria-controls="dock-left"></div>
   </aside>
@@ -110,7 +110,7 @@
     <section class="pane-box" id="outline-box">
       <header class="pane-head"><span class="sq sq-gray"></span>Outline<span class="pane-tools"><button type="button" class="pt-btn" id="btn-bookmark" title="Bookmark cursor line">+</button></span></header>
       <input class="filter" id="outline-filter" type="text" placeholder="Filter" aria-label="Filter outline">
-      <div class="dock-body" id="outline-body"><span class="quiet">No outline available</span></div>
+      <div class="dock-body" id="outline-body"><span class="quiet">No outline</span></div>
     </section>
     <div id="resize-right" class="dock-grip grip-right" role="separator" tabindex="0" aria-label="Resize Session and Outline dock" aria-orientation="vertical" aria-controls="dock-right"></div>
   </aside>
@@ -139,7 +139,7 @@
     <span class="pane-tools"><button type="button" class="pt-btn" id="btn-hide-bottom" title="Hide panel">–</button></span>
   </header>
   <div id="bottom-shell-view">
-    <nav class="tab-bar slim" aria-label="Shell sessions"><ul id="bottom-tabs" class="tabs" role="tablist"></ul><div class="tab-tools"><button type="button" id="btn-bottom-new" class="pt-btn" title="New shell">+</button></div></nav>
+    <nav class="tab-bar" aria-label="Shell sessions"><ul id="bottom-tabs" class="tabs" role="tablist"></ul><div class="tab-tools"><button type="button" id="btn-bottom-new" class="pt-btn" title="New shell">+</button></div></nav>
     <div id="bottom-area" class="terminal-area bottom-area" role="region" aria-label="Shell terminal"></div>
   </div>
   <div id="sender-view" class="sender-view" hidden>
@@ -168,25 +168,25 @@
 <section id="transfer-dock" class="transfer-dock" aria-label="SFTP transfers" hidden>
   <header class="pane-head transfer-head">
     <span class="sq transfer-dot" aria-hidden="true"></span>Transfer
+    <span class="quiet" id="transfer-empty">No SFTP transfers.</span>
     <span class="pane-tools"><button type="button" class="pt-btn" id="transfer-clear" disabled>Clear finished</button>
       <button type="button" class="pt-btn" id="transfer-hide" title="Hide Transfer" aria-label="Hide Transfer">×</button></span>
   </header>
-  <p class="quiet" id="transfer-empty">No SFTP transfers.</p>
   <ol id="transfer-jobs" aria-label="Recent SFTP transfers"></ol>
 </section>
+<div class="quickbar" id="quickbar" hidden>
+  <details id="qb-options" class="pt-menu">
+    <summary class="pt-btn" aria-label="Quick Bar options" title="Quick Bar options">▤</summary>
+    <div class="pt-menu-list qb-menu">
+      <button type="button" class="pt-btn" id="qb-gear">Quick Commands…</button>
+      <button type="button" class="pt-btn" id="qb-hide">Hide Quick Bar</button>
+    </div>
+  </details>
+  <select id="qb-group" class="qb-group" aria-label="Quick command group"></select>
+  <div id="qb-buttons" class="qb-buttons" role="toolbar" aria-label="Quick commands"></div>
+  <span class="qb-target quiet" id="qb-target"></span>
+</div>
 <footer class="status-strip">
-  <div class="quickbar" id="quickbar" hidden>
-    <details id="qb-options" class="pt-menu">
-      <summary class="pt-btn" aria-label="Quick Bar options" title="Quick Bar options">▤</summary>
-      <div class="pt-menu-list qb-menu">
-        <button type="button" class="pt-btn" id="qb-gear">Quick Commands…</button>
-        <button type="button" class="pt-btn" id="qb-hide">Hide Quick Bar</button>
-      </div>
-    </details>
-    <select id="qb-group" class="qb-group" aria-label="Quick command group"></select>
-    <div id="qb-buttons" class="qb-buttons" role="toolbar" aria-label="Quick commands"></div>
-    <span class="qb-target quiet" id="qb-target"></span>
-  </div>
   <span id="status" class="status-msg" role="status" aria-live="polite">Ready.</span>
   <span class="status-right">
     <span id="st-session" class="st">—</span>

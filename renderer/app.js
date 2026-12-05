@@ -140,6 +140,7 @@ const PROTO_SQ = { local:'sq-green', ssh:'sq-pink', sftp:'sq-pink', tcp:'sq-blue
 
 function setStatus(message, isError = false) {
   statusEl.textContent = message;
+  statusEl.title = message;
   statusEl.classList.toggle('error', isError);
 }
 
@@ -798,7 +799,7 @@ function rebuildExplorer() {
   if (explorerList.children.length === 0) {
     const li = document.createElement('li');
     li.className = 'quiet';
-    li.textContent = centerTabs.size === 0 ? 'No open sessions' : 'No matches';
+    li.textContent = centerTabs.size === 0 ? 'No sessions' : 'No matches';
     explorerList.appendChild(li);
   }
 }
@@ -821,7 +822,7 @@ function renderSessionDock() {
   if (groups.size === 0) {
     const li = document.createElement('li');
     li.className = 'quiet';
-    li.textContent = 'No saved profiles';
+    li.textContent = 'No profiles';
     sessionList.appendChild(li);
     return;
   }
@@ -946,7 +947,7 @@ function rebuildFiler() {
     filerRefresh.disabled = true;
     const span = document.createElement('span');
     span.className = 'quiet';
-    span.textContent = 'No filer available';
+    span.textContent = 'No folder';
     span.title = 'Choose a local folder from Filer actions';
     filerBody.appendChild(span);
   }
@@ -1011,7 +1012,7 @@ function rebuildOutline() {
     span.className = 'quiet';
     span.textContent = t && !t.disposed && items.length === 0
       && (t.bookmarks.length || (t.shellOutline && t.shellOutline.entries.length))
-      ? 'No matching entries' : 'No outline available';
+      ? 'No matching entries' : 'No outline';
     outlineBody.appendChild(span);
     outlineBody.classList.add('dock-empty');
     return;
@@ -1162,7 +1163,9 @@ function senderSuggestionItems() {
 
 function updateStatusInfo() {
   const t = centerTabs.get(activeId) || bottomTabs.get(bottomActiveId);
-  $('st-session').textContent = t ? t.nameSpan.textContent : '—';
+  const sessionLabel = $('st-session');
+  sessionLabel.textContent = t ? t.nameSpan.textContent : '—';
+  sessionLabel.title = t ? t.nameSpan.textContent : '';
   if (t && !t.disposed) {
     $('st-size').textContent = `${t.term.cols}×${t.term.rows}`;
   } else {
@@ -1420,7 +1423,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   const term = new Terminal({
     fontFamily: 'Menlo, Consolas, "SF Mono", monospace',
     fontSize: terminalFontSize,
-    lineHeight: 1.45, // ~13px cell at 9px font
+    lineHeight: 1.25,
     cursorBlink: true,
     theme: THEMES[currentTheme].term,
   });

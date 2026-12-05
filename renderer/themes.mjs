@@ -19,7 +19,7 @@ export const THEMES = {
     name: 'Workbench Dark',
     vars: {
       bg: '#1c1c1c', dock: '#1e1e1e', bar: '#262626', bar2: '#303030',
-      border: '#3b3b3b', text: '#c7c7c7', muted: '#777777',
+      border: '#3b3b3b', text: '#c7c7c7', muted: '#a0a0a0',
       accent: '#39c5cf', 'accent-text': '#0c1414',
       blue: '#4da3ff', pink: '#ff5fa2', green: '#5fd75f',
       yellow: '#e5c07b', danger: '#ff6b6b',

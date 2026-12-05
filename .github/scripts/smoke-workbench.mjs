@@ -95,14 +95,14 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
     2, 'active + split-secondary center panes');
   const mod = process.platform === 'darwin' ? 4 : 2; // meta / ctrl
   const originalFonts = await fontSizes();
-  assert.equal(originalFonts.length, 3, 'active + split + bottom xterm rows');
+  assert.deepEqual(originalFonts, ['13px', '13px', '13px'], 'fresh terminals use the larger default');
   await keyEv('=', 'Equal', mod);
-  await waitFor('font grew to 10px', async () => (await fontSizes()).every((f) => f === '10px'));
+  await waitFor('font grew to 14px', async () => (await fontSizes()).every((f) => f === '14px'));
   await keyEv('-', 'Minus', mod);
-  await waitFor('font shrank back to 9px', async () => (await fontSizes()).every((f) => f === '9px'));
+  await waitFor('font shrank back to 13px', async () => (await fontSizes()).every((f) => f === '13px'));
   await keyEv('=', 'Equal', mod);
   await keyEv('0', 'Digit0', mod);
-  await waitFor('font reset to 9px', async () => (await fontSizes()).every((f) => f === '9px'));
+  await waitFor('font reset to 13px', async () => (await fontSizes()).every((f) => f === '13px'));
   // No zoom while a real editor input has focus.
   await evaluate(`${byId('explorer-filter')}.focus()`);
   await keyEv('=', 'Equal', mod);
@@ -188,4 +188,81 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
   }
   assert.equal(await evaluate(`localStorage.getItem('harbor.dock-sizes.v1')`), '{}',
     'all dock size overrides cleared');
+  await smokeReadableChrome({ cdp, evaluate, waitFor, capture });
+}
+
+// Readable-chrome regression: real bounds/clickability/text checks at the
+// reference and compact viewports, incl. complete Shell rows and footer
+// separation.
+async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
+  const toggleTransfer = `(() => {
+    const view = [...document.querySelectorAll('.menu-label')].find(b => b.textContent === 'View');
+    view.click();
+    [...view.parentElement.querySelectorAll('.menu-drop button')].find(b => b.textContent === 'Transfer').click();
+  })()`;
+  const transferHidden = () => evaluate(`document.getElementById('transfer-dock').hidden`);
+  assert.equal(await transferHidden(), true);
+  try {
+    for (const [width, height] of [[1024, 566], [640, 400], [640, 360]]) {
+      if (width === 640 && await transferHidden()) await evaluate(toggleTransfer);
+      await cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+      await waitFor(`viewport ${width}x${height}`, () => evaluate(`innerWidth === ${width} && innerHeight === ${height}`));
+      let issues;
+      try {
+        await waitFor(`readable workbench at ${width}x${height}`, async () => {
+          issues = await evaluate(`(() => {
+            const el = (s) => document.querySelector(s);
+            const rect = (s) => el(s).getBoundingClientRect();
+            const out = [];
+            const bar = rect('#quickbar');
+            const footer = rect('.status-strip');
+            const previous = rect(el('#transfer-dock').hidden ? '#dock-bottom' : '#transfer-dock');
+            if (bar.height < 30 || previous.bottom > bar.top + 1 || bar.bottom > footer.top + 1 ||
+                Math.abs(footer.bottom - innerHeight) > 1) out.push('Shell/Transfer, Quick Bar and footer overlap or leave the viewport');
+            if (rect('.menubar-tools').right > innerWidth + 1) out.push('menubar tools leave the viewport');
+            const start = rect('#btn-empty-new');
+            const center = rect('#terminal-area');
+            if (start.top < center.top || start.bottom > center.bottom ||
+                !el('#btn-empty-new').contains(document.elementFromPoint(start.x + start.width / 2, start.y + start.height / 2))) {
+              out.push('New Session button overflows the empty terminal or is occluded');
+            }
+            for (const [selector, container] of [
+              ['.menu-label', '.menubar'], ['#bottom-tabs .tab', '#bottom-shell-view .tab-bar'],
+              ['#qb-options > summary', '#quickbar'], ['#qb-buttons .qb-cmd', '#quickbar'],
+              ['#status', '.status-strip'], ['#st-clock', '.status-strip'],
+              ['#explorer-list li.quiet', '#explorer-list'], ['#session-list li.quiet', '#session-list'],
+              ['#filer-body .quiet', '#filer-body'], ['#outline-body .quiet', '#outline-body'],
+            ]) {
+              const node = el(selector);
+              if (!node) { out.push(selector + ' is missing'); continue; }
+              const parent = el(container);
+              const edge = parent.getBoundingClientRect();
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              const text = range.getBoundingClientRect();
+              if (parseFloat(getComputedStyle(node).fontSize) < 12 || text.height <= 0 ||
+                  text.top < edge.top - 1 || text.bottom > edge.bottom + 1 ||
+                  text.left < edge.left - 1 || text.right > edge.left + parent.clientLeft + parent.clientWidth + 1) {
+                out.push(selector + ' text is too small or clipped');
+              }
+            }
+            const lock = rect('#st-lock');
+            if (!el('#st-lock').contains(document.elementFromPoint(lock.x + lock.width / 2, lock.y + lock.height / 2))) {
+              out.push('screen lock button is occluded');
+            }
+            const rows = rect('#bottom-area .pane.active .xterm-rows');
+            if (rows.height <= 0 || rows.bottom > rect('#bottom-area').bottom + 1) out.push('bottom Shell rows are clipped');
+            return out;
+          })()`);
+          return issues.length === 0;
+        }, 5000);
+      } catch (err) {
+        throw new Error(err.message + ': ' + (issues ?? []).join('; '));
+      }
+      await capture(`readable-workbench-${width}x${height}`);
+    }
+  } finally {
+    await cdp('Emulation.clearDeviceMetricsOverride');
+    if (!await transferHidden()) await evaluate(toggleTransfer);
+  }
 }
