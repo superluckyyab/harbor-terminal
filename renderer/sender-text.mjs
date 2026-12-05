@@ -104,13 +104,11 @@ export function planSend({ text, mode = 'all', delay = 0, appendEnter = false, e
   return { units, delay: d, mode };
 }
 
-// Run a plan: sequential awaited writes, abortable between units. Any
-// non-true write result or rejection stops the job — no retries, no
-// overlap. `delay(ms)` is injectable for tests.
-export async function runSend(plan, { write, signal, delay: waitDelay }) {
-  // The default sleep resolves early on abort — the loop re-checks the
-  // signal — and always removes its listener when it finishes either way.
-  const sleep = waitDelay || ((ms) => new Promise((resolve) => {
+// Shared abortable sleep: resolves early on abort — callers re-check the
+// signal — and always removes its listener when it finishes either way.
+export function abortableSleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal && signal.aborted) { resolve(); return; } // already dead — no wait at all
     let onAbort;
     const cleanup = () => {
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
@@ -121,7 +119,14 @@ export async function runSend(plan, { write, signal, delay: waitDelay }) {
       onAbort = () => { clearTimeout(t); cleanup(); resolve(); };
       signal.addEventListener('abort', onAbort);
     }
-  }));
+  });
+}
+
+// Run a plan: sequential awaited writes, abortable between units. Any
+// non-true write result or rejection stops the job — no retries, no
+// overlap. `delay(ms)` is injectable for tests.
+export async function runSend(plan, { write, signal, delay: waitDelay }) {
+  const sleep = waitDelay || ((ms) => abortableSleep(ms, signal));
   let sent = 0;
   for (let i = 0; i < plan.units.length; i += 1) {
     if (signal && signal.aborted) return { sent, aborted: true };

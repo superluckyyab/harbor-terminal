@@ -171,7 +171,7 @@ reference still differ; no pixel-equality claim is made.
   Font zoom follows the installed WindTerm keymap: Cmd/Ctrl +/-/0 (mac
   also accepts Ctrl); a single 6–32px size applies to every pane and is
   persisted — not measured against any live WindTerm build. The default is
-  Upgrades keep a saved size; zoom reset restores the new 13px default.
+  15px. Upgrades keep a saved size; zoom reset restores the default.
   As of dev.15 the larger chrome and separate Quick Bar/status rows
   intentionally trade some of the historical compact geometry for
   readability.

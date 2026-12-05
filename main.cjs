@@ -23,6 +23,9 @@ const { validZPolicy, MAX_Z_FILES, MAX_Z_SIZE } = require('./zmodem-stream.cjs')
 const { pinDownloadFolder, createZDownload } = require('./zmodem-download.cjs');
 const { uploadZmodemExec } = require('./zmodem-exec.cjs');
 const { planSftpDrop, uploadSftpDrop } = require('./sftp-drop.cjs');
+const { startAgentBridge } = require('./agent-bridge.cjs');
+const { createAgentControl } = require('./agent-control.cjs');
+const { HISTORY_MAX: AGENT_HISTORY_MAX } = require('./agent-audit.cjs');
 const os = require('node:os');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -111,6 +114,7 @@ function destroySession(id) {
   const entry = sessions.get(id);
   if (!entry) return;
   sessions.delete(id);
+  _agentCtl?.dropSession(id);
   abortSftpTransfer(entry.webContentsId, id);
   stopLog(id, entry);
   killScpForSession(id);
@@ -188,6 +192,7 @@ function createWindow() {
     killScpFor(wcId);
     cancelModem(wcId, null, 'renderer gone');
     if (autoLog?.webContentsId === wcId) dropAutoLog();
+    void agentDisable();
   });
   wc.on('destroyed', () => {
     destroySessionsFor(wcId);
@@ -196,6 +201,7 @@ function createWindow() {
     disconnectRemote(wcId);
     killScpFor(wcId);
     cancelModem(wcId, null, 'window destroyed');
+    agentDisableSync();
   });
 
   mainWindow.on('closed', () => {
@@ -296,6 +302,7 @@ ipcMain.handle('session:create', async (event, id, request) => {
     || (descriptor.kind === 'serial' && descriptor.dataBits === 8
       && descriptor.xon !== true && descriptor.xoff !== true);
   const entry = { pty: child, webContentsId: senderId, remote: descriptor.remote || null, log: null,
+    label: descriptor.label || null,
     decoder: useCodec ? makeDecoder(descriptor.encoding || 'utf8') : null,
     encoding: useCodec ? (descriptor.encoding || 'utf8') : null,
     canModem, kind: descriptor.kind, modem: null,
@@ -418,6 +425,7 @@ ipcMain.handle('session:create', async (event, id, request) => {
     abortSftpTransfer(entry.webContentsId, id);
     sendToOwner('session:exit', id, exitCode, signal ?? null);
     sessions.delete(id);
+    _agentCtl?.dropSession(id); // pending proposals die with their target
     stopLog(id, entry);
     disconnectRemoteForSession(id);
     killScpForSession(id);
@@ -468,8 +476,32 @@ ipcMain.handle('session:write', (event, id, data) => {
   }
   // Charset-encode typed input for legacy transports; adapters report false
   // only when the write could not be accepted (closed port/process).
+  return entryTextWrite(entry, data);
+});
+
+// Shared final encode + pty.write for plain-text session input. Kept as
+// the single sink so scheduled/agent writes reuse the exact transport
+// path without any extra injection, mirroring, or second shell.
+function entryTextWrite(entry, data) {
   const payload = entry.encoding ? encodeText(data, entry.encoding) : data;
   return entry.pty.write(payload) !== false;
+}
+
+// Scheduled-send variant: identical ownership/encoding path as
+// session:write but a scheduled unit is never a transfer control — a live
+// modem/auto-Z wire rejects it outright (no ^C/CAN cancellation side
+// effects), and a thrown transport error surfaces to the renderer which
+// reports it as a stopped scheduled round.
+ipcMain.handle('session:scheduled-write', (event, id, data) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  validateSessionId(id);
+  if (typeof data !== 'string' || data.length === 0 || Buffer.byteLength(data, 'utf8') > MAX_WRITE_BYTES) {
+    throw new Error('Invalid write payload');
+  }
+  const entry = sessions.get(id);
+  if (!entry || entry.webContentsId !== event.sender.id) return false;
+  if (entry.modem) return false; // a transfer owns the wire — never write through
+  return entryTextWrite(entry, data);
 });
 
 // Opt-in copy-on-select: own focused frame + bounded well-formed text.
@@ -2205,6 +2237,186 @@ ipcMain.handle('modem:cancel', (event, id) => {
   return true;
 });
 
+// ---- local agent CLI bridge + review/audit (default off) ----
+// A same-machine Harness hands *proposals* to Harbor over a private IPC
+// socket; only a trusted in-app Approve writes a line to a pinned session.
+// The bridge token never leaves this process — renderers get sanitized
+// state only. Disabled, locked, destroyed window, or quit all stop the
+// bridge and clear pending proposals with no auto-restore.
+
+let _agentCtl = null;
+function agentCtl() {
+  if (!_agentCtl) {
+    const ownedWcId = () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.id : null);
+    _agentCtl = createAgentControl({
+      auditPath: path.join(app.getPath('userData'), 'agent-audit.v1.jsonl'),
+      // Entries are scoped to the live owned window — a session belonging
+      // to a destroyed webContents is never listable, proposable, or
+      // writable even while its id still lingers in the map.
+      getEntry: (id) => {
+        const e = sessions.get(id);
+        return e && e.webContentsId === ownedWcId() ? e : undefined;
+      },
+      entries: () => {
+        const wc = ownedWcId();
+        return [...sessions.entries()].filter(([, e]) => e.webContentsId === wc);
+      },
+      locked: () => Boolean(screenLock && screenLock.state().locked),
+      writeLine: entryTextWrite,
+      onChanged: agentNotifyChanged,
+    });
+  }
+  return _agentCtl;
+}
+
+let agentBridge = null; // { endpoint, connectionFile, dir, stop, stopSync }
+let agentBridgeTicket = null; // exact attempt object owning agentBridge
+let agentBridgeError = null; // startup failure text for the UI
+let agentEnabling = null; // { ticket, promise } of the in-flight attempt
+let agentEpoch = 0;       // bumped on every synchronous cut-off
+
+function agentCliPath() {
+  return app.isPackaged || path.extname(app.getAppPath()) === '.asar'
+    ? path.join(process.resourcesPath, 'harbor-agent.cjs')
+    : path.join(__dirname, 'harbor-agent.cjs');
+}
+
+function agentNotifyChanged() {
+  const win = mainWindow;
+  if (!win || win.isDestroyed()) return;
+  try { win.webContents.send('agent:changed'); } catch { /* gone */ }
+}
+
+async function agentSnapshot() {
+  return {
+    enabled: agentBridge !== null,
+    cliPath: agentCliPath(),
+    connectionFile: agentBridge ? agentBridge.connectionFile : null,
+    auditPath: path.join(app.getPath('userData'), 'agent-audit.v1.jsonl'),
+    error: agentBridgeError,
+    sessions: agentCtl().list(),
+    proposals: agentCtl().pendingList(),
+    history: await agentCtl().readAudit(AGENT_HISTORY_MAX),
+  };
+}
+
+// Every external request must arrive on the exact registered bridge, for
+// the live owned window, while unlocked — a stale attempt or torn-down
+// bridge can never reach the handler.
+function agentBridgeRequest(ticket, req) {
+  if (!agentBridge || agentBridgeTicket !== ticket
+    || !mainWindow || mainWindow.isDestroyed()
+    || (screenLock && screenLock.state().locked)) {
+    return { ok: false, error: 'bridge revoked' };
+  }
+  return agentCtl().handle(req);
+}
+
+async function agentEnable() {
+  if (agentBridge) return;
+  if (agentEnabling) return agentEnabling.promise;
+  const ticket = { epoch: agentEpoch };
+  const promise = (async () => {
+    let bridge = null;
+    try {
+      bridge = await startAgentBridge({
+        onRequest: (req) => agentBridgeRequest(ticket, req),
+      });
+    } catch (err) {
+      if (agentEnabling && agentEnabling.ticket === ticket) {
+        agentBridgeError = `agent bridge could not start: ${String(err && err.message ? err.message : err).slice(0, 200)}`;
+      }
+    }
+    // Still the live attempt? A stale attempt only stops its own bridge —
+    // it never mutates active/inflight/error state.
+    const current = agentEnabling && agentEnabling.ticket === ticket
+      && ticket.epoch === agentEpoch
+      && !(screenLock && screenLock.state().locked)
+      && mainWindow && !mainWindow.isDestroyed();
+    if (agentEnabling && agentEnabling.ticket === ticket) agentEnabling = null;
+    if (bridge && current) {
+      agentBridge = bridge;
+      agentBridgeTicket = ticket;
+      agentBridgeError = null;
+    } else if (bridge) {
+      await bridge.stop().catch(() => {});
+    }
+    agentNotifyChanged();
+  })();
+  agentEnabling = { ticket, promise };
+  return promise;
+}
+
+// Synchronous revocation: pending + statuses die, the epoch advances so a
+// racing startup loses instantly, and the registered bridge is detached
+// before any teardown await. Returns the bridge to stop (or null).
+function agentDisableNow() {
+  agentEpoch += 1;
+  agentCtl().clearPending();
+  const bridge = agentBridge;
+  agentBridge = null;
+  agentBridgeTicket = null;
+  agentEnabling = null;
+  return bridge;
+}
+
+async function agentDisable() {
+  const bridge = agentDisableNow();
+  if (bridge) await bridge.stop().catch(() => {});
+}
+
+function agentDisableSync() {
+  const bridge = agentDisableNow();
+  if (bridge) { try { bridge.stopSync(); } catch { /* exiting anyway */ } }
+}
+
+ipcMain.handle('agent:set-enabled', async (event, enabled) => {
+  // Own frame + unlocked + a focused window: the toggle is only armed by
+  // a real user gesture (preload also requires user activation).
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  if (typeof enabled !== 'boolean') return { ok: false, error: 'bad request' };
+  if (!mainWindow.isFocused() && !event.sender.isFocused()) {
+    return { ok: false, error: 'window not focused' };
+  }
+  if (enabled) await agentEnable();
+  else await agentDisable();
+  // Revalidate after the await: a lock may have landed mid-enable.
+  const snap = await agentSnapshot();
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  agentNotifyChanged();
+  return snap;
+});
+
+ipcMain.handle('agent:state', async (event) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  const snap = await agentSnapshot();
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  return snap;
+});
+
+// Bounded session-title/ready snapshot from the owned unlocked frame —
+// display names and liveness hints only; ids are always re-looked-up in
+// `sessions` before use. The UI is notified only on real changes.
+ipcMain.on('agent:sync-sessions', (event, rows) => {
+  if (!isOwnFrame(event)) return;
+  if (agentCtl().syncSessions(rows)) agentNotifyChanged();
+});
+
+// The only path that can release a proposed line to a terminal. Typed
+// route: own main frame, unlocked epoch, and a focused window — the
+// external bridge cannot reach this handler at all.
+ipcMain.handle('agent:review', (event, id, action) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  if (!mainWindow.isFocused() && !event.sender.isFocused()) {
+    throw new Error('Window not focused');
+  }
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(id)
+    || (action !== 'approve' && action !== 'reject')) {
+    return { ok: false, error: 'bad review request' };
+  }
+  return agentCtl().review(id, action);
+});
+
 ipcMain.handle('session:close', (event, id) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   validateSessionId(id);
@@ -2243,6 +2455,10 @@ function publishLockState(state) {
       if (entry2.builtinSsh && entry2.sshStarting) destroySession(id2);
     }
     if (sshPrompt) { try { sshPrompt.finish(null); } catch { /* gone */ } }
+    // The agent bridge never outlives a lock: synchronous cut-off now,
+    // no stale descriptor, no pending proposals, no auto-restore.
+    agentDisableSync();
+    agentNotifyChanged();
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
@@ -2284,6 +2500,8 @@ const killAll = () => {
   for (const wcId of [...remoteStates.keys()]) disconnectRemote(wcId);
   for (const wcId of [...scpStates.keys()]) killScpFor(wcId);
   for (const id of [...sessions.keys()]) destroySession(id);
+  _agentCtl?.clearPending();
+  agentDisableSync();
 };
 // Session logs close asynchronously (they drain accepted output first).
 // Hold quit only while closes are outstanding, then retry quit exactly

@@ -1,0 +1,287 @@
+'use strict';
+
+// Agent proposal control: main-owned state for the local CLI bridge.
+// The bridge transports proposals only; a real user reviews and approves
+// inside Harbor. This module is dependency-injected (sessions accessor,
+// writer, clock, notifier) so every rule is unit-testable without
+// Electron, a PTY, or a real socket.
+
+const crypto = require('node:crypto');
+const { appendAudit, readAudit } = require('./agent-audit.cjs');
+
+const PROPOSE_MAX_BYTES = 4096;          // exact command, UTF-8
+const PENDING_MAX = 24;
+const EXPIRY_MS = 10 * 60 * 1000;
+const FINISHED_MAX = 64;
+const TITLE_MAX = 64;
+const SYNC_MAX_ROWS = 32;
+
+// Printable one-line commands only: no C0/C1 controls, no format/bidi
+// characters, no line/paragraph separators, no unpaired surrogates.
+const BAD_LINE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
+
+function validCommand(text) {
+  return typeof text === 'string' && text.isWellFormed()
+    && /\S/.test(text) // nonblank; interior whitespace is preserved verbatim
+    && Buffer.byteLength(text, 'utf8') <= PROPOSE_MAX_BYTES
+    && !BAD_LINE.test(text);
+}
+
+function sanitizeTitle(title) {
+  if (typeof title !== 'string' || !title.isWellFormed()) return null;
+  return title.trim() && title.length <= TITLE_MAX && !BAD_LINE.test(title) ? title : null;
+}
+
+// user@host:port with IPv6 bracketed, matching sshEndpoint() in main.
+function remoteEndpoint(remote) {
+  if (!remote || typeof remote.host !== 'string' || remote.host.length === 0) return '';
+  const host = remote.host.includes(':') ? `[${remote.host}]` : remote.host;
+  const port = Number.isInteger(remote.port) ? remote.port : Number(remote.port);
+  const suffix = Number.isInteger(port) && port > 0 && port <= 65535 ? `:${port}` : '';
+  return `${remote.user ? `${remote.user}@` : ''}${host}${suffix}`;
+}
+
+// Can this exact main session entry accept an approved line right now?
+// `ready` comes from the renderer sync snapshot (live, shell up);
+// `locked` from the caller. Only local/tmux and authenticated built-in
+// SSH in UTF-8 — never OpenSSH pre-login, raw sockets, SFTP, tunnels, or
+// a session whose wire is owned by a modem/auto-Z transfer.
+function entryCanPropose(entry, { ready, locked }) {
+  if (!entry || locked || ready !== true) return false;
+  if (entry.modem) return false;
+  if (entry.encoding && entry.encoding !== 'utf8') return false;
+  if (entry.kind === 'local' || entry.kind === 'tmux') return true;
+  if (entry.kind === 'ssh' && entry.builtinSsh === true && !entry.sshStarting) return true;
+  return false;
+}
+
+function createAgentControl({
+  auditPath,
+  getEntry,          // (id) -> live main session entry | undefined
+  entries,           // () -> iterable of [id, entry]
+  locked = () => false,
+  writeLine,         // (entry, `${command}\r`) -> true | false | throws
+  now = () => Date.now(),
+  expiryMs = EXPIRY_MS,
+  onChanged = () => {},
+  // Audit appender, injectable for tests; production appends + fsyncs on
+  // the same FD with cap/reserve semantics (see agent-audit.cjs).
+  appendRecord = null,
+}) {
+  const auditAppend = (record, opts) => (appendRecord || appendAudit)(auditPath, record, opts);
+  const pending = new Map();   // id -> proposal {…, entry, status, timer}
+  const finished = [];         // bounded ring of terminal statuses
+  const synced = new Map();    // sessionId -> {title, ready} from renderer
+  let syncSig = '[]';
+
+  const iso = () => new Date(now()).toISOString();
+
+  // Immutable public row for one proposal.
+  const publicRow = (p) => ({
+    id: p.id, session: { ...p.session }, command: p.command,
+    proposedAt: p.proposedAt, expiresAt: p.expiresAt, status: p.status,
+  });
+
+  const finish = (p, status, extra = {}) => {
+    clearTimeout(p.timer);
+    pending.delete(p.id);
+    p.status = status;
+    finished.push({
+      id: p.id, session: { ...p.session }, command: p.command,
+      at: iso(), status,
+    });
+    if (finished.length > FINISHED_MAX) finished.splice(0, finished.length - FINISHED_MAX);
+    onChanged();
+    return { ok: true, id: p.id, sessionId: p.session.id, status, ...extra };
+  };
+
+  // A pending proposal dies at its deadline whether or not the timer has
+  // fired yet — clock truth over timer lag.
+  const livePending = (id) => {
+    const p = pending.get(id);
+    if (p && now() >= Date.parse(p.expiresAt)) { finish(p, 'expired'); return null; }
+    return p;
+  };
+
+  const rowFor = (id, entry) => {
+    const sync = synced.get(id);
+    const ready = sync ? sync.ready === true : false;
+    // Bad/missing renderer titles fall back to the trusted main descriptor
+    // (label or endpoint), never to a half-cleaned string.
+    const title = (sync && sync.title)
+      || sanitizeTitle(entry.label)
+      || remoteEndpoint(entry.remote)
+      || id;
+    return {
+      id,
+      title,
+      kind: typeof entry.kind === 'string' ? entry.kind : '',
+      endpoint: entry.remote ? remoteEndpoint(entry.remote) : '',
+      ready,
+      canPropose: entryCanPropose(entry, { ready, locked: locked() }),
+    };
+  };
+
+  return {
+    // ---- external request surface (bridge dispatch target) ----
+    handle(req) {
+      if (!req || typeof req !== 'object') return { ok: false, error: 'bad request' };
+      if (req.op === 'list') return { ok: true, sessions: this.list() };
+      if (req.op === 'propose') return this.propose(req.sessionId, req.command);
+      if (req.op === 'status') return this.status(req.id);
+      // 'approve' and everything else: never an external operation.
+      return { ok: false, error: 'unsupported operation' };
+    },
+
+    list() {
+      const out = [];
+      for (const [id, entry] of entries()) {
+        const { ready, ...row } = rowFor(id, entry);
+        out.push(row);
+      }
+      return out;
+    },
+
+    propose(sessionId, command) {
+      if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(sessionId)) {
+        return { ok: false, error: 'invalid session id' };
+      }
+      if (!validCommand(command)) {
+        return { ok: false, error: 'command must be one printable line (≤4 KiB UTF-8)' };
+      }
+      const entry = getEntry(sessionId);
+      if (!entry) return { ok: false, error: 'no such live session' };
+      const row = rowFor(sessionId, entry);
+      if (!row.canPropose) return { ok: false, error: 'session cannot accept proposals' };
+      if (pending.size >= PENDING_MAX) return { ok: false, error: 'too many pending proposals' };
+      const p = {
+        id: crypto.randomUUID(),
+        session: { id: row.id, title: row.title, kind: row.kind, endpoint: row.endpoint },
+        command,
+        proposedAt: iso(),
+        expiresAt: new Date(now() + expiryMs).toISOString(),
+        status: 'pending',
+        entry, // exact identity — re-verified at review, never re-resolved
+      };
+      p.timer = setTimeout(() => {
+        if (pending.get(p.id) === p) finish(p, 'expired');
+      }, expiryMs);
+      p.timer.unref?.();
+      pending.set(p.id, p);
+      onChanged();
+      return { ok: true, id: p.id, sessionId: p.session.id, status: 'pending', expiresAt: p.expiresAt };
+    },
+
+    status(id) {
+      const p = livePending(id);
+      if (p) {
+        return { ok: true, id: p.id, sessionId: p.session.id, status: 'pending', expiresAt: p.expiresAt };
+      }
+      const f = finished.find((r) => r.id === id);
+      if (f) return { ok: true, id: f.id, sessionId: f.session.id, status: f.status };
+      return { ok: false, error: 'unknown proposal' };
+    },
+
+    // ---- renderer review route (typed IPC only, never via bridge) ----
+    review(id, action) {
+      const p = livePending(id);
+      if (!p) {
+        const dup = finished.find((r) => r.id === id);
+        return { ok: false, error: dup ? `already ${dup.status}` : 'unknown proposal' };
+      }
+      if (action === 'reject') return finish(p, 'rejected');
+      if (action !== 'approve') return { ok: false, error: 'unknown action' };
+      // Re-verify the exact entry object and full eligibility at click
+      // time — a closed/replaced/busy target can never receive the line.
+      const entry = getEntry(p.session.id);
+      if (entry !== p.entry) return finish(p, 'target-closed');
+      const ready = synced.get(p.session.id)?.ready === true;
+      if (!entryCanPropose(entry, { ready, locked: locked() })) {
+        return finish(p, 'not-sent');
+      }
+      // Fail closed: reserve room, append + flush the dispatch record
+      // BEFORE touching the terminal. No write without a durable audit.
+      const record = {
+        v: 1, type: 'dispatch', id: p.id, at: iso(),
+        session: p.session, command: p.command, state: 'dispatching',
+      };
+      // Cap + reserve are enforced inside the append on the same opened
+      // FD — a missing/full/foreign audit file fails closed, nothing sent.
+      try {
+        auditAppend(record, { reserve: true });
+      } catch (err) {
+        return finish(p, 'not-sent', {
+          reason: `audit unavailable: ${String(err && err.message ? err.message : err).slice(0, 120)}`,
+        });
+      }
+      // Instant review: audit, write and outcome are one synchronous chain.
+      let status;
+      try {
+        status = writeLine(entry, `${p.command}\r`) === true ? 'sent' : 'not-sent';
+      } catch {
+        status = 'delivery-unknown';
+      }
+      // Best-effort outcome link (no cap reserve — it was counted already).
+      // If this append fails the dispatching record stays on disk; the
+      // reply still reports the true wire status plus a visible warning.
+      let auditWarning;
+      try {
+        auditAppend({ v: 1, type: 'outcome', id: p.id, at: iso(), status }, { reserve: false });
+      } catch { auditWarning = 'wire result sent but the outcome record could not be appended'; }
+      return finish(p, status, auditWarning ? { auditWarning } : {});
+    },
+
+    // ---- renderer sync + lifecycle ----
+    // Returns true when the visible {id,title,ready} set actually changed
+    // so the caller can notify the UI on real transitions only.
+    syncSessions(rows) {
+      const next = new Map();
+      if (Array.isArray(rows)) {
+        for (const r of rows.slice(0, SYNC_MAX_ROWS)) {
+          if (!r || typeof r.id !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(r.id)) continue;
+          next.set(r.id, { title: sanitizeTitle(r.title), ready: r.ready === true });
+        }
+      }
+      const sig = JSON.stringify([...next]);
+      const changed = sig !== syncSig;
+      syncSig = sig;
+      synced.clear();
+      for (const [k, v] of next) synced.set(k, v);
+      return changed;
+    },
+
+    dropSession(sessionId) {
+      for (const [pid, p] of [...pending]) {
+        if (p.session.id === sessionId) finish(p, 'target-closed');
+      }
+    },
+
+    // Bridge revoked (disable/lock/destroy/quit): pending die and the
+    // in-memory finished statuses go with them — durable history lives in
+    // the audit file only.
+    clearPending() {
+      for (const [pid, p] of [...pending]) finish(p, 'expired');
+      finished.length = 0;
+    },
+
+    pendingList() {
+      return [...pending.values()].map(publicRow);
+    },
+
+    history() {
+      return finished.slice(-FINISHED_MAX).map((r) => ({ ...r, session: { ...r.session } }));
+    },
+
+    readAudit(max) { return readAudit(auditPath, max); },
+
+    destroy() {
+      for (const p of pending.values()) clearTimeout(p.timer);
+      pending.clear();
+    },
+  };
+}
+
+module.exports = {
+  createAgentControl, validCommand, sanitizeTitle, remoteEndpoint, entryCanPropose,
+  PROPOSE_MAX_BYTES, PENDING_MAX, EXPIRY_MS, FINISHED_MAX, TITLE_MAX,
+};

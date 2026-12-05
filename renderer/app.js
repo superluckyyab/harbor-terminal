@@ -7,6 +7,8 @@ import terminalSettings from '../terminal-settings.cjs';
 import { createQuickBar } from './quickbar-ui.mjs';
 import { planSend, runSend, preparePaste, bracketWrap,
   SENDER_MAX_TEXT, SUGGEST_MAX, HISTORY_MAX } from './sender-text.mjs';
+import { planSchedule, runScheduledSend, previewPayload } from './scheduled-send.mjs';
+import { initAgentDock } from './agent-ui.mjs';
 import { needsSendReview, interpretEscapes } from './terminal-text.mjs';
 import { createSendTrigger, validateTriggerPattern, TRIGGER_REPLY_MAX } from './send-trigger.mjs';
 import { initScreenLockUI } from './screen-lock-ui.mjs';
@@ -63,6 +65,8 @@ const senderInput = $('sender-input');
 const senderEnter = $('sender-enter');
 const senderSend = $('sender-send');
 const senderTarget = $('sender-target');
+const senderScheduleBtn = $('sender-schedule');
+const senderStatusEl = $('sender-status');
 
 const centerTabs = new Map(); // center sessions
 const bottomTabs = new Map(); // dedicated bottom shell zone
@@ -97,15 +101,20 @@ const PROFILE_FIELDS_BY_PROTOCOL = {
 };
 let quickBar = null; // assigned at init; read by sender/quickbar hooks
 let dockResizers = null; // dock-edge grips; cancel() discards a live drag
+let agentDock = null;    // Agent review dock; assigned at init, reset() on lock
 // One terminal font size for every pane (existing + new), persisted.
 let terminalFontSize = (() => {
   try { return normalizeFontSize(localStorage.getItem(TERMINAL_FONT_KEY)); }
   catch { return DEFAULT_FONT_SIZE; }
 })();
+// Mirrored to a CSS variable so UI surfaces that track the terminal font
+// (e.g. the Sender editor) keep the same size without a re-render pass.
+document.documentElement.style.setProperty('--term-font-size', `${terminalFontSize}px`);
 function setTerminalFontSize(size) {
   const next = normalizeFontSize(size, terminalFontSize);
   if (next === terminalFontSize) return;
   terminalFontSize = next;
+  document.documentElement.style.setProperty('--term-font-size', `${next}px`);
   try { localStorage.setItem(TERMINAL_FONT_KEY, String(next)); } catch { /* private mode */ }
   for (const t of [...centerTabs.values(), ...bottomTabs.values()]) {
     if (!t.disposed) t.term.options.fontSize = next;
@@ -157,7 +166,8 @@ function persistDockTabs() {
 }
 
 function activateDockPanel(side, panel, { persist = true } = {}) {
-  const valid = side === 'left' ? ['explorer', 'filer'] : side === 'right' ? ['session', 'outline'] : [];
+  const valid = side === 'left' ? ['explorer', 'filer']
+    : side === 'right' ? ['session', 'outline', 'agent'] : [];
   if (!valid.includes(panel)) return;
   dockTabs[side] = panel;
   for (const name of valid) {
@@ -171,9 +181,14 @@ function activateDockPanel(side, panel, { persist = true } = {}) {
       tab.tabIndex = active ? 0 : -1;
     }
   }
+  // The Agent panel needs review room: a wider natural default (a saved
+  // dock size in --dock-right-px still wins over either default). Only a
+  // right-panel activation changes this — left panels must not clear it.
+  if (side === 'right') $('dock-right').classList.toggle('agent-open', panel === 'agent');
   if (persist) persistDockTabs();
   if (panel === 'filer') rebuildFiler();
   if (panel === 'outline') rebuildOutline();
+  if (panel === 'agent') agentDock?.reload();
 }
 
 function initDockTabs() {
@@ -185,8 +200,9 @@ function initDockTabs() {
       if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
       e.preventDefault();
       const side = btn.dataset.dockSide;
-      const order = side === 'left' ? ['explorer', 'filer'] : ['session', 'outline'];
-      const next = order[(order.indexOf(dockTabs[side]) + 1) % order.length];
+      const order = side === 'left' ? ['explorer', 'filer'] : ['session', 'outline', 'agent'];
+      const step = e.key === 'ArrowRight' ? 1 : -1;
+      const next = order[(order.indexOf(dockTabs[side]) + step + order.length) % order.length];
       activateDockPanel(side, next);
       $(`dock-tab-${next}`)?.focus();
     });
@@ -1321,6 +1337,23 @@ function refreshDocks() {
   updateCtxRow();
   updateSenderTarget();
   updateStatusInfo();
+  syncAgentSessions();
+}
+
+// Push the bounded title/ready snapshot main uses for Agent display names.
+// Only fires when the visible set actually changed — records carry no
+// credentials or request details here, and main re-looks-up every id.
+let agentSessionsSent = '';
+function syncAgentSessions() {
+  const rows = [];
+  for (const t of [...centerTabs.values(), ...bottomTabs.values()]) {
+    if (t.disposed) continue;
+    rows.push({ id: t.id, title: t.nameSpan.textContent, ready: t.sessionReady === true && !t.exited });
+  }
+  const sig = JSON.stringify(rows);
+  if (sig === agentSessionsSent) return;
+  agentSessionsSent = sig;
+  try { window.harbor.agentSyncSessions(rows); } catch { /* older preload */ }
 }
 
 // ---------- context row & status ----------
@@ -1374,6 +1407,7 @@ function updateSenderTarget() {
     senderTarget.textContent = target ? target.nameSpan.textContent : '(focus a terminal to choose)';
     senderSend.disabled = !target || !!senderJob;
   }
+  senderScheduleBtn.disabled = senderSend.disabled;
   if (quickBar) quickBar.updateTarget();
 }
 
@@ -1653,6 +1687,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
 
   const li = document.createElement('li');
   li.className = 'tab-item';
+  li.dataset.sid = id; // stable session id for tests/diagnostics
   const tabBtn = document.createElement('button');
   tabBtn.type = 'button';
   tabBtn.className = 'tab';
@@ -2803,7 +2838,14 @@ async function applySyncDialog() {
     if (!t || t.disposed) continue;
     // Still the same row for this exact session object — a stale Apply can
     // never reattach a channel to a recycled id.
-    if (ch) cancelSendTrigger(t, { silent: true }); // sync + trigger can conflict
+    if (ch) {
+      cancelSendTrigger(t, { silent: true }); // sync + trigger can conflict
+      // Joining Sync stops a scheduled send on this tab — mirrored input
+      // must never interleave with a timed write.
+      if (senderJob && senderJob.scheduled && senderJob.targetId === t.id) {
+        senderJob.abort.abort();
+      }
+    }
     t.syncChannel = ch || null;
     updateSyncBadge(t);
   }
@@ -4717,6 +4759,7 @@ async function senderDoSend() {
   cancelSendTrigger(target, { silent: true }); // a paced job owns the tab while running
   senderJob = { abort, targetId: id };
   senderSend.disabled = true;
+  senderScheduleBtn.disabled = true;
   $('sender-cancel').disabled = false;
   try {
     const res = await runSend(plan, {
@@ -4765,6 +4808,168 @@ senderInput.addEventListener('paste', () => {
   senderFromPaste = true;
 });
 $('sender-cancel').addEventListener('click', cancelSenderJob);
+
+// ---------- scheduled Sender job (dialog pins target + exact plan) ----------
+
+const schedDlg = $('sched-dialog');
+const schedErrorEl = $('sched-error');
+const schedAfter = $('sched-after');
+const schedCount = $('sched-count');
+const schedInterval = $('sched-interval');
+let schedArm = null; // { record, id, plan, opts, histSnap, draft } — pinned at open
+
+function schedErr(msg) {
+  schedErrorEl.textContent = msg || '';
+  schedErrorEl.hidden = !msg;
+}
+
+// Arming eligibility: a live, writable terminal with no competing input
+// stream (trigger, Account OneKey arm, Sync channel, modem/autoZ
+// transfer), no unsupported tunnel, and no locked screen. Re-checked on
+// confirm; the same predicate is re-checked before every scheduled unit
+// for whatever can change while a job waits.
+function schedEligible(t) {
+  return t && !t.disposed && !t.exited && t.sessionReady
+    && t.kind !== 'tunnel' && !t.localMode && !t.readOnly
+    && !t.sendTrigger && !t.syncChannel
+    && !(t.accountArm && !t.accountArm.done)
+    && !(modemRun && modemRun.target === t)
+    && !(autoZState && autoZState.sessionId === t.id)
+    && !document.body.classList.contains('screen-is-locked');
+}
+
+function closeScheduleDialog() {
+  if (schedDlg.open) schedDlg.close();
+}
+
+schedCount.addEventListener('input', () => {
+  schedInterval.disabled = !(Number(schedCount.value) > 1);
+});
+
+senderScheduleBtn.addEventListener('click', (e) => {
+  if (!e.isTrusted || schedDlg.open) return;
+  const target = stagedSender
+    ? (centerTabs.get(stagedSender.targetId) ?? bottomTabs.get(stagedSender.targetId))
+    : senderTargetRecord();
+  if (!schedEligible(target)) {
+    setStatus('No eligible live writable target for a scheduled send.', true);
+    return;
+  }
+  if (senderJob) { setStatus('A send is already running.', true); return; }
+  const opts = senderInputs();
+  let plan;
+  try { plan = planSend(opts); }
+  catch (err) { setStatus(err.message, true); return; }
+  // Pin at open: the exact record object + id, the built plan, the draft
+  // and flags it came from, and the history snapshot. Focus or editor
+  // changes afterwards can never retarget or resnapshot this job.
+  schedArm = {
+    record: target, id: target.id, plan, opts,
+    histSnap: {
+      text: opts.text, escapes: opts.escapes,
+      appendEnter: opts.appendEnter, fromPaste: senderFromPaste,
+    },
+    draft: stagedSender,
+  };
+  $('sched-target').textContent = `${target.nameSpan.textContent} [${target.kind}] — pinned`;
+  $('sched-preview').value = previewPayload(plan);
+  schedAfter.value = '5';
+  schedCount.value = '1';
+  schedInterval.value = '5';
+  schedInterval.disabled = true;
+  schedErr('');
+  schedDlg.showModal();
+});
+
+$('sched-confirm').addEventListener('click', (e) => {
+  if (!e.isTrusted || !schedDlg.open) return;
+  const arm = schedArm;
+  if (!arm || !schedEligible(arm.record)) {
+    schedErr('The pinned target is no longer available — close and reopen.');
+    return;
+  }
+  if (senderJob) { schedErr('A send is already running.'); return; }
+  let schedule;
+  try {
+    schedule = planSchedule({
+      afterSeconds: schedAfter.value,
+      count: schedCount.value,
+      intervalSeconds: schedInterval.value,
+    }, arm.plan);
+  } catch (err) { schedErr(err.message); return; }
+  closeScheduleDialog(); // wipes schedArm; `arm` still holds the pinned data
+  void runScheduledJob(arm, schedule);
+});
+$('sched-cancel').addEventListener('click', closeScheduleDialog);
+$('sched-close').addEventListener('click', closeScheduleDialog);
+schedDlg.addEventListener('cancel', (e) => { e.preventDefault(); closeScheduleDialog(); });
+schedDlg.addEventListener('close', () => {
+  schedArm = null; // closing without confirming (or on lock) wipes the pin
+  $('sched-preview').value = '';
+  schedErr('');
+});
+
+async function runScheduledJob(arm, schedule) {
+  const { record: target, id, plan } = arm;
+  const label = target.nameSpan.textContent;
+  const histGen = historyGen;
+  const abort = new AbortController();
+  senderJob = { abort, targetId: id, scheduled: true };
+  senderSend.disabled = true;
+  senderScheduleBtn.disabled = true;
+  $('sender-cancel').disabled = false;
+  try {
+    const res = await runScheduledSend(plan, schedule, {
+      // The writer stays bound to the exact pinned session id — never
+      // re-resolved through focus or the workbench. Before every unit the
+      // same map record must still be there with full arming eligibility
+      // (incl. no competing stream), and no modal or locked screen may be
+      // up — anything else stops the job without retrying. A rejected IPC
+      // write is converted to a stopped round, not a thrown job.
+      write: async (unit) => {
+        const same = (centerTabs.get(target.id) ?? bottomTabs.get(target.id)) === target;
+        if (!same || !schedEligible(target) || anyDialogOpen()) return false;
+        try {
+          return (await window.harbor.scheduledWrite(id, unit)) === true;
+        } catch { return false; }
+      },
+      signal: abort.signal,
+      onProgress: (p) => {
+        const text = p.phase === 'waiting'
+          ? `Scheduled → ${label}: waiting ${Math.ceil(p.waitMs / 1000)}s before round ${p.round}/${p.count}`
+          : `Scheduled → ${label}: sending round ${p.round}/${p.count}`;
+        senderStatusEl.textContent = text;
+        senderStatusEl.title = text;
+      },
+    });
+    if (res.failed) {
+      setStatus(`Scheduled send to ${label} stopped — target or window busy (${res.rounds}/${schedule.count} round(s), ${res.sent} unit(s) sent).`, true);
+    } else if (res.aborted) {
+      setStatus(`Scheduled send canceled after ${res.rounds}/${schedule.count} round(s), ${res.sent} unit(s).`);
+    } else {
+      setStatus(`Scheduled send complete: ${res.rounds} round(s), ${res.sent} unit(s) to ${label}.`);
+      pushSenderHistory(arm.histSnap, histGen);
+      // Same unchanged-draft release as a direct send — a draft edited
+      // while the job waited is never silently cleared.
+      const now = senderInputs();
+      if (arm.draft && stagedSender === arm.draft && senderInput.value === arm.draft.normalized
+        && Object.keys(arm.opts).every((key) => arm.opts[key] === now[key])) {
+        stagedSender = null;
+        senderFromPaste = false;
+        senderInput.value = '';
+      }
+    }
+  } catch (err) {
+    setStatus(`Scheduled send failed: ${err.message || err}`, true);
+  } finally {
+    if (senderJob && senderJob.abort === abort) senderJob = null;
+    senderStatusEl.textContent = '';
+    senderStatusEl.title = '';
+    updateSenderTarget();
+    $('sender-cancel').disabled = true;
+  }
+}
+
 // Ctrl/Cmd+Enter sends; a plain Enter inserts a newline in the editor.
 senderInput.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.shiftKey && !e.altKey) {
@@ -5031,6 +5236,7 @@ const screenLockUI = initScreenLockUI({
     pasteGen += 1;
     closePasteDialog();
     closeTriggerDialog();
+    closeScheduleDialog(); // dropping the pin wipes an unconfirmed schedule
     if (searchDlg.open) closeSearchDialog();
     if ($('ssh-auth').open) $('ssh-auth').close(); // wipe + reply(null) via the close handler
     if ($('prompt-dialog').open) $('prompt-dialog').close(); // wipe via its close handler
@@ -5043,6 +5249,7 @@ const screenLockUI = initScreenLockUI({
     clearAutoZBar();
     if ($('account-dialog').open) $('acc-cancel').click();
     cancelSenderJob();
+    agentDock?.reset(); // wipe goal/pending/history view; disk audit stays
     stagedSender = null;
     senderInput.value = '';
     senderFromPaste = false;
@@ -5062,8 +5269,12 @@ const screenLockUI = initScreenLockUI({
     updateSenderTarget();
   },
   onUnlocked: () => {
+    // Sync snapshots sent while locked were dropped main-side — reset the
+    // signature so the current names/ready state is re-pushed, then reload.
+    agentSessionsSent = '';
     layoutPanes();
     refreshDocks();
+    agentDock?.reload(); // bridge stayed off — state view just refreshes
     void refreshOneKeys();
   },
   onReady: () => {
@@ -5080,6 +5291,33 @@ const screenLockUI = initScreenLockUI({
   },
 });
 
+agentDock = initAgentDock({
+  $, api: window.harbor,
+  hooks: {
+    findRecord: (id) => centerTabs.get(id) ?? bottomTabs.get(id) ?? null,
+    // Focus the exact tab the user selected — never a nearest substitute.
+    focusRecord: (id) => {
+      const c = centerTabs.get(id);
+      if (c && !c.disposed) { selectTab(id); return true; }
+      const b = bottomTabs.get(id);
+      if (b && !b.disposed) {
+        // Reveal the Shell dock first — a bottom target hidden behind the
+        // Sender view can never be "shown" without this.
+        if ($('bottom-shell-view').hidden) $('dock-tab-shell').click();
+        b.tabBtn.click();
+        return true;
+      }
+      return false;
+    },
+    senderJobFor: (id) => (senderJob && senderJob.targetId === id ? senderJob : null),
+    modemBusy: (t) => Boolean(
+      (modemRun && modemRun.target === t)
+      || (autoZState && autoZState.sessionId === t.id)),
+    anyDialogOpen,
+    isLocked: () => document.body.classList.contains('screen-is-locked'),
+    setStatus,
+  },
+});
 initDockTabs();
 quickBar.setVisible(
   (() => { try { return localStorage.getItem('harbor.quickbar.visible') !== '0'; } catch { return true; } })(),

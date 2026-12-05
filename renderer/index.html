@@ -110,6 +110,7 @@
     <div class="dock-tabs" role="tablist" aria-label="Session and Outline panels">
       <button type="button" class="panel-tab active" id="dock-tab-session" role="tab" aria-selected="true" aria-controls="session-box" data-dock-side="right" data-dock-panel="session">Session</button>
       <button type="button" class="panel-tab" id="dock-tab-outline" role="tab" aria-selected="false" aria-controls="outline-box" data-dock-side="right" data-dock-panel="outline" tabindex="-1">Outline</button>
+      <button type="button" class="panel-tab" id="dock-tab-agent" role="tab" aria-selected="false" aria-controls="agent-box" data-dock-side="right" data-dock-panel="agent" tabindex="-1">Agent</button>
     </div>
     <section class="pane-box" id="session-box" role="tabpanel" aria-labelledby="dock-tab-session">
       <header class="pane-head"><span class="sq sq-blue"></span>Session<span class="pane-tools"><button type="button" class="pt-btn" id="btn-new-session-dock" title="New Session">+</button></span></header>
@@ -121,7 +122,32 @@
       <input class="filter" id="outline-filter" type="text" placeholder="Filter" aria-label="Filter outline">
       <div class="dock-body" id="outline-body"><span class="quiet">No outline</span></div>
     </section>
-    <div id="resize-right" class="dock-grip grip-right" role="separator" tabindex="0" aria-label="Resize Session and Outline dock" aria-orientation="vertical" aria-controls="dock-right"></div>
+    <section class="pane-box" id="agent-box" role="tabpanel" aria-labelledby="dock-tab-agent" hidden>
+      <header class="pane-head"><span class="sq sq-green"></span>Agent</header>
+      <div class="dock-body agent-body" id="agent-body">
+        <button type="button" id="agent-toggle" class="btn" title="Start or stop the local agent CLI bridge — off by default, never auto-restored">Enable local CLI</button>
+        <div id="agent-error" class="okm-error" role="alert" hidden></div>
+        <label class="agent-field"><span>Target session</span>
+          <select id="agent-target" aria-label="Agent target session"></select></label>
+        <div id="agent-target-desc" class="quiet agent-desc">No terminal selected.</div>
+        <button type="button" id="agent-focus" class="pt-btn" title="Show the selected terminal — check it is at an empty shell prompt, not a password prompt or a running program">Show terminal</button>
+        <div id="agent-msg" class="quiet agent-msg" role="status" aria-live="polite"></div>
+        <label class="agent-field"><span>Task for Harness (stays in this window's memory)</span>
+          <textarea id="agent-goal" rows="3" maxlength="2000" spellcheck="false" placeholder="e.g. Show me the current working directory"></textarea></label>
+        <button type="button" id="agent-copy" class="pt-btn" disabled title="Copy CLI instructions for the selected session — paste them into Harness on this machine">Copy to Harness</button>
+        <details class="agent-details">
+          <summary>Local CLI details</summary>
+          <label class="agent-field"><span>CLI</span>
+            <input id="agent-cli-path" type="text" readonly aria-label="Agent CLI script path"></label>
+          <label class="agent-field"><span>Connection file</span>
+            <input id="agent-connection-file" type="text" readonly aria-label="Agent connection file path"></label>
+        </details>
+        <div id="agent-pending" class="agent-list"></div>
+        <label class="agent-histall"><input type="checkbox" id="agent-history-all"> Show history for all sessions</label>
+        <div id="agent-history" class="agent-list"></div>
+      </div>
+    </section>
+    <div id="resize-right" class="dock-grip grip-right" role="separator" tabindex="0" aria-label="Resize Session, Outline and Agent dock" aria-orientation="vertical" aria-controls="dock-right"></div>
   </aside>
 </div>
 <div id="zmodem-auto" class="zmodem-bar" hidden>
@@ -165,6 +191,8 @@
       <button type="button" id="sender-suggest" class="pt-btn" title="Suggestions: system-scoped Quick Commands plus Sender history (opt-in). Fills the editor only — never sends.">Suggest…</button>
       <label class="sender-opt"><input id="sender-history" type="checkbox" title="Keep up to 30 sent entries for this window only — never persisted"> history</label>
       <button type="button" id="sender-hclear" class="pt-btn" title="Clear Sender history">Clear</button>
+      <button type="button" id="sender-schedule" class="pt-btn" title="Schedule this exact draft into the pinned target after a delay — one job per window, never persisted">Schedule…</button>
+      <span id="sender-status" class="sender-status" role="status" aria-live="polite"></span>
       <span class="sender-spacer"></span>
       <button type="button" id="sender-send" class="btn btn-primary" disabled>Send</button>
       <button type="button" id="sender-cancel" class="btn" disabled>Cancel</button>
@@ -541,6 +569,28 @@
     <span class="paste-spacer"></span>
     <button type="button" id="paste-send" class="btn btn-primary">Paste</button>
     <button type="button" id="paste-cancel" class="btn">Cancel</button>
+  </div>
+</dialog>
+<dialog id="sched-dialog" class="modal schedmodal" aria-labelledby="sched-title">
+  <header class="modal-head"><span id="sched-title">Schedule Send</span><button type="button" id="sched-close" class="pt-btn" aria-label="Close">×</button></header>
+  <div class="trig-body">
+    <p class="quiet trig-note">Types this exact payload into the pinned live session when it comes due — there is no undo. One scheduled job per window, never persisted; closing without confirming keeps nothing.</p>
+    <p class="quiet sched-target">Target: <span id="sched-target">—</span></p>
+    <label class="field"><span>Exact payload:</span>
+      <textarea id="sched-preview" rows="3" readonly spellcheck="false" aria-label="Exact payload to be sent"></textarea></label>
+    <div class="sched-grid">
+      <label class="field"><span>Send after (seconds)</span>
+        <input id="sched-after" type="number" min="1" max="86400" step="1" value="5"></label>
+      <label class="field"><span>Times</span>
+        <input id="sched-count" type="number" min="1" max="100" step="1" value="1"></label>
+      <label class="field"><span>Wait between sends (seconds)</span>
+        <input id="sched-interval" type="number" min="1" max="86400" step="1" value="5" disabled></label>
+    </div>
+    <div id="sched-error" class="okm-error" role="alert" hidden></div>
+  </div>
+  <div class="modal-foot">
+    <button type="button" id="sched-confirm" class="btn btn-primary">Schedule</button>
+    <button type="button" id="sched-cancel" class="btn">Cancel</button>
   </div>
 </dialog>
 <dialog id="trigger-dialog" class="modal" aria-labelledby="trigger-title">

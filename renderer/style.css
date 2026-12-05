@@ -6,7 +6,8 @@
   --border: #3b3b3b;
   --text: #c7c7c7;
   --muted: #a0a0a0;
-  --ui-font-size: 12px;
+  --ui-font-size: 13px;
+  --term-font-size: 15px;
   --accent: #39c5cf;
   --blue: #4da3ff;
   --pink: #ff5fa2;
@@ -72,7 +73,7 @@ body {
 /* ---------- docks ---------- */
 .workbench { flex: 1; display: flex; min-height: 0; }
 .workbench-stack { display: flex; flex: 1; flex-direction: column; min-height: 0;
-  --left-default: 170px; --right-default: 173px; --dock-min: 110px;
+  --left-default: 170px; --right-default: 190px; --dock-min: 110px;
   --dock-max: max(var(--dock-min), calc(50% - 112px));
   --dock-bottom-min: 112px; --workbench-reserve: 124px; }
 .workbench-stack:has(#zmodem-auto:not([hidden])) { --workbench-reserve: 180px; }
@@ -88,6 +89,7 @@ body {
 .panel-tab {
   flex: 1; border: none; border-right: 1px solid var(--border); background: transparent;
   color: var(--muted); font: inherit; font-size: var(--ui-font-size); padding: 0 8px;
+  min-width: 52px;
   text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .panel-tab:last-child { border-right: none; }
@@ -244,11 +246,16 @@ body {
 #sender-input {
   flex: 1; min-height: 40px; max-height: 90px; resize: none;
   background: var(--bg); border: 1px solid var(--border);
-  color: var(--text); padding: 4px 8px; font: 12px ui-monospace, Menlo, monospace;
+  color: var(--text); padding: 4px 8px;
+  font: var(--term-font-size, 15px) ui-monospace, Menlo, monospace;
   overflow-y: auto;
 }
 #sender-input:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
-.sender-enter { color: var(--muted); white-space: nowrap; font-size: 11px; }
+.sender-enter { color: var(--muted); white-space: nowrap; font-size: var(--ui-font-size); }
+.sender-status {
+  color: var(--muted); font-size: var(--ui-font-size); white-space: nowrap;
+  min-width: 0; max-width: 34%; overflow: hidden; text-overflow: ellipsis;
+}
 
 /* ---------- local mode banner ---------- */
 .localmode-banner {
@@ -273,6 +280,27 @@ dialog.pastemodal[open] { display: flex; }
 }
 .paste-opts { display: flex; align-items: center; gap: 8px; padding: 0 10px; font-size: 11px;
   color: var(--muted); flex: 0 0 26px; }
+/* ---------- schedule send dialog ---------- */
+dialog.schedmodal {
+  width: 460px; max-width: 92vw; padding: 0;
+  background: var(--chrome); color: var(--text); border: 1px solid var(--border);
+}
+.sched-target { padding: 0 12px; margin: 6px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sched-target span { color: var(--text); }
+#sched-preview {
+  width: 100%; min-height: 54px; resize: none; user-select: text;
+  background: var(--bg); border: 1px solid var(--border); color: var(--text);
+  font: var(--ui-font-size)/1.4 ui-monospace, Menlo, monospace; padding: 4px 6px;
+}
+.sched-grid { display: flex; gap: 12px; flex-wrap: wrap; padding: 0 12px; align-items: stretch; }
+/* Vertical label-over-input stack; overrides the trigger grid's tiny
+   right-aligned-label layout for the numeric schedule fields. */
+dialog.schedmodal .sched-grid .field { display: flex; flex-direction: column; gap: 3px; flex: 1 1 120px; }
+dialog.schedmodal .sched-grid .field > span { text-align: left; }
+.sched-grid input[type="number"] { width: 100%; }
+#sched-dialog .modal-foot { display: flex; justify-content: flex-end; gap: 6px; padding: 4px 12px 11px; }
+#sched-dialog .modal-foot .btn { min-width: 76px; }
+
 .paste-opts input[type="number"] { width: 44px; height: 20px; font: inherit;
   background: var(--bg); border: 1px solid var(--border); color: var(--text); padding: 0 4px; }
 dialog.pastemodal .okm-error { margin: 0 10px 4px; }
@@ -565,7 +593,9 @@ body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
 
 /* responsive narrow docks */
 @media (max-width: 700px) {
-  .workbench-stack { --dock-min: 96px; --left-default: 132px; --right-default: 134px; }
+  .workbench-stack { --dock-min: 96px; --left-default: 132px; --right-default: 170px; }
+  .menu-label, .mb-tool { padding-inline: 2px; }
+  .menubar-tools { gap: 0; }
 }
 
 /* ---------- child dialogs: New Session + OneKey Manager ----------
@@ -1088,3 +1118,28 @@ body.dock-dragging:has(.grip-bottom.dragging) { cursor: row-resize; }
 .qbm-foot { flex: 0 0 38px; display: flex; justify-content: flex-end; gap: 6px;
   padding: 0 10px 10px; box-shadow: none; }
 .qbm-foot .btn { width: 76px; height: 26px; padding: 0; }
+
+/* ---------- Agent review dock ---------- */
+.dock-right.agent-open { --right-default: 300px; }
+.agent-body { padding: 8px 10px; overflow-y: auto; overflow-x: hidden;
+  display: flex; flex-direction: column; gap: 8px; font-size: var(--ui-font-size); }
+.agent-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.agent-field > span { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .5px; }
+.agent-field select, .agent-field textarea, .agent-field input {
+  background: var(--bg); border: 1px solid var(--border); color: var(--text);
+  font: inherit; padding: 3px 6px; min-width: 0; }
+.agent-field textarea { resize: none; }
+.agent-field input[readonly] { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.agent-list { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.agent-subhead { color: var(--muted); font-size: 10px; letter-spacing: .5px; text-transform: uppercase; }
+.agent-prop, .agent-hist { border: 1px solid var(--border); padding: 6px; display: flex; flex-direction: column; gap: 5px; }
+.agent-meta { color: var(--muted); overflow-wrap: anywhere; }
+.agent-cmd { margin: 0; padding: 4px 6px; background: var(--bg); border: 1px solid var(--border);
+  font: var(--ui-font-size)/1.4 ui-monospace, Menlo, monospace; white-space: pre-wrap;
+  overflow-wrap: anywhere; user-select: text; max-height: 120px; overflow-y: auto; }
+.agent-actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+.agent-histall { color: var(--muted); font-size: var(--ui-font-size); overflow-wrap: anywhere; }
+.agent-body > * { flex-shrink: 0; }
+.agent-desc, .agent-msg { min-height: 1em; overflow-wrap: anywhere; }
+.agent-msg.bad { color: var(--err, #e88); }
+.agent-details summary { cursor: pointer; color: var(--muted); }

@@ -31,6 +31,9 @@
     "appId": "dev.harborterminal.app",
     "productName": "Harbor Terminal",
     "npmRebuild": false,
+    "extraResources": [
+      { "from": "harbor-agent.cjs", "to": "harbor-agent.cjs" }
+    ],
     "asarUnpack": [
       "node_modules/@lydell/node-pty/**/*",
       "node_modules/@lydell/node-pty-*/**/*",
@@ -60,6 +63,10 @@
       "screen-lock.cjs",
       "online-search.cjs",
       "onekey-store.cjs",
+      "agent-bridge.cjs",
+      "agent-control.cjs",
+      "agent-audit.cjs",
+      "harbor-agent.cjs",
       "renderer/**",
       "package.json",
       "docs/**"

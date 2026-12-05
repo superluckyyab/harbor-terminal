@@ -45,6 +45,31 @@ contextBridge.exposeInMainWorld('harbor', {
   isMac: process.platform === 'darwin',
   createSession: (id, request) => ipcRenderer.invoke('session:create', id, request),
   write: (id, data) => ipcRenderer.invoke('session:write', id, data),
+  scheduledWrite: (id, data) => ipcRenderer.invoke('session:scheduled-write', id, data),
+  // Local agent bridge: toggle + sanitized state; the connection token
+  // never crosses this bridge. Review requires an active user gesture.
+  agentSetEnabled: (on) => {
+    if (typeof navigator !== 'undefined' && navigator.userActivation
+      && navigator.userActivation.isActive === false) {
+      return Promise.reject(new Error('Enabling the local CLI requires a user gesture'));
+    }
+    return ipcRenderer.invoke('agent:set-enabled', on === true);
+  },
+  agentState: () => ipcRenderer.invoke('agent:state'),
+  agentSyncSessions: (rows) => ipcRenderer.send('agent:sync-sessions', rows),
+  agentReview: (id, action) => {
+    if (typeof navigator !== 'undefined' && navigator.userActivation
+      && navigator.userActivation.isActive === false) {
+      return Promise.reject(new Error('Review requires a user gesture'));
+    }
+    return ipcRenderer.invoke('agent:review', id, action);
+  },
+  onAgentChanged: (cb) => {
+    if (typeof cb !== 'function') throw new Error('callback required');
+    const fn = () => cb();
+    ipcRenderer.on('agent:changed', fn);
+    return () => ipcRenderer.removeListener('agent:changed', fn);
+  },
   resize: (id, cols, rows) => ipcRenderer.invoke('session:resize', id, cols, rows),
   close: (id) => ipcRenderer.invoke('session:close', id),
   onData: (id, cb) => subscribe('session:data', id, cb),

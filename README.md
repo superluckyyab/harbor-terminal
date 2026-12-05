@@ -35,7 +35,15 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   controls/multi-line), hide pointer while typing. Normal right-click opens
   the exact terminal's action/properties menu
 - Sender panel: sends explicit typed text to the active terminal (optional
-  Enter suffix), disabled with no live target
+  Enter suffix), disabled with no live target. Schedule… arms one delayed
+  job per window from a compact dialog that pins the exact target and
+  payload (1–100 rounds, second-resolution waits, 24h cap) — cancelable
+  with the same Cancel, never persisted
+- Agent dock (right sidebar): optional local CLI bridge that lets a
+  same-machine agent (e.g. DeepSeek Harness) *propose* shell lines for a
+  chosen terminal — a real user reviews the exact command and target and
+  approves each send in Harbor, with an append-only audit log. Off by
+  default, never reads terminal output; see [docs/agent-cli.md](docs/agent-cli.md)
 - Focus Mode and per-dock View toggles
 - Disconnect banner with manual Enter/button reconnect per session
 - Local Filer: native folder chooser, directory-first listing of one
@@ -76,7 +84,7 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   Windows match the installed WindTerm keymap (Cmd is also accepted on
   macOS); the reset shortcut (⌘0/Ctrl+0) is a Harbor addition. Applies to
   every pane, persists via `harbor.terminal-font.v1`, never while a text
-  field is focused. Defaults to 13px. Upgrades keep a saved size; Reset
+  field is focused. Defaults to 15px. Upgrades keep a saved size; Reset
   Zoom restores the default.
 - SSH forwarding manager: local (`-L`), remote (`-R`, server-side bind —
   sshd `GatewayPorts` policy applies, trusted servers only), and dynamic

@@ -46,6 +46,7 @@ test('cleanDockSizes: object only, integer px, per-edge bounds, unknown dropped'
 test('cleanDockTabs: pair allowlist with safe defaults', () => {
   assert.deepEqual(cleanDockTabs(null), { left: 'explorer', right: 'session' });
   assert.deepEqual(cleanDockTabs({ left: 'filer', right: 'outline', extra: 'x' }), { left: 'filer', right: 'outline' });
+  assert.deepEqual(cleanDockTabs({ left: 'explorer', right: 'agent' }), { left: 'explorer', right: 'agent' });
   assert.deepEqual(cleanDockTabs({ left: 'outline', right: 'filer' }), { left: 'explorer', right: 'session' });
   assert.deepEqual(cleanDockTabs('filer'), { left: 'explorer', right: 'session' });
 });

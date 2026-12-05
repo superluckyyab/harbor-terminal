@@ -210,7 +210,7 @@ try {
   console.log(`Packaged ${process.platform}/${process.arch}: renderer, New Session, OneKeys Manager, Screen Lock, and local PTY passed.`);
   await smokeWorkbench({ cdp, evaluate, waitFor, capture });
   assert.deepEqual(runtimeErrors, []);
-  console.log(`Packaged ${process.platform}/${process.arch}: dock resize, font zoom, Quick Commands and readable compact chrome passed.`);
+  console.log(`Packaged ${process.platform}/${process.arch}: dock resize, font zoom, scheduled Sender, Agent CLI review, Quick Commands and readable compact chrome passed.`);
   if (rz) {
     await smokeTransfers({
       rz, sz, scratch, cdp, evaluate, waitFor, capture, profile,
