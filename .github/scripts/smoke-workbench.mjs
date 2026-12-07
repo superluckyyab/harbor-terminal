@@ -145,26 +145,68 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
     await waitFor(`${marker} output`, () => evaluate(`${centerRowText}.includes(${JSON.stringify(marker)})`));
   };
   const outlineText = `document.getElementById('outline-body').textContent`;
-  await evaluate(`document.getElementById('dock-tab-outline').click()`);
-  await evaluate(`document.querySelector('#terminal-area .pane.active .xterm textarea').focus()`);
-  await typeCommand('echo __outline_two__', '__outline_two__');
-  await evaluate(`document.querySelectorAll('#tabs .tab')[0].click()`);
-  await waitFor('first center tab active', () => evaluate(
-    `document.querySelectorAll('#tabs .tab')[0]?.getAttribute('aria-selected') === 'true'`));
-  await waitFor('first center terminal focused', () => evaluate(
-    `document.querySelector('#terminal-area .pane.active .xterm textarea') === document.activeElement`));
-  await typeCommand('echo __outline_one__', '__outline_one__');
-  await waitFor('first terminal outline only', () => evaluate(
-    `${outlineText}.includes('echo __outline_one__')`));
-  assert.equal(await evaluate(`${outlineText}.includes('echo __outline_two__')`), false,
-    'second terminal command is isolated from the first outline');
-  await evaluate(`document.querySelectorAll('#tabs .tab')[1].click()`);
-  await waitFor('second center terminal focused', () => evaluate(
-    `document.querySelector('#terminal-area .pane.active .xterm textarea') === document.activeElement`));
-  await waitFor('second terminal outline only', () => evaluate(
-    `${outlineText}.includes('echo __outline_two__')`));
-  assert.equal(await evaluate(`${outlineText}.includes('echo __outline_one__')`), false,
-    'first terminal command is isolated from the second outline');
+  // CI-only wire tap on the two isolated center shells: keeps the last
+  // ~8KiB of raw session output per id so a failure can show what the
+  // wire actually delivered (escapes preserved through JSON encoding).
+  await evaluate(`(() => {
+    const tap = { bufs: {}, off: [] };
+    for (const pane of document.querySelectorAll('#terminal-area .pane[data-session-id]')) {
+      const id = pane.dataset.sessionId;
+      if (!id || tap.bufs[id] !== undefined) continue;
+      tap.bufs[id] = '';
+      const off = window.harbor.onData(id, (chunk) => {
+        tap.bufs[id] = (tap.bufs[id] + (typeof chunk === 'string' ? chunk : String(chunk))).slice(-8192);
+      });
+      if (typeof off === 'function') tap.off.push(off);
+    }
+    window.__outlineWireTap = tap;
+  })()`);
+  try {
+    await evaluate(`document.getElementById('dock-tab-outline').click()`);
+    await evaluate(`document.querySelector('#terminal-area .pane.active .xterm textarea').focus()`);
+    await typeCommand('echo __outline_two__', '__outline_two__');
+    await evaluate(`document.querySelectorAll('#tabs .tab')[0].click()`);
+    await waitFor('first center tab active', () => evaluate(
+      `document.querySelectorAll('#tabs .tab')[0]?.getAttribute('aria-selected') === 'true'`));
+    await waitFor('first center terminal focused', () => evaluate(
+      `document.querySelector('#terminal-area .pane.active .xterm textarea') === document.activeElement`));
+    await typeCommand('echo __outline_one__', '__outline_one__');
+    await waitFor('first terminal outline only', () => evaluate(
+      `${outlineText}.includes('echo __outline_one__')`));
+    assert.equal(await evaluate(`${outlineText}.includes('echo __outline_two__')`), false,
+      'second terminal command is isolated from the first outline');
+    await evaluate(`document.querySelectorAll('#tabs .tab')[1].click()`);
+    await waitFor('second center terminal focused', () => evaluate(
+      `document.querySelector('#terminal-area .pane.active .xterm textarea') === document.activeElement`));
+    await waitFor('second terminal outline only', () => evaluate(
+      `${outlineText}.includes('echo __outline_two__')`));
+    assert.equal(await evaluate(`${outlineText}.includes('echo __outline_one__')`), false,
+      'first terminal command is isolated from the second outline');
+  } catch (err) {
+    const diag = await evaluate(`JSON.stringify({
+      outline: document.getElementById('outline-body').textContent,
+      focusedPane: document.activeElement && document.activeElement.closest
+        ? (document.activeElement.closest('.pane') || {}).dataset?.sessionId || document.activeElement.tagName
+        : null,
+      panes: [...document.querySelectorAll('#terminal-area .pane')].map(p => ({
+        id: p.dataset.sessionId || null,
+        active: p.classList.contains('active'),
+        splitSecondary: p.classList.contains('split-secondary'),
+        rows: [...p.querySelectorAll('.xterm-rows > div')].map(r => r.textContent),
+      })),
+      wire: window.__outlineWireTap ? window.__outlineWireTap.bufs : null,
+    })`).catch(() => null);
+    if (diag) err.message = `${err.message}; outline diagnostic ${diag}`;
+    throw err;
+  } finally {
+    await evaluate(`(() => {
+      const tap = window.__outlineWireTap;
+      if (tap) {
+        for (const off of tap.off) { try { off(); } catch { /* noop */ } }
+      }
+      delete window.__outlineWireTap;
+    })()`).catch(() => {});
+  }
 
   // ---- terminal right-click properties menu ----
   await trustedRightClick('#terminal-area .pane.active');
