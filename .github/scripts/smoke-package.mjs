@@ -103,7 +103,10 @@ try {
       const number = Number(contents.split(/\r?\n/, 1)[0]);
       return Number.isInteger(number) && number > 0 && number <= 65535 ? number : null;
     } catch (err) {
-      if (err.code !== 'ENOENT') throw err;
+      // Windows can briefly hold a lock while Chromium creates the file.
+      const transient = err.code === 'ENOENT'
+        || (err.code === 'EBUSY' && process.platform === 'win32');
+      if (!transient) throw err;
       return null;
     }
   }, 60000);
