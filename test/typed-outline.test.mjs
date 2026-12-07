@@ -87,3 +87,15 @@ test('single-line bracketed paste is captured; multiline paste is not flattened'
   assert.deepEqual(h2.commands, []);
   assert.deepEqual(h2.discarded, []);
 });
+
+test('xterm focus reports (ESC[I / ESC[O) are not keyboard edits', () => {
+  const h = harness();
+  h.rec.input('\x1b[I'); // focus gained before typing
+  h.rec.input('echo __outline');
+  h.rec.input('\x1b[O'); // focus lost mid-line
+  h.rec.input('\x1b[I'); // focus regained mid-line
+  h.rec.input('_one__\r');
+  h.rec.output('\x1b[32mecho __outline_one__\x1b[0m\r\n\x1b[K');
+  assert.deepEqual(h.commands, [['echo __outline_one__', 1]]);
+  assert.deepEqual(h.discarded, []);
+});

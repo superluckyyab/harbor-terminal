@@ -135,6 +135,9 @@ export function createTypedCommandRecorder({
   function input(data) {
     if (disposed) return;
     const s = String(data ?? '');
+    // xterm.js emits whole focus reports on onData — focus notifications,
+    // not keyboard edits, so they must never enter the line editor.
+    if (s === '\x1b[I' || s === '\x1b[O') return;
     for (let i = 0; i < s.length; i += 1) {
       const ch = s[i];
       if (pasteMode) {

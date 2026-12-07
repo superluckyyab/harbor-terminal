@@ -5,7 +5,6 @@
 
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -150,62 +149,19 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
   // ~8KiB of raw session output per id so a failure can show what the
   // wire actually delivered (escapes preserved through JSON encoding).
   await evaluate(`(() => {
-    const tap = { bufs: {}, lens: {}, events: [], off: [] };
+    const tap = { bufs: {}, off: [] };
     for (const pane of document.querySelectorAll('#terminal-area .pane[data-session-id]')) {
       const id = pane.dataset.sessionId;
       if (!id || tap.bufs[id] !== undefined) continue;
       tap.bufs[id] = '';
-      tap.lens[id] = [];
       const off = window.harbor.onData(id, (chunk) => {
-        const text = typeof chunk === 'string' ? chunk : String(chunk);
-        tap.bufs[id] = (tap.bufs[id] + text).slice(-8192);
-        tap.lens[id].push(text.length);
-        if (tap.lens[id].length > 40) tap.lens[id].splice(0, tap.lens[id].length - 40);
+        tap.bufs[id] = (tap.bufs[id] + (typeof chunk === 'string' ? chunk : String(chunk))).slice(-8192);
       });
       if (typeof off === 'function') tap.off.push(off);
     }
     window.__outlineWireTap = tap;
   })()`);
   try {
-    // TEMPORARY Windows-only CI trace: conditional (never-pausing)
-    // breakpoints inside the bundled Outline line-editor path, logging
-    // what the wire/editor actually saw. Removed with the fix handoff.
-    if (process.platform === 'win32') {
-      const bundleSrc = await readFile(new URL('../../renderer/bundle.js', import.meta.url), 'utf8');
-      const bundleLines = bundleSrc.split('\n');
-      const anchorLine = (needle) => {
-        const hits = [];
-        bundleLines.forEach((l, i) => { if (l.trim() === needle) hits.push(i); });
-        assert.equal(hits.length, 1, `unique anchor for ${needle}`);
-        return hits[0];
-      };
-      const ev = `(window.__outlineWireTap && window.__outlineWireTap.events`;
-      const pushExpr = (cond, expr) => `${ev} && (${cond}) ? (window.__outlineWireTap.events.push(${expr}), window.__outlineWireTap.events.length > 128 ? window.__outlineWireTap.events.splice(0, window.__outlineWireTap.events.length - 128) : 0) : 0), false`;
-      await cdp('Debugger.enable');
-      const anchors = [
-        ['if (record.typedOutline) record.typedOutline.input(data);',
-          pushExpr(`window.__outlineWireTap.bufs[record.id] !== undefined`,
-            `['input', record.id, String(data).slice(0, 256)]`)],
-        ['const text = line.trim();',
-          pushExpr('true',
-            `['submit', String(line).slice(0, 256), String(echoCurrent).slice(-512)]`)],
-        ['if (!disposed && p.echo.includes(p.text)) onCommand(p.text, p.marker);',
-          pushExpr('true',
-            `['settle', String(p.text).slice(0, 256), p.echo.includes(p.text), String(p.echo).slice(-512), p.marker ? p.marker.line : null, p.marker ? !!p.marker.isDisposed : null]`)],
-        ['const i = record.typedEntries.indexOf(entry);',
-          pushExpr(`window.__outlineWireTap.bufs[record.id] !== undefined`,
-            `['marker-disposed', record.id, String(entry.label).slice(0, 256)]`)],
-      ];
-      for (const [needle, condition] of anchors) {
-        const r = await cdp('Debugger.setBreakpointByUrl', {
-          lineNumber: anchorLine(needle),
-          urlRegex: '/renderer/bundle\\.js$',
-          condition,
-        });
-        assert.ok(r.locations && r.locations.length > 0,
-          `breakpoint resolved for anchor: ${needle}`);
-      }
-    }
     await evaluate(`document.getElementById('dock-tab-outline').click()`);
     await evaluate(`document.querySelector('#terminal-area .pane.active .xterm textarea').focus()`);
     await typeCommand('echo __outline_two__', '__outline_two__');
@@ -239,15 +195,10 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
         rows: [...p.querySelectorAll('.xterm-rows > div')].map(r => r.textContent),
       })),
       wire: window.__outlineWireTap ? window.__outlineWireTap.bufs : null,
-      wireLens: window.__outlineWireTap ? window.__outlineWireTap.lens : null,
-      trace: window.__outlineWireTap ? window.__outlineWireTap.events : null,
     })`).catch(() => null);
     if (diag) err.message = `${err.message}; outline diagnostic ${diag}`;
     throw err;
   } finally {
-    if (process.platform === 'win32') {
-      await cdp('Debugger.disable').catch(() => {});
-    }
     await evaluate(`(() => {
       const tap = window.__outlineWireTap;
       if (tap) {
