@@ -23,7 +23,7 @@ const { validZPolicy, MAX_Z_FILES, MAX_Z_SIZE } = require('./zmodem-stream.cjs')
 const { pinDownloadFolder, createZDownload } = require('./zmodem-download.cjs');
 const { uploadZmodemExec } = require('./zmodem-exec.cjs');
 const { planSftpDrop, uploadSftpDrop } = require('./sftp-drop.cjs');
-const { startAgentBridge } = require('./agent-bridge.cjs');
+const { startAgentBridge, defaultAgentDiscoveryDir } = require('./agent-bridge.cjs');
 const { createAgentControl } = require('./agent-control.cjs');
 const { HISTORY_MAX: AGENT_HISTORY_MAX } = require('./agent-audit.cjs');
 const os = require('node:os');
@@ -1140,6 +1140,9 @@ function remoteAcquire(wcId) {
 function remoteRelease(wcId, state) {
   if (remoteStates.get(wcId) === state) state.busy = false;
 }
+
+// A browser pinned by a live operation or transfer may not be replaced by a
+// selection change — connect defers instead of tearing it down.
 function remoteRun(wcId, fn) {
   const state = remoteAcquire(wcId);
   return Promise.resolve()
@@ -1177,6 +1180,23 @@ function remoteCrumbs(cwd) {
   return cwd.split('/').filter(Boolean);
 }
 
+// Resolve a requested absolute remote directory exactly: the path itself
+// may not be a symlink, and its canonical realpath must equal the request —
+// any difference means a component resolved through a symlink and the
+// listing would claim a directory the user never asked for.
+async function remoteResolveExactDir(event, state, requested) {
+  const attrs = await state.client.lstat(requested);
+  assertRemoteCurrent(event, state);
+  if (attrs.kind === 'link') throw new Error('Refusing remote symlink');
+  if (attrs.kind !== 'dir') throw new Error('Not a remote directory');
+  const canonical = await state.client.realpath(requested);
+  assertRemoteCurrent(event, state);
+  if (canonical !== requested) {
+    throw new Error(`Remote path resolves to ${canonical} — refusing to browse it`);
+  }
+  return canonical;
+}
+
 function remoteListing(state) {
   return { cwd: state.cwd, crumbs: remoteCrumbs(state.cwd), atRoot: state.cwd === '/' };
 }
@@ -1195,17 +1215,27 @@ async function openRemoteClient(entry, current) {
   return sftp.createSftpClient(entry.remote);
 }
 
-ipcMain.handle('sftp:connect', async (event, sessionId) => {
+ipcMain.handle('sftp:connect', async (event, sessionId, pathHint) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   validateSessionId(sessionId);
+  // A terminal-reported cwd is only a path hint for this same pinned
+  // session — validate it exactly like explicit navigation; a malformed
+  // hint is ignored, never trusted.
+  if (pathHint !== undefined && pathHint !== null) {
+    try { pathHint = sftp.validateRemotePath(pathHint); } catch { pathHint = null; }
+  }
   const entry = sessions.get(sessionId);
-  if (!entry || entry.webContentsId !== event.sender.id) {
+  if (!entry || entry.webContentsId !== event.sender.id || entry.sshStarting) {
     throw new Error('Not a live session of this window');
   }
   if (!entry.remote) throw new Error('Remote browsing requires an SSH or SFTP session');
   const remote = { ...entry.remote }; // normalized at session:create only
   const wcId = event.sender.id;
-  disconnectRemote(wcId); // at most one browser per window
+  // At most one browser per window. A selection change waits for a pinned
+  // transfer/mutation instead of replacing its browser while it is busy.
+  const prev = remoteStates.get(wcId);
+  if (prev?.busy) return { deferred: true };
+  disconnectRemote(wcId);
   // busy until the handshake + initial realpath settle, so no operation can
   // run against a half-open browser. The slot is reserved before any
   // async channel open so no second connect can interleave.
@@ -1213,12 +1243,32 @@ ipcMain.handle('sftp:connect', async (event, sessionId) => {
   remoteStates.set(wcId, state);
   const run = (async () => {
     state.client = await openRemoteClient(entry, () => assertRemoteCurrent(event, state));
+    assertRemoteCurrent(event, state);
     await state.client.init();
-    const cwd = await state.client.realpath('.');
+    assertRemoteCurrent(event, state);
+    let cwd = null;
+    let listing;
+    let hintFailed = false;
+    if (pathHint) {
+      try {
+        cwd = await remoteResolveExactDir(event, state, pathHint);
+        assertRemoteCurrent(event, state);
+        listing = await state.client.listDir(cwd);
+      } catch {
+        assertRemoteCurrent(event, state);
+        cwd = null;
+        hintFailed = true;
+      }
+    }
+    if (cwd === null) {
+      cwd = await state.client.realpath('.');
+      assertRemoteCurrent(event, state);
+      listing = await state.client.listDir(cwd);
+    }
     assertRemoteCurrent(event, state);
     state.cwd = cwd;
     state.busy = false;
-    return { ...remoteListing(state) };
+    return { ...remoteListing(state), ...listing, hintFailed };
   })();
   try {
     return await run;
@@ -1238,23 +1288,30 @@ ipcMain.handle('sftp:disconnect', (event) => {
   return true;
 });
 
-ipcMain.handle('sftp:nav', async (event, action, name) => {
+ipcMain.handle('sftp:nav', async (event, action, name, sessionId) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   if (action === 'enter') sftp.validateRemoteName(name); // sync, pre-enqueue
+  else if (action === 'path') name = sftp.validateRemotePath(name); // sync, pre-enqueue
   else if (action !== 'up' && action !== 'refresh') {
     throw new Error(`Unknown sftp nav action: ${JSON.stringify(action)}`);
   }
+  validateSessionId(sessionId);
   return remoteRun(event.sender.id, async (state) => {
+    if (state.sessionId !== sessionId) throw new Error('Remote browser changed');
     const candidate = { ...state };
     if (action === 'enter') {
       candidate.cwd = candidate.cwd === '/' ? `/${name}` : `${candidate.cwd}/${name}`;
       const attrs = await state.client.lstat(candidate.cwd);
+      assertRemoteCurrent(event, state);
       if (attrs.kind === 'link') throw new Error('Refusing remote symlink');
       if (attrs.kind !== 'dir') throw new Error('Not a remote directory');
+    } else if (action === 'path') {
+      candidate.cwd = await remoteResolveExactDir(event, state, name);
     } else if (action === 'up') {
       const parent = candidate.cwd === '/' ? '/' : (require('node:path').posix.dirname(candidate.cwd) || '/');
       candidate.cwd = parent;
     }
+    assertRemoteCurrent(event, state);
     const { entries, truncated } = await state.client.listDir(candidate.cwd);
     assertRemoteCurrent(event, state);
     state.cwd = candidate.cwd;
@@ -1262,10 +1319,12 @@ ipcMain.handle('sftp:nav', async (event, action, name) => {
   });
 });
 
-ipcMain.handle('sftp:upload', async (event) => {
+ipcMain.handle('sftp:upload', async (event, sessionId) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   const browser = remoteStates.get(event.sender.id);
   if (!browser?.client) throw new Error('No remote connection');
+  validateSessionId(sessionId);
+  if (browser.sessionId !== sessionId) throw new Error('Remote browser changed');
   const id = browser.sessionId;
   const entry = sessions.get(id);
   return runSftpTransfer(event, id, entry, 'upload', browser, async (st) => {
@@ -1292,11 +1351,13 @@ ipcMain.handle('sftp:upload', async (event) => {
   });
 });
 
-ipcMain.handle('sftp:download', async (event, name) => {
+ipcMain.handle('sftp:download', async (event, name, sessionId) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   sftp.validateRemoteName(name);
   const browser = remoteStates.get(event.sender.id);
   if (!browser?.client) throw new Error('No remote connection');
+  validateSessionId(sessionId);
+  if (browser.sessionId !== sessionId) throw new Error('Remote browser changed');
   const id = browser.sessionId;
   return runSftpTransfer(event, id, sessions.get(id), 'download', browser, async (st) => {
     await st.open();
@@ -1345,7 +1406,7 @@ ipcMain.handle('sftp:download', async (event, name) => {
 // Current-directory-only remote mutations. Destructive remove/rmdir get an
 // explicit native warning naming host + cwd + name, then the entry is
 // re-validated before anything is sent on the wire.
-ipcMain.handle('sftp:mutate', async (event, action, name, newName) => {
+ipcMain.handle('sftp:mutate', async (event, action, name, newName, sessionId) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   const MUT = ['mkdir', 'touch', 'rename', 'remove', 'rmdir'];
   if (!MUT.includes(action)) {
@@ -1356,7 +1417,9 @@ ipcMain.handle('sftp:mutate', async (event, action, name, newName) => {
     sftp.validateRemoteName(newName);
     if (newName === name) throw new Error('Names must differ');
   }
+  validateSessionId(sessionId);
   return remoteRun(event.sender.id, async (state) => {
+    if (state.sessionId !== sessionId) throw new Error('Remote browser changed');
     const p = (n) => (state.cwd === '/' ? `/${n}` : `${state.cwd}/${n}`);
     const src = p(name);
 
@@ -2281,6 +2344,50 @@ function agentCliPath() {
     : path.join(__dirname, 'harbor-agent.cjs');
 }
 
+ipcMain.handle('agent:download-skill', async (event) => {
+  if (!isOwnFrame(event) || !(mainWindow.isFocused() || event.sender.isFocused())) {
+    throw new Error('Rejected sender');
+  }
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: 'Choose where to save the Harbor skill',
+    properties: ['openDirectory', 'createDirectory'],
+  });
+  if (res.canceled || !res.filePaths?.length) return { canceled: true };
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  const cli = agentCliPath();
+  const skill = path.dirname(cli) === __dirname
+    ? path.join(__dirname, '.devin', 'skills', 'harbor-terminal', 'SKILL.md')
+    : path.join(process.resourcesPath, 'harbor-agent-skill.md');
+  const [skillText, cliText] = await Promise.all([fsp.readFile(skill), fsp.readFile(cli)]);
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  const dir = path.join(await fsp.realpath(res.filePaths[0]), 'harbor-terminal');
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  try { await fsp.mkdir(dir, { mode: 0o700 }); }
+  catch (err) {
+    if (err.code === 'EEXIST') throw new Error('A harbor-terminal folder already exists there. Choose another destination.');
+    throw err;
+  }
+  const created = [];
+  try {
+    for (const [name, data] of [['SKILL.md', skillText], ['harbor-agent.cjs', cliText]]) {
+      if (!isOwnFrame(event)) throw new Error('Rejected sender');
+      const file = path.join(dir, name);
+      const fd = await fsp.open(file, 'wx', 0o600);
+      created.push(file);
+      try {
+        if (!isOwnFrame(event)) throw new Error('Rejected sender');
+        await fd.writeFile(data);
+      } finally { await fd.close(); }
+    }
+    if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  } catch (err) {
+    await Promise.all(created.map((file) => fsp.unlink(file).catch(() => {})));
+    await fsp.rmdir(dir).catch(() => {});
+    throw err;
+  }
+  return { saved: true };
+});
+
 function agentNotifyChanged() {
   const win = mainWindow;
   if (!win || win.isDestroyed()) return;
@@ -2320,6 +2427,7 @@ async function agentEnable() {
     let bridge = null;
     try {
       bridge = await startAgentBridge({
+        discoveryDir: defaultAgentDiscoveryDir(),
         onRequest: (req) => agentBridgeRequest(ticket, req),
       });
     } catch (err) {

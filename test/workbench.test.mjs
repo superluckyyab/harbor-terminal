@@ -38,7 +38,7 @@ test('fontShortcut: Cmd(mac)/Ctrl +/- /0 accepted; wrong combos rejected', () =>
 test('cleanDockSizes: object only, integer px, per-edge bounds, unknown dropped', () => {
   assert.deepEqual(cleanDockSizes(null), {});
   assert.deepEqual(cleanDockSizes('x'), {});
-  assert.deepEqual(cleanDockSizes({ left: 200, right: 96, bottom: 90, evil: 500 }), { left: 200, right: 96, bottom: 90 });
+  assert.deepEqual(cleanDockSizes({ left: 200, lower: 120, right: 96, bottom: 90, evil: 500 }), { left: 200, lower: 120, bottom: 90 });
   assert.deepEqual(cleanDockSizes({ left: 95.5, right: 95, bottom: 89, other: 1 }), {});
   assert.deepEqual(cleanDockSizes({ left: 2000 }), {});
 });
@@ -54,7 +54,9 @@ test('cleanDockTabs: pair allowlist with safe defaults', () => {
 test('dockBounds: side/bottom clamps vs compact + modal bars', () => {
   // 1024x566: side max = 512-112=400; bottom max = min(311, 566-124=442) = 311
   assert.deepEqual(dockBounds('left', { width: 1024, height: 566, compact: false, modem: false }), [110, 400]);
-  assert.deepEqual(dockBounds('right', { width: 680, height: 500, compact: true, modem: false }), [96, 228]);
+  assert.deepEqual(dockBounds('left', { width: 680, height: 500, compact: true, modem: false }), [96, 228]);
+  assert.deepEqual(dockBounds('lower', { sideHeight: 301 }), [76, 220]);
+  assert.deepEqual(dockBounds('lower', { sideHeight: 125 }), [60, 60]);
   assert.deepEqual(dockBounds('bottom', { width: 1024, height: 566, compact: false, modem: false }), [112, 311]);
   // At 300px, the 180px ZMODEM reserve limits the dock to 120px (below the 165px percentage cap).
   assert.deepEqual(dockBounds('bottom', { width: 640, height: 300, compact: true, modem: true }), [112, 120]);

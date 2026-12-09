@@ -22,13 +22,17 @@
 <div id="workbench-stack" class="workbench-stack">
 <div class="workbench" id="workbench">
   <aside class="dock dock-left" id="dock-left">
+    <div class="dock-section" id="dock-left-upper">
     <div class="dock-tabs" role="tablist" aria-label="Explorer and Filer panels">
       <button type="button" class="panel-tab active" id="dock-tab-explorer" role="tab" aria-selected="true" aria-controls="explorer-box" data-dock-side="left" data-dock-panel="explorer">Explorer</button>
       <button type="button" class="panel-tab" id="dock-tab-filer" role="tab" aria-selected="false" aria-controls="filer-box" data-dock-side="left" data-dock-panel="filer" tabindex="-1">Filer</button>
     </div>
     <section class="pane-box" id="explorer-box" role="tabpanel" aria-labelledby="dock-tab-explorer">
-      <header class="pane-head"><span class="sq sq-pink"></span>Explorer<span class="pane-tools"><button type="button" class="pt-btn" id="explorer-gear" title="Explorer">…</button></span></header>
-      <input class="filter" id="explorer-filter" type="text" placeholder="Filter" aria-label="Filter open sessions">
+      <header class="pane-head"><span class="sq sq-pink"></span>Explorer</header>
+      <div class="dock-filter-row">
+        <input class="filter" id="explorer-filter" type="text" placeholder="Filter" aria-label="Filter open sessions">
+        <button type="button" class="pt-btn" id="explorer-gear" title="Explorer" aria-label="Explorer actions">…</button>
+      </div>
       <ul class="dock-list" id="explorer-list"></ul>
     </section>
     <section class="pane-box" id="filer-box" role="tabpanel" aria-labelledby="dock-tab-filer" hidden>
@@ -52,6 +56,8 @@
           <button type="button" class="pt-btn" id="rf-connect">Connect</button>
           <button type="button" class="pt-btn" id="rf-disconnect" hidden>Disconnect</button>
           <button type="button" class="pt-btn" id="rf-upload" hidden>Upload…</button>
+          <button type="button" class="pt-btn" id="rf-goto" hidden>Go to path…</button>
+          <button type="button" class="pt-btn" id="rf-terminal" hidden>Terminal folder</button>
         </span>
       </div>
       <div class="filer-actions" id="filer-actions" hidden>
@@ -69,7 +75,46 @@
       <div class="filer-crumbs quiet" id="filer-crumbs" hidden></div>
       <div class="dock-body dock-empty" id="filer-body"><span class="quiet">No folder</span></div>
     </section>
-    <div id="resize-left" class="dock-grip grip-left" role="separator" tabindex="0" aria-label="Resize Explorer and Filer dock" aria-orientation="vertical" aria-controls="dock-left"></div>
+    </div>
+    <div id="resize-left-split" class="dock-grip grip-left-split" role="separator" tabindex="0" aria-label="Resize the lower sidebar group" aria-orientation="horizontal" aria-controls="dock-left-lower"></div>
+    <div class="dock-section" id="dock-left-lower">
+    <div class="dock-tabs" role="tablist" aria-label="Session, Outline and Agent panels">
+      <button type="button" class="panel-tab active" id="dock-tab-session" role="tab" aria-selected="true" aria-controls="session-box" data-dock-side="right" data-dock-panel="session">Session</button>
+      <button type="button" class="panel-tab" id="dock-tab-outline" role="tab" aria-selected="false" aria-controls="outline-box" data-dock-side="right" data-dock-panel="outline" tabindex="-1">Outline</button>
+      <button type="button" class="panel-tab" id="dock-tab-agent" role="tab" aria-selected="false" aria-controls="agent-box" data-dock-side="right" data-dock-panel="agent" tabindex="-1">Agent</button>
+    </div>
+    <section class="pane-box" id="session-box" role="tabpanel" aria-labelledby="dock-tab-session">
+      <header class="pane-head"><span class="sq sq-blue"></span>Session</header>
+      <div class="dock-filter-row">
+        <input class="filter" id="session-filter" type="text" placeholder="Filter" aria-label="Filter saved sessions">
+        <button type="button" class="pt-btn" id="btn-new-session-dock" title="New Session" aria-label="New session">+</button>
+      </div>
+      <ul class="dock-list" id="session-list"></ul>
+    </section>
+    <section class="pane-box" id="outline-box" role="tabpanel" aria-labelledby="dock-tab-outline" hidden>
+      <header class="pane-head"><span class="sq sq-gray"></span><span id="outline-target" class="outline-target">Outline</span></header>
+      <div class="dock-filter-row">
+        <input class="filter" id="outline-filter" type="text" placeholder="Filter" aria-label="Filter outline">
+        <button type="button" class="pt-btn" id="btn-bookmark" title="Bookmark cursor line" aria-label="Bookmark cursor line">+</button>
+      </div>
+      <div class="dock-body" id="outline-body"><span class="quiet">No outline</span></div>
+    </section>
+    <section class="pane-box" id="agent-box" role="tabpanel" aria-labelledby="dock-tab-agent" hidden>
+      <header class="pane-head"><span class="sq sq-green"></span>Agent</header>
+      <div class="dock-body agent-body" id="agent-body">
+        <div class="agent-actions agent-setup">
+          <button type="button" id="agent-toggle" class="btn" role="switch" aria-label="Local CLI" aria-checked="false">Local CLI: Off</button>
+          <button type="button" id="agent-download" class="btn">Download Skill…</button>
+        </div>
+        <div id="agent-error" class="okm-error" role="alert" hidden></div>
+        <div class="quiet">Save the skill folder in <code>~/.dsh/skills</code> (or <code>$DSH_HOME/skills</code>), then ask dsh to use <code>harbor-terminal</code>.</div>
+        <div id="agent-msg" class="quiet agent-msg" role="status" aria-live="polite"></div>
+        <div id="agent-pending" class="agent-list"></div>
+        <div id="agent-history" class="agent-list"></div>
+      </div>
+    </section>
+    </div>
+    <div id="resize-left" class="dock-grip grip-left" role="separator" tabindex="0" aria-label="Resize sidebar" aria-orientation="vertical" aria-controls="dock-left"></div>
   </aside>
   <div class="center" id="center">
     <div class="workspace">
@@ -106,49 +151,6 @@
       </main>
     </div>
   </div>
-  <aside class="dock dock-right" id="dock-right">
-    <div class="dock-tabs" role="tablist" aria-label="Session and Outline panels">
-      <button type="button" class="panel-tab active" id="dock-tab-session" role="tab" aria-selected="true" aria-controls="session-box" data-dock-side="right" data-dock-panel="session">Session</button>
-      <button type="button" class="panel-tab" id="dock-tab-outline" role="tab" aria-selected="false" aria-controls="outline-box" data-dock-side="right" data-dock-panel="outline" tabindex="-1">Outline</button>
-      <button type="button" class="panel-tab" id="dock-tab-agent" role="tab" aria-selected="false" aria-controls="agent-box" data-dock-side="right" data-dock-panel="agent" tabindex="-1">Agent</button>
-    </div>
-    <section class="pane-box" id="session-box" role="tabpanel" aria-labelledby="dock-tab-session">
-      <header class="pane-head"><span class="sq sq-blue"></span>Session<span class="pane-tools"><button type="button" class="pt-btn" id="btn-new-session-dock" title="New Session">+</button></span></header>
-      <input class="filter" id="session-filter" type="text" placeholder="Filter" aria-label="Filter saved sessions">
-      <ul class="dock-list" id="session-list"></ul>
-    </section>
-    <section class="pane-box" id="outline-box" role="tabpanel" aria-labelledby="dock-tab-outline" hidden>
-      <header class="pane-head"><span class="sq sq-gray"></span>Outline<span class="pane-tools"><button type="button" class="pt-btn" id="btn-bookmark" title="Bookmark cursor line">+</button></span></header>
-      <input class="filter" id="outline-filter" type="text" placeholder="Filter" aria-label="Filter outline">
-      <div class="dock-body" id="outline-body"><span class="quiet">No outline</span></div>
-    </section>
-    <section class="pane-box" id="agent-box" role="tabpanel" aria-labelledby="dock-tab-agent" hidden>
-      <header class="pane-head"><span class="sq sq-green"></span>Agent</header>
-      <div class="dock-body agent-body" id="agent-body">
-        <button type="button" id="agent-toggle" class="btn" title="Start or stop the local agent CLI bridge — off by default, never auto-restored">Enable local CLI</button>
-        <div id="agent-error" class="okm-error" role="alert" hidden></div>
-        <label class="agent-field"><span>Target session</span>
-          <select id="agent-target" aria-label="Agent target session"></select></label>
-        <div id="agent-target-desc" class="quiet agent-desc">No terminal selected.</div>
-        <button type="button" id="agent-focus" class="pt-btn" title="Show the selected terminal — check it is at an empty shell prompt, not a password prompt or a running program">Show terminal</button>
-        <div id="agent-msg" class="quiet agent-msg" role="status" aria-live="polite"></div>
-        <label class="agent-field"><span>Task for Harness (stays in this window's memory)</span>
-          <textarea id="agent-goal" rows="3" maxlength="2000" spellcheck="false" placeholder="e.g. Show me the current working directory"></textarea></label>
-        <button type="button" id="agent-copy" class="pt-btn" disabled title="Copy CLI instructions for the selected session — paste them into Harness on this machine">Copy to Harness</button>
-        <details class="agent-details">
-          <summary>Local CLI details</summary>
-          <label class="agent-field"><span>CLI</span>
-            <input id="agent-cli-path" type="text" readonly aria-label="Agent CLI script path"></label>
-          <label class="agent-field"><span>Connection file</span>
-            <input id="agent-connection-file" type="text" readonly aria-label="Agent connection file path"></label>
-        </details>
-        <div id="agent-pending" class="agent-list"></div>
-        <label class="agent-histall"><input type="checkbox" id="agent-history-all"> Show history for all sessions</label>
-        <div id="agent-history" class="agent-list"></div>
-      </div>
-    </section>
-    <div id="resize-right" class="dock-grip grip-right" role="separator" tabindex="0" aria-label="Resize Session, Outline and Agent dock" aria-orientation="vertical" aria-controls="dock-right"></div>
-  </aside>
 </div>
 <div id="zmodem-auto" class="zmodem-bar" hidden>
   <label id="zmodem-auto-policy-row" class="zmodem-policy" hidden>When destination file exists:

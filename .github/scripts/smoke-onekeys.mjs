@@ -122,6 +122,6 @@ export async function smokeOnekeys({ cdp, evaluate, waitFor, capture, fixture, p
     return rows.some(r => r.textContent.includes('__fixture_ssh_ready__'))
       && !document.getElementById('ssh-auth').open;
   })()`));
-  await waitFor('second fixture authentication', async () => fixture.authentications === 2);
-  assert.equal(fixture.authentications, 2, 'saved password logged in — no second manual auth');
+  await waitFor('third fixture authentication', async () => fixture.authentications === 3);
+  assert.equal(fixture.authentications, 3, 'saved password logged in — no second manual auth');
 }

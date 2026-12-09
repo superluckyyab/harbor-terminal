@@ -9,20 +9,85 @@ const DEFAULT_MAX_COMMAND = 512;
 const DEFAULT_ECHO_TIMEOUT = 2500;
 const ECHO_BOUND = 16 * 1024;
 const LINE_BOUND = 1024;
+const SEQ_BOUND = 4096; // max buffered bytes inside one escape string
+
+// Incremental terminal display/control stripper shared by echo matching:
+// a CSI/OSC/DCS split across output chunks is assembled in bounded state
+// and still removed, never leaking a partial tail into the echo text.
+export function createEchoStripper() {
+  // states: ground, esc, csi, osc, str (DCS/SOS/PM/APC), escstr (ESC seen
+  // inside a string — ST candidates)
+  let state = 'ground';
+  let stringState = 'str'; // which string state escstr falls back to
+  let buffered = 0;
+  const end = () => { state = 'ground'; buffered = 0; };
+  return {
+    push(chunk) {
+      let out = '';
+      for (const ch of String(chunk ?? '')) {
+        const code = ch.codePointAt(0);
+        // CAN/SUB abort any in-flight sequence; the abort byte is stripped.
+        if (state !== 'ground' && (code === 0x18 || code === 0x1a)) { end(); continue; }
+        if (state === 'ground') {
+          if (ch === '\x1b') { state = 'esc'; buffered = 0; }
+          else if (code === 0x9b) { state = 'csi'; buffered = 0; }      // C1 CSI
+          else if (code === 0x9d) { state = 'osc'; buffered = 0; }      // C1 OSC
+          else if (code === 0x90 || code === 0x98 || code === 0x9e
+              || code === 0x9f) { state = 'str'; buffered = 0; }        // C1 strings
+          else if (code >= 0x20 && code !== 0x7f && !(code >= 0x80 && code <= 0x9f)) out += ch;
+          continue;
+        }
+        if (state === 'esc') {
+          if (ch === '[') { state = 'csi'; buffered = 0; }
+          else if (ch === ']') { state = 'osc'; buffered = 0; }
+          else if (ch === 'P' || ch === 'X' || ch === '^' || ch === '_') { state = 'str'; buffered = 0; }
+          else if (code >= 0x20 && code <= 0x2f) { /* ESC intermediates continue */ }
+          else end(); // two-byte ESC or final byte
+          continue;
+        }
+        if (state === 'csi') {
+          if (code >= 0x40 && code <= 0x7e) end();
+          else if (code < 0x20) end(); // control inside CSI aborts the sequence
+          else if (++buffered > SEQ_BOUND) end();
+          continue;
+        }
+        if (state === 'osc') {
+          // OSC holds no echo payload regardless of length — BEL or ST
+          // always terminate, never degrade to a string that loses BEL.
+          if (ch === '\x07' || code === 0x9c) end();
+          else if (ch === '\x1b') { stringState = 'osc'; state = 'escstr'; }
+          continue;
+        }
+        if (state === 'str') {
+          if (code === 0x9c) end(); // C1 ST terminates the string itself
+          else if (ch === '\x1b') { stringState = 'str'; state = 'escstr'; }
+          continue;
+        }
+        // escstr: ESC seen inside a string state
+        if (ch === '\\') { end(); continue; }
+        state = stringState; // not a terminator — keep swallowing the string
+      }
+      return out;
+    },
+    reset() { end(); },
+  };
+}
 
 // Strip terminal display/control syntax before echo comparison. Newlines
 // are removed rather than converted so a wrapped command becomes contiguous.
 export function stripEchoText(value) {
-  return String(value ?? '')
-    .replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\)/g, '') // OSC … BEL/ST
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '') // CSI
-    .replace(/\x1b[@-_]/g, '') // two-byte ESC sequences
-    .replace(/[\x00-\x1f\x7f-\x9f]/g, ''); // C0/C1 controls, incl. CR/LF
+  return createEchoStripper().push(value);
 }
 
 function printableChunk(text) {
   return String(text).replace(/[\x00-\x1f\x7f-\x9f]/g, '');
 }
+
+// Complete terminal REPORT sequences xterm emits on onData. They are the
+// terminal answering a query, not the user editing the line: focus in/out,
+// primary/secondary DA replies, DSR/status replies and cursor-position
+// reports. Stripped before any editing sees the chunk.
+const TERM_REPLY = /\x1b\[[IO]|\x1b\[[?>=][0-9;]*c|\x1b\[[0-9;]*[nR]/g;
 
 export function createTypedCommandRecorder({
   captureMarker,
@@ -45,6 +110,7 @@ export function createTypedCommandRecorder({
   let echoCurrent = '';
   let pasteMode = false;
   let pasteBuf = '';
+  const stripper = createEchoStripper();
   const pendings = []; // [{ text, echo, marker, timer }]
   let disposed = false;
 
@@ -58,6 +124,8 @@ export function createTypedCommandRecorder({
       try { clearTimeoutFn(p.timer); } catch { /* injected timer */ }
       p.timer = null;
     }
+    // The marker only controls whether the entry can jump later — echo
+    // proof is what publishes, so a marker trimmed after submit still wins.
     if (!disposed && p.echo.includes(p.text)) onCommand(p.text, p.marker);
     else discard(p.marker);
   }
@@ -134,10 +202,10 @@ export function createTypedCommandRecorder({
 
   function input(data) {
     if (disposed) return;
-    const s = String(data ?? '');
-    // xterm.js emits whole focus reports on onData — focus notifications,
-    // not keyboard edits, so they must never enter the line editor.
-    if (s === '\x1b[I' || s === '\x1b[O') return;
+    // xterm.js emits whole report sequences on onData (focus, DA/DSR/CPR
+    // replies) — none of them are keyboard edits.
+    const s = String(data ?? '').replace(TERM_REPLY, '');
+    if (!s) return;
     for (let i = 0; i < s.length; i += 1) {
       const ch = s[i];
       if (pasteMode) {
@@ -174,7 +242,19 @@ export function createTypedCommandRecorder({
         if (seq.startsWith('\x1b[H') || seq.startsWith('\x1b[1~')) { if (editing) cursor = 0; i += seq.startsWith('\x1b[1~') ? 3 : 2; continue; }
         if (seq.startsWith('\x1b[F') || seq.startsWith('\x1b[4~')) { if (editing) cursor = line.length; i += seq.startsWith('\x1b[4~') ? 3 : 2; continue; }
         if (seq.startsWith('\x1b[3~')) { deleteForward(); i += 3; continue; }
+        // An unrecognized CSI/SS3/ESC sequence is consumed whole — its tail
+        // must never be typed into the line — and the in-progress input is
+        // canceled as uncertain.
         cancelLine();
+        if (s[i + 1] === '[') {
+          let j = i + 2;
+          while (j < s.length && s.charCodeAt(j) >= 0x20 && s.charCodeAt(j) <= 0x3f) j += 1;
+          i = j < s.length ? j : s.length - 1;
+        } else if (s[i + 1] === 'O') {
+          i += Math.min(2, s.length - 1 - i);
+        } else {
+          i += 1;
+        }
         continue;
       }
       if (!/[\x00-\x1f\x7f-\x9f]/.test(ch)) insert(ch);
@@ -183,7 +263,7 @@ export function createTypedCommandRecorder({
 
   function output(data) {
     if (disposed) return;
-    const clean = stripEchoText(data);
+    const clean = stripper.push(data); // incremental: split escapes still stripped
     if (!clean) return;
     if (editing) echoCurrent = capEcho(echoCurrent + clean);
     for (const p of [...pendings]) {
@@ -192,20 +272,28 @@ export function createTypedCommandRecorder({
     }
   }
 
-  function dispose() {
-    if (disposed) return;
-    disposed = true;
+  // Alternate-screen entry (or any place keyboard input must not be
+  // recorded): drop the in-progress line and pending proofs without
+  // publishing — programs on the alt buffer never produce Outline entries.
+  function altScreen() {
+    cancelLine();
+    editing = false;
+    echoCurrent = '';
+    pasteMode = false;
+    pasteBuf = '';
     for (const p of pendings.splice(0)) {
       if (p.timer !== null) {
         try { clearTimeoutFn(p.timer); } catch { /* injected timer */ }
       }
       discard(p.marker);
     }
-    line = '';
-    echoCurrent = '';
-    pasteMode = false;
-    pasteBuf = '';
   }
 
-  return { input, output, dispose };
+  function dispose() {
+    if (disposed) return;
+    altScreen();
+    disposed = true;
+  }
+
+  return { input, output, altScreen, dispose };
 }

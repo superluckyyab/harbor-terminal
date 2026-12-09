@@ -59,6 +59,30 @@ function validateRemoteName(name) {
   return name;
 }
 
+// Absolute remote path validation for explicit navigation (terminal cwd
+// hint, "Go to path…"). Bounded POSIX form only: leading '/', no controls,
+// no bidi/format characters, no backslashes, no '.'/'..' segments, valid
+// UTF-8. Existence/type are proven separately via realpath + lstat.
+// eslint-disable-next-line no-control-regex
+const BAD_PATH_CHAR = /[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/;
+function validateRemotePath(p) {
+  if (typeof p !== 'string' || p.length === 0 || p.length > MAX_PATH_LEN) {
+    throw new SftpError('Invalid remote path');
+  }
+  if (!p.startsWith('/') || p.includes('\\') || p.includes('//') || BAD_PATH_CHAR.test(p)) {
+    throw new SftpError(`Invalid remote path: ${JSON.stringify(p)}`);
+  }
+  if (p.split('/').some((seg) => seg === '.' || seg === '..')) {
+    throw new SftpError(`Invalid remote path: ${JSON.stringify(p)}`);
+  }
+  if (Buffer.from(p, 'utf8').toString('utf8') !== p) {
+    throw new SftpError('Remote path is not valid UTF-8');
+  }
+  // A single trailing separator names the same directory; normalize it off
+  // so callers can compare the path with its canonical realpath exactly.
+  return p.length > 1 && p.endsWith('/') ? p.slice(0, -1) : p;
+}
+
 // --- packet codecs (uint32 length prefix excludes the length field itself) ---
 function u32(v) { const b = Buffer.alloc(4); b.writeUInt32BE(v); return b; }
 function u64(v) { const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(v)); return b; }
@@ -624,6 +648,7 @@ module.exports = {
   createSftpClient,
   spawnArgv, baseSshArgv,
   validateRemoteName,
+  validateRemotePath,
   SftpError,
   SSH_FXP,
   SSH_FX,

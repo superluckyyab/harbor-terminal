@@ -14,6 +14,7 @@ import { createSendTrigger, validateTriggerPattern, TRIGGER_REPLY_MAX } from './
 import { initScreenLockUI } from './screen-lock-ui.mjs';
 import { initSshAuth } from './ssh-auth-ui.mjs';
 import { attachShellOutline } from './shell-outline.mjs';
+import { parseOsc7Hint, parseOsc1337Hint, validRemotePath } from './remote-path.mjs';
 import { createTypedCommandRecorder } from './typed-outline.mjs';
 import { installDockResizers, fontShortcut, normalizeFontSize, DEFAULT_FONT_SIZE, TERMINAL_FONT_KEY, cleanDockTabs, DOCK_TAB_KEY } from './workbench.mjs';
 import { createTransferDock } from './transfer-dock.mjs';
@@ -76,9 +77,16 @@ let splitEnabled = false;
 let splitDirection = 'columns'; // 'columns' side-by-side | 'rows' stacked
 let bottomActiveId = null;
 let senderTargetId = null; // last terminal the user explicitly focused
+let workbenchTargetId = null; // last selected terminal, for Outline + Filer
 let localFiler = null;      // { rootName, crumbs, atRoot, entries, truncated } or null
 let filerMode = 'local';    // 'local' | 'remote'
-let remoteFiler = null;     // { sessionId, cwd, crumbs, atRoot, entries, truncated, label, busy } or null
+let remoteFiler = null;     // { sessionId, cwd, crumbs, atRoot, entries, truncated, label, busy, source, hint, hintPaused, hintError } or null
+let remoteFollow = false;   // Remote browser follows the selected terminal while the panel is visible
+let remoteConnecting = null; // { id, canceled } in-flight connect attempt; prevents loops
+let remoteDisconnecting = false; // explicit Disconnect IPC in flight — connect/reconcile gated
+let remoteDeferred = false;
+let remoteFailedId = null;  // last connect target that failed; retry needs new input
+let transferRevision = 0;   // bumped on every transfer-final event
 let localSel = null;        // selected entry name (local mode)
 let remoteSel = null;       // selected entry name (remote mode)
 let localOpBusy = false;    // local mutate in flight
@@ -181,12 +189,10 @@ function activateDockPanel(side, panel, { persist = true } = {}) {
       tab.tabIndex = active ? 0 : -1;
     }
   }
-  // The Agent panel needs review room: a wider natural default (a saved
-  // dock size in --dock-right-px still wins over either default). Only a
-  // right-panel activation changes this — left panels must not clear it.
-  if (side === 'right') $('dock-right').classList.toggle('agent-open', panel === 'agent');
   if (persist) persistDockTabs();
-  if (panel === 'filer') rebuildFiler();
+  // Either upper-tab switch rerenders the Filer surface so a remote drop
+  // pin/toolbar can never linger while a different group is shown.
+  if (side === 'left') rebuildFiler();
   if (panel === 'outline') rebuildOutline();
   if (panel === 'agent') agentDock?.reload();
 }
@@ -1101,13 +1107,16 @@ function renderSessionDock() {
 function filerToolbar() {
   const bar = $('filer-actions');
   const remote = filerMode === 'remote';
-  const have = remote ? !!(remoteFiler && remoteFiler.entries) : !!localFiler;
+  // The toolbar only ever acts on the browser the view can address — a
+  // stale mirror on a different session must not expose mutation buttons.
+  const browse = remote ? visibleRemoteFiler() : localFiler;
+  const have = remote ? !!(browse && browse.entries) : !!browse;
   bar.hidden = !have;
   if (!have) { closeFilerForm(); return; }
   const sel = remote ? remoteSel : localSel;
-  const selEntry = sel && (remote ? remoteFiler.entries : localFiler.entries)
+  const selEntry = sel && (remote ? browse.entries : localFiler.entries)
     .find((e) => e.name === sel);
-  const busy = remote ? remoteFiler.busy : localOpBusy;
+  const busy = remote ? browse.busy : localOpBusy;
   $('fa-mkdir').disabled = busy;
   $('fa-create').disabled = busy;
   $('fa-copy').hidden = remote || !selEntry || selEntry.kind !== 'file';
@@ -1136,6 +1145,9 @@ function rebuildFiler() {
   if (filerMode === 'remote') {
     renderRemoteFiler();
     renderSftpLinks();
+    // Reconcile on idle: a selection made while an operation was busy is
+    // applied here, after the render cleared the busy flag.
+    updateFilerFollow();
     return;
   }
   $('filer-remote-bar').hidden = true;
@@ -1239,29 +1251,63 @@ async function filerChoose() {
   }
 }
 
+// Workbench selection is independent of the Sender pin: it tracks the last
+// tab the user selected/focused in the center workbench, a split pane, or a
+// bottom shell. Closed selections fall back to the currently selected
+// visible session — never to a hidden arbitrary one.
+function workbenchTargetRecord() {
+  const picked = workbenchTargetId !== null
+    ? (centerTabs.get(workbenchTargetId) ?? bottomTabs.get(workbenchTargetId))
+    : null;
+  if (picked && !picked.disposed) return picked;
+  const active = activeId !== null ? centerTabs.get(activeId) : null;
+  if (active && !active.disposed) return active;
+  const bottom = bottomActiveId !== null ? bottomTabs.get(bottomActiveId) : null;
+  if (bottom && !bottom.disposed) return bottom;
+  return null;
+}
+
+function setWorkbenchTarget(id) {
+  if (workbenchTargetId === id) return;
+  workbenchTargetId = id;
+  if (id !== remoteFailedId) remoteFailedId = null; // a new selection may retry
+  // The old remote view clears synchronously — a mismatch never shows a
+  // stale listing, drop pin, selection, toolbar row or form while a
+  // connect resolves.
+  remoteSel = null;
+  closeFilerForm();
+  rebuildFiler();
+  rebuildOutline();
+}
+
 function outlineTargetRecord() {
-  if (senderTargetId !== null) {
-    const focused = centerTabs.get(senderTargetId) ?? bottomTabs.get(senderTargetId);
-    if (focused && !focused.disposed) return focused;
-  }
-  return centerTabs.get(activeId);
+  return workbenchTargetRecord();
 }
 
 function mergedOutlineEntries(t) {
   if (!t || t.disposed) return [];
   const shell = t.shellOutline ? t.shellOutline.entries : [];
   const typed = t.typedEntries || [];
-  return [...t.bookmarks, ...shell, ...typed]
-    .filter((b) => b.marker && !b.marker.isDisposed)
-    .sort((a, b) => a.marker.line - b.marker.line)
-    .filter((b) => {
-      if (!b.typed) return true;
-      // Shell-integration OSC 133 is authoritative when both mechanisms saw
-      // the same prompt; suppress the adjacent typed echo duplicate.
-      return !shell.some((x) => x.kind === 'command' && x.label === b.label
+  // Entries survive marker disposal (trim/clear): a dead marker only means
+  // the scroll-to-line target is gone. Dead-marker history renders first in
+  // stable order, live markers sort by buffer line after it.
+  const all = [...t.bookmarks, ...shell, ...typed].filter((b) => b.marker);
+  for (const b of all) {
+    // OSC 133 is authoritative while both anchors are live: an adjacent
+    // same-label typed echo is a proven duplicate — the flag persists even
+    // after either marker scrolls off, but is never *established* on dead
+    // markers so genuine repeats survive a trim.
+    if (!b.typed || b.dupSuppressed || b.marker.isDisposed) continue;
+    if (shell.some((x) => x.kind === 'command' && x.label === b.label
         && x.marker && !x.marker.isDisposed
-        && Math.abs(x.marker.line - b.marker.line) <= 1);
-    });
+        && Math.abs(x.marker.line - b.marker.line) <= 1)) {
+      b.dupSuppressed = true;
+    }
+  }
+  const gone = all.filter((b) => b.marker.isDisposed && !b.dupSuppressed);
+  const live = all.filter((b) => !b.marker.isDisposed && !b.dupSuppressed)
+    .sort((a, b) => a.marker.line - b.marker.line);
+  return [...gone, ...live];
 }
 
 function rebuildOutline() {
@@ -1269,12 +1315,23 @@ function rebuildOutline() {
   outlineBody.innerHTML = '';
   const t = outlineTargetRecord();
   const items = mergedOutlineEntries(t);
-  if (!t || t.disposed || items.length === 0) {
+  const targetEl = $('outline-target');
+  const targetTitle = t && !t.disposed ? (t.displayTitle || t.title || t.nameSpan.textContent) : '';
+  targetEl.textContent = targetTitle ? `Outline · ${targetTitle}` : 'Outline';
+  targetEl.title = targetTitle;
+  if (!t || t.disposed) {
     const span = document.createElement('span');
     span.className = 'quiet';
-    span.textContent = t && !t.disposed && items.length === 0
-      && (t.bookmarks.length || (t.shellOutline && t.shellOutline.entries.length) || (t.typedEntries && t.typedEntries.length))
-      ? 'No matching entries' : 'No outline';
+    span.textContent = 'No outline';
+    outlineBody.appendChild(span);
+    outlineBody.classList.add('dock-empty');
+    return;
+  }
+  if (items.length === 0) {
+    const span = document.createElement('span');
+    span.className = 'quiet';
+    span.textContent = (t.bookmarks.length || (t.shellOutline && t.shellOutline.entries.length)
+      || (t.typedEntries && t.typedEntries.length)) ? 'No matching entries' : 'No commands yet';
     outlineBody.appendChild(span);
     outlineBody.classList.add('dock-empty');
     return;
@@ -1287,6 +1344,7 @@ function rebuildOutline() {
     if (q && !b.label.toLowerCase().includes(q)) continue;
     shown += 1;
     const li = document.createElement('li');
+    const live = b.marker && !b.marker.isDisposed;
     const sq = document.createElement('span');
     sq.className = b.kind === 'command' ? 'sq sq-pink' : 'sq sq-blue';
     const name = document.createElement('span');
@@ -1306,11 +1364,16 @@ function rebuildOutline() {
       });
       li.appendChild(del);
     }
-    li.title = 'Scroll to line';
-    li.addEventListener('click', () => {
-      if (t.disposed) return;
-      try { t.term.scrollToLine(b.marker.line); } catch { /* stale */ }
-    });
+    if (!live) {
+      li.classList.add('outline-nojump');
+      li.title = 'Scrollback trimmed — cannot jump';
+    } else {
+      li.title = 'Scroll to line';
+      li.addEventListener('click', () => {
+        if (t.disposed || b.marker.isDisposed) return;
+        try { t.term.scrollToLine(b.marker.line); } catch { /* stale */ }
+      });
+    }
     ul.appendChild(li);
   }
   if (shown === 0) {
@@ -1566,6 +1629,7 @@ function layoutPanes() {
 function selectTab(id, { asSecondary = false } = {}) {
   const t = centerTabs.get(id);
   if (!t || t.disposed) return;
+  setWorkbenchTarget(id);
   if (asSecondary && id !== activeId) {
     splitSecondaryId = id;
   } else {
@@ -1609,6 +1673,7 @@ function disposeTab(id, zone = 'center') {
   if (zBar?.dataset?.owner === id) clearAutoZBar();
   t.pane.remove();
   map.delete(id);
+  if (workbenchTargetId === id) workbenchTargetId = null;
   if (zone === 'bottom') {
     if (bottomActiveId === id) {
       bottomActiveId = map.keys().next().value ?? null;
@@ -1728,7 +1793,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     cleanupFns: [], bookmarks: [], typedEntries: [], resizeObserver: null,
     shellOutline: null, typedOutline: null,
   };
-  if (zone === 'center' && ['local', 'ssh', 'tmux'].includes(record.kind)) {
+  if (['local', 'ssh', 'tmux'].includes(record.kind)) {
     try {
       record.shellOutline = attachShellOutline(term, () => {
         if (outlineTargetRecord() === record && !record.disposed) rebuildOutline();
@@ -1745,12 +1810,20 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
           return term.registerMarker(0);
         },
         onCommand: (text, marker) => {
-          if (record.disposed || marker.isDisposed) return;
+          // Echo proof already ran — keep the entry even if scrollback
+          // trimming disposed the marker between submit and confirmation;
+          // the marker only controls later jumpability.
+          if (record.disposed) return;
           const entry = { marker, label: text, kind: 'command', typed: true };
+          // Establish the OSC 133 duplicate flag eagerly while both anchors
+          // are still live — a later trim then can't resurrect the dup.
+          if (record.shellOutline?.entries?.some((x) => x.kind === 'command'
+              && x.label === text && x.marker && !x.marker.isDisposed
+              && Math.abs(x.marker.line - marker.line) <= 1)) {
+            entry.dupSuppressed = true;
+          }
           record.typedEntries.push(entry);
           marker.onDispose(() => {
-            const i = record.typedEntries.indexOf(entry);
-            if (i >= 0) record.typedEntries.splice(i, 1);
             if (outlineTargetRecord() === record && !record.disposed) queueMicrotask(rebuildOutline);
           });
           while (record.typedEntries.length > 100) {
@@ -1763,6 +1836,36 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       });
       record.cleanupFns.push(() => { if (record.typedOutline) record.typedOutline.dispose(); });
     } catch { record.typedOutline = null; }
+  }
+  // Shell cwd reporting (OSC 7 file://… and OSC 1337 CurrentDir=…) is kept
+  // as an ephemeral hint on the exact SSH terminal record; the Filer may
+  // list it on the pinned SFTP connection. It never identifies a host and
+  // is never written to disk.
+  if (['ssh', 'sftp'].includes(record.kind)) {
+    try {
+      const osc7 = term.parser.registerOscHandler(7, (data) => {
+        const hint = parseOsc7Hint(data);
+        if (hint) {
+          record.cwdHint = hint;
+          updateFilerFollow();
+        }
+        return false; // still let any other OSC 7 consumer handle it
+      });
+      const osc1337 = term.parser.registerOscHandler(1337, (data) => {
+        if (data.startsWith('CurrentDir=')) {
+          const hint = parseOsc1337Hint(data);
+          if (hint) {
+            record.cwdHint = hint;
+            updateFilerFollow();
+          }
+          return true;
+        }
+        return false;
+      });
+      for (const d of [osc7, osc1337]) {
+        record.cleanupFns.push(() => { try { d.dispose(); } catch { /* gone */ } });
+      }
+    } catch { /* parser handlers unavailable */ }
   }
   record.displayTitle = uiOpts.displayTitle || null;
   if (uiOpts.color && TAB_COLORS.includes(uiOpts.color)) {
@@ -1901,10 +2004,20 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   term.onData((data) => {
     if (!record.disposed && record.sessionReady && !record.exited
         && !record.localMode && !record.readOnly) {
-      if (record.typedOutline) record.typedOutline.input(data);
+      // Keyboard input is never recorded while a full-screen program owns
+      // the alternate buffer (its own screen updates would echo garbage).
+      if (record.typedOutline && term.buffer.active.type === 'normal') {
+        record.typedOutline.input(data);
+      }
       window.harbor.write(id, data).catch(() => {});
     }
   });
+  try {
+    const onBuf = term.buffer.onBufferChange((buf) => {
+      if (buf.type !== 'normal' && record.typedOutline) record.typedOutline.altScreen();
+    });
+    record.cleanupFns.push(() => { try { onBuf.dispose(); } catch { /* gone */ } });
+  } catch { /* older xterm without buffer events */ }
   // Sync Input mirroring source: ONLY trusted keyboard events via onKey
   // (xterm fires it from real keyDown/keyPress). General onData is never
   // mirrored — protocol replies (DSR/DA), paste, OneKey replies, Quick Bar
@@ -1999,6 +2112,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   const chooseAsTarget = () => {
     if (!record.disposed) {
       senderTargetId = id;
+      setWorkbenchTarget(id);
       updateSenderTarget();
       rebuildOutline();
     }
@@ -2023,6 +2137,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       bottomActiveId = id;
       for (const [bid, b] of bottomTabs) b.tabBtn.setAttribute('aria-selected', String(bid === id));
       senderTargetId = id;
+      setWorkbenchTarget(id);
       layoutPanes();
       try { term.focus(); } catch { /* noop */ }
       updateSenderTarget();
@@ -2076,6 +2191,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     if (zone === 'bottom') {
       bottomActiveId = id;
       senderTargetId = id;
+      setWorkbenchTarget(id);
       layoutPanes(); // marks pane .active so fit measures real geometry
       requestAnimationFrame(() => {
         if (record.disposed || bottomActiveId !== id) return;
@@ -3087,8 +3203,8 @@ const PALETTE_ACTIONS = [
   ['Reconnect Exited Tab', 'reconnect'],
   ['Save Workspace', 'saveWorkspace'],
   ['Session Output Log…', 'toggleLog'],
-  ['Toggle Explorer/Filer Dock', 'toggleLeft'],
-  ['Toggle Session/Outline Dock', 'toggleRight'],
+  ['Toggle Explorer/Filer (upper)', 'toggleLeft'],
+  ['Toggle Session/Outline/Agent (lower)', 'toggleRight'],
   ['Toggle Sender/Shell Dock', 'toggleBottom'],
   ['Toggle Transfer Dock', 'toggleTransfer'],
   ['Focus Mode', 'toggleFocus', '⌥⏎'],
@@ -3383,8 +3499,15 @@ const menuActions = {
   },
   gotoTop: () => { const t = activeTerm(); if (t) t.term.scrollToTop(); },
   gotoBottom: () => { const t = activeTerm(); if (t) t.term.scrollToBottom(); },
-  toggleLeft: () => document.body.classList.toggle('hide-left'),
-  toggleRight: () => document.body.classList.toggle('hide-right'),
+  toggleLeft: () => {
+    document.body.classList.toggle('hide-left');
+    rebuildFiler();
+    layoutPanes();
+  },
+  toggleRight: () => {
+    document.body.classList.toggle('hide-right');
+    layoutPanes();
+  },
   toggleBottom: () => {
     document.body.classList.toggle('hide-bottom');
     layoutPanes();
@@ -3394,6 +3517,7 @@ const menuActions = {
     const on = !document.body.classList.contains('focus-mode');
     document.body.classList.toggle('focus-mode', on);
     $('btn-focus').setAttribute('aria-pressed', String(on));
+    rebuildFiler();
     layoutPanes();
   },
   zoomIn: () => setTerminalFontSize(terminalFontSize + 1),
@@ -3542,8 +3666,8 @@ const MENUS = [
     ['Scroll to Bottom', 'gotoBottom'],
   ]],
   ['View', [
-    ['Toggle Explorer/Filer Dock', 'toggleLeft'],
-    ['Toggle Session/Outline Dock', 'toggleRight'],
+    ['Toggle Explorer/Filer (upper)', 'toggleLeft'],
+    ['Toggle Session/Outline/Agent (lower)', 'toggleRight'],
     ['Toggle Sender/Shell Dock', 'toggleBottom'],
     ['Transfer', 'toggleTransfer'],
     ['Quick Bar', 'toggleQuickBar'],
@@ -3872,6 +3996,10 @@ function setSplit(on, direction = 'columns') {
   splitEnabled = on;
   splitBtn.setAttribute('aria-pressed', String(splitEnabled));
   if (!splitEnabled) {
+    // Closing the split hides the secondary pane — if it was the selected
+    // workbench target, fall back to the active center tab (Sender pin
+    // untouched).
+    if (splitSecondaryId !== null && workbenchTargetId === splitSecondaryId) setWorkbenchTarget(activeId);
     splitSecondaryId = null;
   } else if (splitSecondaryId === null || splitSecondaryId === activeId
     || !centerTabs.has(splitSecondaryId)) {
@@ -3914,11 +4042,11 @@ async function filerDoMutate(action, name, newName) {
   // Capture the exact browser state this mutation targets; refresh and
   // busy release may only ever touch that same snapshot — never a
   // replacement connection.
-  const rf = remote ? remoteFiler : null;
+  const rf = remote ? visibleRemoteFiler() : null;
   const refresh = async () => {
     if (remote) {
-      if (remoteFiler !== rf || !rf) return;
-      const res = await window.harbor.sftpNav('refresh');
+      if (visibleRemoteFiler() !== rf || !rf) return;
+      const res = await window.harbor.sftpNav('refresh', undefined, rf.sessionId);
       if (remoteFiler === rf) { remoteSel = null; Object.assign(rf, res); rebuildFiler(); }
     } else {
       const res = await window.harbor.filerNavigate('refresh');
@@ -3942,7 +4070,7 @@ async function filerDoMutate(action, name, newName) {
   rebuildFiler();
   try {
     const res = remote
-      ? await window.harbor.sftpMutate(action, name, newName)
+      ? await window.harbor.sftpMutate(action, name, newName, rf.sessionId)
       : await window.harbor.filerMutate(action, name, newName);
     // Stale completion: this browser was replaced meanwhile — emit nothing.
     if (remote && remoteFiler !== rf) return;
@@ -4024,32 +4152,73 @@ $('fa-delete').addEventListener('click', () => {
 
 // The remote browser can only attach to a live center ssh/sftp tab that the
 // user already opened; the main process revalidates ownership.
+// The remote browser follows the selected workbench record only — never a
+// guessed scan of other tabs, so a local/dead/connecting selection can
+// never surface a different host's listing.
 function remoteTarget(preferred) {
-  const candidates = [];
-  if (preferred) candidates.push(preferred);
-  if (activeId) candidates.push(centerTabs.get(activeId));
-  if (senderTargetId) candidates.push(centerTabs.get(senderTargetId) ?? bottomTabs.get(senderTargetId));
-  for (const t of candidates) {
-    if (t && !t.disposed && !t.exited && t.sessionReady && (t.kind === 'ssh' || t.kind === 'sftp')) {
-      return { id: t.id, label: t.nameSpan.textContent,
-        builtin: t.request?.sshClient === 'builtin' };
-    }
+  const t = preferred ?? workbenchTargetRecord();
+  if (t && !t.disposed && !t.exited && t.sessionReady
+      && (t.kind === 'ssh' || t.kind === 'sftp')) {
+    return { id: t.id, label: t.nameSpan.textContent,
+      builtin: t.request?.sshClient === 'builtin', record: t };
   }
   return null;
+}
+
+// Filer-follows-terminal: while opted in (Remote/Connect/Open Remote Filer)
+// and the panel is visible and unlocked, a different selected live SSH owns
+// the browser; a distinct new cwd hint on the pinned session navigates.
+// Async identity guards make the newest selection win.
+function updateFilerFollow() {
+  if (filerMode !== 'remote' || !remoteFollow) return;
+  if (document.body.classList.contains('hide-left')
+      || dockTabs.left !== 'filer'
+      || document.body.matches('.screen-is-locked, .lock-error, .focus-mode')) return;
+  if (remoteConnecting || remoteDisconnecting || remoteDeferred || remoteFiler?.busy) return;
+  const t = workbenchTargetRecord();
+  const wanted = t && !t.disposed && !t.exited && t.sessionReady
+    && (t.kind === 'ssh' || t.kind === 'sftp') ? t : null;
+  if (!wanted) return; // non-SSH selection: view cleared by render, no job
+  if (remoteFiler && remoteFiler.sessionId === wanted.id) {
+    if (remoteFiler.busy) return;
+    if (wanted.cwdHint && !remoteFiler.hintPaused && wanted.cwdHint !== remoteFiler.hint) {
+      remoteFiler.hint = wanted.cwdHint;
+      remoteNav('path', wanted.cwdHint, { follow: true });
+    }
+    return;
+  }
+  // Ordinary connect failures are retried only on a new selection or an
+  // explicit request — never in a loop.
+  if (remoteFailedId === wanted.id) return;
+  void remoteConnect(wanted);
+}
+
+// The remote browser is only addressable through the Filer view when it is
+// owned by the currently selected terminal — every op gate runs this check
+// again after each await/dialog boundary.
+function visibleRemoteFiler() {
+  if (filerMode !== 'remote' || !remoteFiler || remoteConnecting || remoteDisconnecting
+      || document.body.matches('.screen-is-locked, .lock-error, .hide-left, .focus-mode')
+      || dockTabs.left !== 'filer' || remoteTarget()?.id !== remoteFiler.sessionId) return null;
+  return remoteFiler;
 }
 
 function renderRemoteFiler() {
   $('filer-remote-bar').hidden = false;
   const fq = $('filer-filter').value.trim().toLowerCase();
-  const rf = remoteFiler;
+  const rf = visibleRemoteFiler();
   const conn = !!rf;
   const busy = !!(rf && rf.busy);
-  $('rf-connect').hidden = conn;
-  $('rf-disconnect').hidden = !conn;
+  $('rf-connect').hidden = conn || Boolean(remoteConnecting);
+  $('rf-disconnect').hidden = !remoteFiler && !remoteConnecting;
   $('rf-upload').hidden = !conn;
+  $('rf-goto').hidden = !conn;
+  $('rf-terminal').hidden = !conn;
   $('rf-connect').disabled = busy;
   $('rf-disconnect').disabled = false; // disconnect always allowed
   $('rf-upload').disabled = busy;
+  $('rf-goto').disabled = busy;
+  $('rf-terminal').disabled = busy;
 
   // The Filer panel is a drop surface only while a usable Remote browser is
   // connected; any other state clears the pin.
@@ -4065,7 +4234,9 @@ function renderRemoteFiler() {
 
   if (!rf) {
     const target = remoteTarget();
-    $('rf-status').textContent = target
+    $('rf-status').textContent = remoteConnecting ? 'Connecting…'
+      : remoteDeferred ? 'Waiting for the transfer to finish…'
+      : target
       ? `Not connected — Connect browses this SSH connection${target.builtin ? '' : ' via its OpenSSH agent/keys (no prompts, nothing stored)'}`
       : 'Select a live SSH or SFTP tab, then Connect — existing OpenSSH agent/keys/known_hosts only, no prompts in this panel';
     filerCrumbs.hidden = true;
@@ -4074,7 +4245,10 @@ function renderRemoteFiler() {
     return;
   }
 
-  $('rf-status').textContent = `${rf.label} — drop files or folders here to upload via SFTP${rf.busy ? ' — busy…' : ''}`;
+  const origin = rf.source === 'terminal' ? 'terminal cwd'
+    : rf.source === 'manual' ? 'manual path' : 'login directory';
+  $('rf-status').textContent = `${rf.label} — ${origin}${rf.hintError ? ' (terminal folder unavailable)' : ''}`
+    + ` — drop files or folders here to upload via SFTP${rf.busy ? ' — busy…' : ''}`;
   filerCrumbs.hidden = false;
   filerCrumbs.textContent = rf.cwd;
   filerUp.disabled = busy || rf.atRoot;
@@ -4143,6 +4317,12 @@ const transferDock = createTransferDock({
     if (filerMode === 'remote' && remoteFiler?.sessionId === m.sessionId
       && remoteFiler.cwd === m.cwd) remoteNav('refresh');
   },
+});
+window.harbor.onSftpTransfer((m) => {
+  if (!['done', 'failed', 'canceled'].includes(m?.phase)) return;
+  transferRevision += 1;
+  remoteDeferred = false;
+  updateFilerFollow();
 });
 
 // Hover highlight: purely cosmetic — the preload's native dropEffect is the
@@ -4349,45 +4529,95 @@ function renderSftpLinks() {
 
 function remoteDrop(message) {
   remoteFiler = null;
+  remoteDeferred = false; // a dropped mirror can never strand the deferred wait
   if (message) setStatus(`Remote: ${message}`, true);
   rebuildFiler();
 }
 
 async function remoteConnect(preferred) {
+  if (remoteConnecting || remoteDisconnecting || remoteDeferred || remoteFiler?.busy
+      || document.body.matches('.screen-is-locked, .lock-error')) return;
   const target = remoteTarget(preferred);
   if (!target) {
     setStatus('Remote: select a live SSH or SFTP tab first.', true);
-    renderRemoteFiler();
+    rebuildFiler();
     return;
   }
-  $('rf-connect').disabled = true;
+  remoteFollow = true; // Connect/Remote opts into following the selection
+  remoteFailedId = null;
+  const attempt = { id: target.id, canceled: false };
+  remoteConnecting = attempt;
+  // If a pinned transfer finishes while the handshake runs, its final
+  // event bumps the revision — a deferred reply after that must not
+  // re-arm a wait that the final already ended.
+  const revisionAtStart = transferRevision;
+  rebuildFiler();
   try {
-    const res = await window.harbor.sftpConnect(target.id);
-    // Stale completion: mode switched or another connect won meanwhile.
-    if (filerMode !== 'remote') return;
-    remoteFiler = { sessionId: target.id, label: target.label, busy: false, ...res, entries: null };
-    remoteNav('refresh'); // populate the initial listing
-  } catch (err) {
-    setStatus(`Remote connect: ${err.message}`, true);
+    // A terminal-reported cwd (OSC 7/1337) becomes the initial directory on
+    // this same pinned connection; without a hint main uses the SFTP login
+    // directory. The hint is captured now — a newer report may arrive while
+    // the handshake runs and is picked up by reconcile instead.
+    const hint = target.record.cwdHint || null;
+    const res = await window.harbor.sftpConnect(target.id, hint);
+    if (res.deferred) {
+      // Main kept the busy pinned browser; the transfer-final event or the
+      // next idle reconcile retries — nothing is retried in a loop and no
+      // old listing is shown meanwhile (mismatch render hides it). A final
+      // that raced this reply already cleared the wait.
+      if (transferRevision === revisionAtStart) remoteDeferred = true;
+      return;
+    }
+    // Main now owns this browser. Mirror the successful result even when
+    // the selection moved on or Disconnect landed mid-flight — skipping
+    // the update is what let a destroyed session's stale mirror resurface.
+    // visibleRemoteFiler() decides whether it is addressable now.
+    remoteFiler = attempt.canceled ? null : {
+      sessionId: target.id, label: target.label, busy: false, ...res,
+      source: hint && !res.hintFailed ? 'terminal' : 'login',
+      hint,
+      hintPaused: false,
+      hintError: res.hintFailed === true,
+    };
     rebuildFiler();
+  } catch (err) {
+    remoteFiler = null;
+    if (remoteFollow && remoteTarget()?.id === target.id) {
+      remoteFailedId = target.id;
+      setStatus(`Remote connect: ${err.message}`, true);
+    }
+  } finally {
+    if (remoteConnecting === attempt) remoteConnecting = null;
+    // A selection made while this connect was in flight reconciles now.
+    if (filerMode === 'remote') rebuildFiler();
   }
 }
 
 
 // Direct terminal → Remote Filer handoff: reveal the stacked Filer panel,
 // pin the exact terminal record supplied by the user's click (never whatever
-// happens to become active later), and browse its authenticated SSH/SFTP
-// connection from the login directory. Main replaces any previous browser
-// atomically for this window.
+// happens to become active later), make it the workbench selection, and
+// browse its authenticated SSH/SFTP connection. Main replaces any previous
+// browser atomically for this window.
 async function openRemoteFilerFor(record) {
   const target = remoteTarget(record);
   if (!target || target.id !== record?.id) {
     setStatus('Remote Filer requires a live SSH or SFTP terminal.', true);
     return;
   }
-  document.body.classList.remove('hide-left');
+  if (record.zone === 'bottom') {
+    bottomActiveId = record.id;
+    for (const [bid, b] of bottomTabs) b.tabBtn.setAttribute('aria-selected', String(bid === record.id));
+    setWorkbenchTarget(record.id);
+    layoutPanes();
+  } else {
+    selectTab(record.id);
+  }
+  document.body.classList.remove('hide-left', 'focus-mode');
+  $('btn-focus')?.setAttribute('aria-pressed', 'false');
   closeFilerForm();
   remoteSel = null;
+  remoteFollow = true; // the explicit open opts into following
+  remoteFailedId = null;
   filerMode = 'remote';
   $('filer-mode-remote').classList.add('active');
   $('filer-mode-local').classList.remove('active');
@@ -4397,67 +4627,152 @@ async function openRemoteFilerFor(record) {
 }
 
 async function remoteDisconnect() {
+  // Synchronous cut first: follow off, mirror/selection/form cleared, any
+  // in-flight connect attempt canceled so its late success can only clear
+  // the mirror — never repopulate. The gate then holds until the IPC
+  // settles; a newer connect started after this can never be wiped by it.
+  remoteFollow = false; // explicit Disconnect stops auto-reconnect
+  remoteDeferred = false;
+  remoteSel = null;
+  closeFilerForm();
+  if (remoteConnecting) remoteConnecting.canceled = true;
+  remoteFiler = null;
+  remoteDisconnecting = true;
+  rebuildFiler();
   try { await window.harbor.sftpDisconnect(); } catch { /* already gone */ }
-  remoteDrop();
+  remoteDisconnecting = false;
+  rebuildFiler();
 }
 
-async function remoteNav(action, name) {
-  const rf = remoteFiler;
+// follow: driven by terminal selection/cwd hints rather than a manual
+// click — it must not pause terminal-cwd following on the pinned session.
+async function remoteNav(action, name, { follow = false } = {}) {
+  const rf = visibleRemoteFiler();
   if (!rf || rf.busy) return;
   rf.busy = true;
-  renderRemoteFiler();
+  if (!follow && (action === 'enter' || action === 'up' || action === 'path')) {
+    rf.hintPaused = true; // manual browsing pauses cwd following
+  }
+  rebuildFiler();
   try {
-    const res = await window.harbor.sftpNav(action, name);
-    if (remoteFiler !== rf || filerMode !== 'remote') return; // stale
-    remoteSel = null;
-    closeFilerForm();
+    const res = await window.harbor.sftpNav(action, name, rf.sessionId);
+    if (remoteFiler !== rf) return; // stale
+    if (visibleRemoteFiler() === rf) {
+      remoteSel = null;
+      closeFilerForm();
+    }
     Object.assign(rf, res);
+    if (action === 'path') {
+      rf.source = follow ? 'terminal' : 'manual';
+      rf.hintError = false;
+    } else if (action !== 'refresh') {
+      rf.source = 'manual';
+    }
     rf.busy = false;
     rebuildFiler();
+    return true;
   } catch (err) {
-    if (remoteFiler === rf) rf.busy = false;
-    setStatus(`Remote: ${err.message}`, true);
-    if (String(err.message).includes('No remote connection')) remoteDrop();
+    if (remoteFiler !== rf) return false;
+    rf.busy = false;
+    if (action === 'path' && follow) {
+      // The reported terminal folder cannot be listed — keep the current
+      // listing (and its real source label) and say so; the recorded hint
+      // prevents endless retries.
+      rf.hintError = true;
+      setStatus(`Remote: terminal folder unavailable — ${err.message}`, true);
+    } else {
+      setStatus(`Remote: ${err.message}`, true);
+    }
+    if (String(err.message).includes('No remote connection')
+        || String(err.message).includes('Remote browser changed')) remoteDrop();
     else rebuildFiler();
+    return false;
+  }
+}
+
+async function remoteGotoPath() {
+  const rf = visibleRemoteFiler();
+  if (!rf || rf.busy) return;
+  const t = workbenchTargetRecord();
+  const note = t?.cwdHint
+    ? 'Enter an absolute path on this SSH connection.'
+    : 'Enter an absolute path on this SSH connection. This terminal has not reported its directory — run pwd yourself and paste the path here.';
+  const v = await promptDialog({
+    title: 'Go to path', note, input: true,
+    prefill: t?.cwdHint || rf.cwd || '/', okLabel: 'Go', maxLength: 1024,
+  });
+  if (v === null || visibleRemoteFiler() !== rf) return;
+  const path = validRemotePath(v);
+  if (!path) { setStatus('Remote: path must be absolute and contain no controls.', true); return; }
+  remoteNav('path', path);
+}
+
+// 'Terminal folder' resumes following the shell's reported cwd after
+// manual browsing paused it; without a hint it points the user at Go to
+// path / pwd instead of silently refreshing.
+// A deferred connect (main kept the busy browser) or any stale remote view
+// reconciles once the pinned transfer reports its final phase.
+function remoteTerminalFolder() {
+  const rf = visibleRemoteFiler();
+  if (!rf || rf.busy) return;
+  const t = workbenchTargetRecord();
+  rf.hintPaused = false;
+  if (t && t.id === rf.sessionId && t.cwdHint && t.cwdHint !== rf.cwd) {
+    rf.hint = t.cwdHint;
+    remoteNav('path', t.cwdHint, { follow: true });
+  } else if (t?.cwdHint) {
+    // Already in the terminal's folder — the refresh restores the
+    // 'terminal cwd' source label and resumes following on success.
+    void remoteNav('refresh', undefined, { follow: true }).then((ok) => {
+      if (ok === true && visibleRemoteFiler() === rf && t.cwdHint === rf.cwd) {
+        rf.source = 'terminal';
+        rf.hintError = false;
+        rebuildFiler();
+      }
+    });
+  } else {
+    setStatus('Remote: terminal has not reported a directory — use Go to path… (run pwd in the terminal).', true);
   }
 }
 
 async function remoteUpload() {
-  const rf = remoteFiler;
+  const rf = visibleRemoteFiler();
   if (!rf || rf.busy) return;
   rf.busy = true;
   rebuildFiler();
   try {
-    const res = await window.harbor.sftpUpload();
+    const res = await window.harbor.sftpUpload(rf.sessionId);
     if (remoteFiler !== rf) return; // stale
     rf.busy = false;
-    if (!res.canceled && !res.failed) {
+    if (!res.canceled && !res.failed && visibleRemoteFiler() === rf) {
       remoteNav('refresh');
       return;
     }
     rebuildFiler();
   } catch (err) {
-    if (remoteFiler === rf) rf.busy = false;
+    if (remoteFiler !== rf) return; // a successor owns the view — touch nothing
+    rf.busy = false;
     setStatus(`Remote upload: ${err.message}`, true);
-    if (String(err.message).includes('No remote connection')) remoteDrop();
+    if (String(err.message).includes('No remote connection') || String(err.message).includes('Remote browser changed')) remoteDrop();
     else rebuildFiler();
   }
 }
 
 async function remoteDownload(name) {
-  const rf = remoteFiler;
+  const rf = visibleRemoteFiler();
   if (!rf || rf.busy) return;
   rf.busy = true;
   rebuildFiler();
   try {
-    await window.harbor.sftpDownload(name);
+    await window.harbor.sftpDownload(name, rf.sessionId);
     if (remoteFiler !== rf) return; // stale
     rf.busy = false;
     rebuildFiler();
   } catch (err) {
-    if (remoteFiler === rf) rf.busy = false;
+    if (remoteFiler !== rf) return; // a successor owns the view — touch nothing
+    rf.busy = false;
     setStatus(`Remote download: ${err.message}`, true);
-    if (String(err.message).includes('No remote connection')) remoteDrop();
+    if (String(err.message).includes('No remote connection') || String(err.message).includes('Remote browser changed')) remoteDrop();
     else rebuildFiler();
   }
 }
@@ -4637,14 +4952,18 @@ $('filer-mode-local').addEventListener('click', () => {
 $('filer-mode-remote').addEventListener('click', () => {
   closeFilerForm();
   remoteSel = null;
+  remoteFailedId = null; // explicit choice retries a failed target once
+  remoteFollow = true; // choosing Remote opts into following the selection
   filerMode = 'remote';
   $('filer-mode-remote').classList.add('active');
   $('filer-mode-local').classList.remove('active');
   rebuildFiler();
 });
-$('rf-connect').addEventListener('click', remoteConnect);
+$('rf-connect').addEventListener('click', () => remoteConnect());
 $('rf-disconnect').addEventListener('click', remoteDisconnect);
 $('rf-upload').addEventListener('click', remoteUpload);
+$('rf-goto').addEventListener('click', remoteGotoPath);
+$('rf-terminal').addEventListener('click', remoteTerminalFolder);
 $('btn-bookmark').addEventListener('click', () => menuActions.bookmark());
 $('btn-hide-bottom').addEventListener('click', () => menuActions.toggleBottom());
 $('explorer-gear').addEventListener('click', () => setStatus('Explorer lists open center sessions.'));
@@ -5245,11 +5564,12 @@ const screenLockUI = initScreenLockUI({
     { const qbo = $('qb-options'); if (qbo) qbo.open = false; }
     dockResizers?.cancel();
     transferDock.reset();
+    remoteDeferred = false; // lock clears any pending deferred-connect wait
     dropHoverClear();
     clearAutoZBar();
     if ($('account-dialog').open) $('acc-cancel').click();
     cancelSenderJob();
-    agentDock?.reset(); // wipe goal/pending/history view; disk audit stays
+    agentDock?.reset(); // wipe pending/history view; disk audit stays
     stagedSender = null;
     senderInput.value = '';
     senderFromPaste = false;
@@ -5301,8 +5621,9 @@ agentDock = initAgentDock({
       if (c && !c.disposed) { selectTab(id); return true; }
       const b = bottomTabs.get(id);
       if (b && !b.disposed) {
-        // Reveal the Shell dock first — a bottom target hidden behind the
-        // Sender view can never be "shown" without this.
+        // Reveal the bottom dock and the Shell view — a target hidden
+        // behind a collapsed dock or the Sender view can never be "shown".
+        document.body.classList.remove('hide-bottom');
         if ($('bottom-shell-view').hidden) $('dock-tab-shell').click();
         b.tabBtn.click();
         return true;

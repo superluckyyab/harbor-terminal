@@ -1,11 +1,7 @@
-// Agent dock (right sidebar): lifecycle + rendering for the local Harbor
-// Agent CLI bridge. All content is text-only DOM (textContent / readonly
-// inputs / dir=ltr <pre>) — nothing here executes, scrapes, or redirects
+// Agent dock: lifecycle + rendering for the local Harbor Agent CLI
+// bridge. All content is text-only DOM (textContent / dir=ltr <pre>)
+// — nothing here executes, scrapes, or redirects
 // on its own; a real user approves one line at a time.
-
-import { makeAgentHandoff } from './agent-handoff.mjs';
-
-const GOAL_MAX = 2000;
 
 const shortId = (id) => (typeof id === 'string' ? id.slice(0, 8) : '');
 
@@ -27,16 +23,9 @@ function recordEligible(t, hooks) {
 
 export function initAgentDock({ $, api, hooks }) {
   const toggle = $('agent-toggle');
-  const target = $('agent-target');
-  const targetDesc = $('agent-target-desc');
-  const focusBtn = $('agent-focus');
-  const goal = $('agent-goal');
-  const copyBtn = $('agent-copy');
-  const cliPathEl = $('agent-cli-path');
-  const connEl = $('agent-connection-file');
+  const download = $('agent-download');
   const pendingEl = $('agent-pending');
   const historyEl = $('agent-history');
-  const historyAll = $('agent-history-all');
   const errorEl = $('agent-error');
   const msgEl = $('agent-msg');
 
@@ -44,9 +33,6 @@ export function initAgentDock({ $, api, hooks }) {
   let gen = 0;           // bumped on reset — stale async replies are dropped
   let selectedId = null; // explicit user choice only — never auto-selected
   let lastMsg = '';      // last action result — survives passive reloads
-
-  const selectedSession = () =>
-    state?.sessions?.find((s) => s.id === selectedId) ?? null;
 
   const fmtTime = (iso) => {
     const d = new Date(iso);
@@ -64,47 +50,9 @@ export function initAgentDock({ $, api, hooks }) {
     errorEl.hidden = !state.error;
     errorEl.textContent = state.error || '';
     msgEl.textContent = lastMsg; // passive reloads never wipe feedback
-    toggle.textContent = state.enabled ? 'Disable local CLI' : 'Enable local CLI';
-    cliPathEl.value = state.cliPath || '';
-    connEl.value = state.connectionFile || '';
-    connEl.title = state.connectionFile || 'Enable the local CLI to create a connection file';
-
-    // Target select: explicit "Choose a terminal" placeholder — nothing is
-    // ever auto-selected. A closed explicit choice stays listed (marked)
-    // so history filtering keeps working until the user picks something else.
-    const prev = selectedId;
-    target.innerHTML = '';
-    const ph = document.createElement('option');
-    ph.value = '';
-    ph.textContent = 'Choose a terminal…';
-    target.appendChild(ph);
-    let found = false;
-    for (const s of state.sessions) {
-      const o = document.createElement('option');
-      o.value = s.id;
-      const ep = s.endpoint ? ` ${s.endpoint}` : '';
-      o.textContent = `${s.title} (${s.kind}${ep}) · #${shortId(s.id)}${s.canPropose ? '' : ' — unavailable'}`;
-      o.title = s.id;
-      o.disabled = !s.canPropose && s.id !== prev;
-      target.appendChild(o);
-      if (s.id === prev) found = true;
-    }
-    if (!found && prev) {
-      const o = document.createElement('option');
-      o.value = prev;
-      o.textContent = `(closed session) · #${shortId(prev)}`;
-      o.title = prev;
-      target.appendChild(o);
-    }
-    target.value = prev || '';
-
-    const sel = selectedSession();
-    const selRecord = sel ? hooks.findRecord(sel.id) : null;
-    targetDesc.textContent = sel
-      ? `${sel.title} — ${sel.kind}${sel.endpoint ? ` ${sel.endpoint}` : ''} · id ${sel.id}${selRecord ? '' : ' (not live)'}`
-      : 'No terminal selected — proposals wait for your explicit choice.';
-    focusBtn.disabled = !selRecord;
-    copyBtn.disabled = !(state.enabled && sel && sel.canPropose && goal.value.trim());
+    toggle.textContent = state.enabled ? 'Local CLI: On' : 'Local CLI: Off';
+    toggle.setAttribute('aria-checked', String(state.enabled));
+    if (!state.enabled) selectedId = null;
 
     // Pending proposals — each shows the pinned session label, endpoint,
     // short id, times and the exact command; Approve is re-checked at click.
@@ -133,32 +81,29 @@ export function initAgentDock({ $, api, hooks }) {
       approve.className = 'btn btn-primary agent-approve';
       approve.dataset.id = p.id;
       approve.textContent = 'Approve & send';
+      approve.disabled = p.session.id !== selectedId;
       const reject = document.createElement('button');
       reject.type = 'button';
       reject.className = 'btn agent-reject';
       reject.dataset.id = p.id;
       reject.textContent = 'Reject';
       actions.append(approve, reject);
-      if (p.session.id !== selectedId) {
-        const pick = document.createElement('button');
-        pick.type = 'button';
-        pick.className = 'btn agent-select';
-        pick.dataset.sid = p.session.id;
-        pick.textContent = 'Select target';
-        actions.append(pick);
-      }
+      const pick = document.createElement('button');
+      pick.type = 'button';
+      pick.className = 'btn agent-select';
+      pick.dataset.sid = p.session.id;
+      pick.textContent = 'Show terminal';
+      actions.prepend(pick);
       row.append(meta, pre, actions);
       pendingEl.appendChild(row);
     }
 
-    // History: audit-backed. No target selected → everything; a selected
-    // (or closed-but-explicit) target filters to it unless "all" is ticked.
+    // History: audit-backed across all sessions.
     historyEl.innerHTML = '';
-    const rows = state.history
-      .filter((r) => !selectedId || historyAll.checked || r.session.id === selectedId);
+    const rows = state.history;
     const h2 = document.createElement('div');
     h2.className = 'agent-subhead';
-    h2.textContent = `History${!selectedId || historyAll.checked ? ' (all sessions)' : ''}`;
+    h2.textContent = 'History (all sessions)';
     historyEl.appendChild(h2);
     for (const r of rows.slice().reverse()) {
       const row = document.createElement('div');
@@ -206,39 +151,26 @@ export function initAgentDock({ $, api, hooks }) {
       .catch((err) => say(`Toggle failed: ${err && err.message ? err.message : err}`, true))
       .finally(() => { toggle.disabled = false; });
   });
-  target.addEventListener('change', () => {
-    selectedId = target.value || null;
-    render();
-  });
-  focusBtn.addEventListener('click', (e) => {
+  download.addEventListener('click', async (e) => {
     if (!e.isTrusted) return;
-    const sel = selectedSession();
-    if (!sel || !hooks.focusRecord(sel.id)) {
-      say('Selected terminal is not available.', true);
-    }
-  });
-  goal.addEventListener('input', () => {
-    if (goal.value.length > GOAL_MAX) goal.value = goal.value.slice(0, GOAL_MAX);
-    render();
-  });
-  copyBtn.addEventListener('click', (e) => {
-    if (!e.isTrusted) return;
-    const sel = selectedSession();
-    if (!state?.enabled || !sel || !sel.canPropose || !goal.value.trim()) return;
-    void api.copySelection(makeAgentHandoff({
-      cliPath: state.cliPath,
-      connectionFile: state.connectionFile,
-      sessionId: sel.id,
-      goal: goal.value,
-    })).then(() => say('Harness instructions copied.'))
-      .catch(() => say('Copy failed.', true));
+    download.disabled = true;
+    try {
+      const result = await api.agentDownloadSkill();
+      if (result.saved && !hooks.isLocked()) say('Saved the harbor-terminal skill folder.');
+    } catch (err) {
+      if (!hooks.isLocked()) say(`Skill download failed: ${err.message}`, true);
+    } finally { download.disabled = false; }
   });
   pendingEl.addEventListener('click', (e) => {
     const pick = e.target.closest?.('.agent-select');
     if (pick && e.isTrusted) {
       // Explicit user selection of the pinned target — never implicit.
+      if (!hooks.focusRecord(pick.dataset.sid)) {
+        say('The pinned terminal is not available.', true);
+        return;
+      }
       selectedId = pick.dataset.sid;
-      target.value = selectedId;
+      say('Check the pinned terminal is at an idle shell prompt before approving.');
       render();
       return;
     }
@@ -252,7 +184,7 @@ export function initAgentDock({ $, api, hooks }) {
       // user has explicitly selected — a proposal for another tab can
       // never be implicitly approved.
       if (p.session.id !== selectedId) {
-        say('Select this proposal’s pinned target first.', true);
+        say('Show this proposal’s pinned terminal first.', true);
         return;
       }
       const rec = hooks.findRecord(p.session.id);
@@ -281,28 +213,24 @@ export function initAgentDock({ $, api, hooks }) {
       void reload();
     });
   });
-  historyAll.addEventListener('change', render);
-
   api.onAgentChanged(() => { void reload(); });
   void reload();
 
   return {
     reload,
     render,
-    // Lock teardown: wipe goal/pending/history DOM and in-memory state —
+    // Lock teardown: wipe pending/history DOM and in-memory state —
     // the disk audit is untouched, and any in-flight reload is dropped.
     reset() {
       gen += 1;
       state = null;
       selectedId = null;
       lastMsg = '';
-      goal.value = '';
       pendingEl.innerHTML = '';
       historyEl.innerHTML = '';
       msgEl.textContent = '';
-      toggle.textContent = 'Enable local CLI';
-      cliPathEl.value = '';
-      connEl.value = '';
+      toggle.textContent = 'Local CLI: Off';
+      toggle.setAttribute('aria-checked', 'false');
       errorEl.hidden = true;
     },
   };

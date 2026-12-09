@@ -431,3 +431,149 @@ test('CLI: stale/invalid descriptor never reaches a bridge', { skip: process.pla
   await fsp.writeFile(bogus, JSON.stringify({ v: 1, endpoint: '/tmp/nope.sock', token: 'abcdefghijklmnop' }));
   await assert.rejects(execFileP(process.execPath, [CLI, '--connection', bogus, 'list']));
 });
+
+// ---------- discovery registry + auto-discovery CLI ----------
+
+test('bridge publishes and removes its discovery registration', async (t) => {
+  const dir = await mkTmp();
+  await fsp.mkdir(path.join(dir, 'home'), { recursive: true, mode: 0o700 });
+  const registry = path.join(dir, 'home', '.harbor-terminal', 'agent-v1');
+  const bridge = await startAgentBridge({
+    tmpDir: dir,
+    discoveryDir: registry,
+    onRequest: () => ({ ok: true, sessions: [] }),
+  });
+  t.after(() => bridge.stop().catch(() => {}));
+  assert.equal(typeof bridge.discoveryFile, 'string');
+  const regs = await fsp.readdir(registry);
+  assert.deepEqual(regs, [path.basename(bridge.discoveryFile)]);
+  const reg = JSON.parse(await fsp.readFile(bridge.discoveryFile, 'utf8'));
+  assert.deepEqual(reg, { v: 1, connectionFile: bridge.connectionFile });
+  const st = await fsp.stat(bridge.discoveryFile);
+  if (process.platform !== 'win32') {
+    assert.equal(st.mode & 0o777, 0o600, 'registration is owner-only');
+  }
+  await bridge.stop();
+  assert.equal(fs.existsSync(bridge.discoveryFile), false, 'registration removed on stop');
+  assert.equal(fs.existsSync(bridge.connectionFile), false);
+});
+
+test('bridge fails closed on a non-private discovery directory', { skip: process.platform === 'win32' }, async (t) => {
+  const dir = await mkTmp();
+  const registry = path.join(dir, 'agent-v1');
+  await fsp.mkdir(registry);
+  await fsp.chmod(registry, 0o777); // group/other access → refuse
+  await assert.rejects(startAgentBridge({
+    tmpDir: dir, discoveryDir: registry,
+    onRequest: () => ({ ok: true, sessions: [] }),
+  }), /private|owned/);
+  assert.deepEqual(await fsp.readdir(registry), [], 'nothing published');
+});
+
+test('CLI auto-discovery: one responding bridge, no --connection needed', async (t) => {
+  const dir = await mkTmp();
+  const home = path.join(dir, 'home');
+  await fsp.mkdir(home, { recursive: true, mode: 0o700 });
+  const registry = path.join(home, '.harbor-terminal', 'agent-v1');
+  const { ctl, map } = harness();
+  map.set(sid(1), liveEntry());
+  ready(ctl, [sid(1)]);
+  const bridge = await startAgentBridge({
+    tmpDir: dir, discoveryDir: registry,
+    onRequest: (req) => ctl.handle(req),
+  });
+  t.after(() => bridge.stop().catch(() => {}));
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  const { stdout } = await execFileP(process.execPath, [CLI, 'list'], { env });
+  const list = JSON.parse(stdout);
+  assert.equal(list.ok, true);
+  assert.deepEqual(list.sessions.map((s) => s.id), [sid(1)]);
+  const { stdout: propOut } = await execFileP(process.execPath,
+    [CLI, 'propose', sid(1), '--command', 'echo disc'], { env });
+  const prop = JSON.parse(propOut);
+  assert.equal(prop.ok, true);
+  assert.equal(prop.sessionId, sid(1));
+  const { stdout: stOut } = await execFileP(process.execPath,
+    [CLI, 'status', prop.id], { env });
+  assert.equal(JSON.parse(stOut).status, 'pending');
+  ctl.destroy();
+});
+
+test('CLI auto-discovery fails closed on zero or multiple bridges', async (t) => {
+  const dir = await mkTmp();
+  const home = path.join(dir, 'home');
+  await fsp.mkdir(home, { recursive: true, mode: 0o700 });
+  const registry = path.join(home, '.harbor-terminal', 'agent-v1');
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  // Nothing registered yet.
+  await assert.rejects(execFileP(process.execPath, [CLI, 'list'], { env }),
+    (err) => { assert.match(String(err.stderr), /no running Harbor agent bridge/); return true; });
+  // A stale registration pointing at a dead descriptor is skipped.
+  await fsp.mkdir(registry, { recursive: true, mode: 0o700 });
+  await fsp.writeFile(path.join(registry, 'deadbeefdeadbeef.json'),
+    JSON.stringify({ v: 1, connectionFile: path.join(dir, 'gone', 'connection.json') }),
+    { mode: 0o600 });
+  await fsp.writeFile(path.join(registry, 'not-a-reg.json'), '{"v":9}', { mode: 0o600 });
+  await assert.rejects(execFileP(process.execPath, [CLI, 'list'], { env }),
+    (err) => { assert.match(String(err.stderr), /no running Harbor agent bridge/); return true; });
+  // One live bridge answers even with stale neighbors.
+  const one = await startAgentBridge({
+    tmpDir: dir, discoveryDir: registry,
+    onRequest: () => ({ ok: true, sessions: [{ id: 'a' }] }),
+  });
+  t.after(() => one.stop().catch(() => {}));
+  const { stdout } = await execFileP(process.execPath, [CLI, 'list'], { env });
+  assert.equal(JSON.parse(stdout).ok, true);
+  // Two live bridges: refuse to pick one.
+  const two = await startAgentBridge({
+    tmpDir: dir, discoveryDir: registry,
+    onRequest: () => ({ ok: true, sessions: [] }),
+  });
+  t.after(() => two.stop().catch(() => {}));
+  await assert.rejects(execFileP(process.execPath, [CLI, 'list'], { env }),
+    (err) => { assert.match(String(err.stderr), /2 Harbor agent bridges are running/); return true; });
+});
+
+test('auto-discovery rejects unsafe registry and forged descriptor paths', { skip: process.platform === 'win32' }, async () => {
+  const { discoverResponding } = require('../harbor-agent.cjs');
+  const dir = await mkTmp();
+  const appRoot = path.join(dir, '.harbor-terminal');
+  const registry = path.join(appRoot, 'agent-v1');
+  await fsp.mkdir(registry, { recursive: true, mode: 0o700 });
+
+  // A registration naming a descriptor outside the bridge-private
+  // `harbor-ag-XXXXXX/connection.json` shape is ignored, not followed.
+  const foreign = path.join(dir, 'foreign.json');
+  await fsp.writeFile(foreign, JSON.stringify({ v: 1, endpoint: '/tmp/x.sock', token: 'aaaaaaaaaaaaaaaa' }));
+  await fsp.writeFile(path.join(registry, 'cafebabecafebabe.json'),
+    JSON.stringify({ v: 1, connectionFile: foreign }));
+  assert.deepEqual(await discoverResponding(registry), []);
+
+  // A symlinked registry dir is refused outright (fail closed).
+  const linkApp = path.join(dir, 'linked');
+  await fsp.symlink(registry, linkApp);
+  await assert.rejects(discoverResponding(linkApp), /private|directory/);
+
+  // World-accessible registry dir is refused.
+  await fsp.chmod(registry, 0o777);
+  await assert.rejects(discoverResponding(registry), /private|owned/);
+  await fsp.chmod(registry, 0o700);
+
+  // A registry that overflows the bounded scan fails closed.
+  for (let i = 0; i < 65; i += 1) {
+    await fsp.writeFile(path.join(registry, `f${i.toString(16).padStart(15, '0')}.json`), '{}');
+  }
+  await assert.rejects(discoverResponding(registry), /exceeds/);
+});
+
+test('readBoundedFile never blocks on a FIFO', { skip: process.platform === 'win32' }, async () => {
+  const { readBoundedFile } = require('../harbor-agent.cjs');
+  const dir = await mkTmp();
+  const fifo = path.join(dir, 'fifo.json');
+  require('node:child_process').execFileSync('mkfifo', [fifo]);
+  // O_RDONLY on a FIFO would block forever without O_NONBLOCK; assert the
+  // rejection arrives quickly instead.
+  const started = Date.now();
+  await assert.rejects(readBoundedFile(fifo, 4096));
+  assert.ok(Date.now() - started < 2000, 'FIFO open must not block');
+});

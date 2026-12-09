@@ -10,7 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const execFileP = promisify(execFile);
 
-export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
+export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, agentEnv = process.env }) {
   const byId = (id) => `document.getElementById(${JSON.stringify(id)})`;
 
   async function point(selector) {
@@ -58,26 +58,66 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
   const width = (sel) => evaluate(`document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect().width`);
   const height = (sel) => evaluate(`document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect().height`);
 
-  // ---- three edge resizes ----
+  // ---- stacked left dock + edge resizes ----
+  // One left column holds the upper (Explorer/Filer) and lower
+  // (Session/Outline/Agent) groups; the right column is gone.
+  assert.equal(await evaluate(`Boolean(document.getElementById('dock-right'))`), false,
+    'right dock column removed');
+  assert.equal(await evaluate(`Boolean(document.getElementById('resize-right'))`), false,
+    'right dock grip removed');
+  // The default window is compact; widen the viewport so a 40px drag is
+  // comfortably inside the left dock's width cap (window/2 - 112).
+  await cdp('Emulation.setDeviceMetricsOverride', { width: 1100, height: 800, deviceScaleFactor: 1, mobile: false });
+  await waitFor('wide viewport', () => evaluate('innerWidth === 1100'));
+  const [upperR, lowerR, leftR] = await evaluate(`(() => {
+    const r = (s) => { const b = document.getElementById(s).getBoundingClientRect();
+      return { left: b.left, right: b.right, top: b.top, bottom: b.bottom,
+        width: b.width, height: b.height }; };
+    return [r('dock-left-upper'), r('dock-left-lower'), r('dock-left')];
+  })()`);
+  assert.ok(upperR.height > 0 && lowerR.height > 0, 'both stacked groups visible');
+  assert.ok(upperR.bottom <= lowerR.top + 1, 'upper group sits above the lower group');
+  assert.ok(Math.abs(upperR.left - leftR.left) < 2 && Math.abs(lowerR.left - leftR.left) < 2,
+    'both groups align on the left edge');
+  assert.ok(Math.abs(upperR.left - lowerR.left) < 2, 'groups share the same x position');
   const lw0 = await width('#dock-left');
   await drag('#resize-left', 40, 0);
   await waitFor('left dock grew', async () => (await width('#dock-left')) > lw0 + 20);
-  const rw0 = await width('#dock-right');
-  await drag('#resize-right', -40, 0); // dragging left grows the right dock
-  await waitFor('right dock grew', async () => (await width('#dock-right')) > rw0 + 20);
+  // The split grip separates the two stacked groups: dragging up grows
+  // the lower group, and the override lands in `--dock-lower-px`.
+  const lh0 = await height('#dock-left-lower');
+  await drag('#resize-left-split', 0, -40);
+  await waitFor('lower group grew', async () => (await height('#dock-left-lower')) > lh0 + 20);
+  const uh0 = await height('#dock-left-upper');
+  assert.ok(uh0 > 0, 'upper group stays usable after the split drag');
   const bh0 = await height('#dock-bottom');
   await drag('#resize-bottom', 0, -40); // dragging up grows the bottom dock
   await waitFor('bottom dock grew', async () => (await height('#dock-bottom')) > bh0 + 20);
   const stored = await evaluate(`JSON.parse(localStorage.getItem('harbor.dock-sizes.v1'))`);
-  assert.ok(stored.left > 0 && stored.right > 0 && stored.bottom > 0, 'dock sizes persisted');
+  assert.ok(stored.left > 0 && stored.lower > 0 && stored.bottom > 0, 'dock sizes persisted');
+  assert.equal('right' in stored, false, 'no legacy right width is persisted');
   // Keyboard Enter resets the focused separator.
   await evaluate(`${byId('resize-left')}.focus()`);
   await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter' });
   await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
   await waitFor('left dock reset', () => evaluate(
     `!document.getElementById('workbench-stack').style.getPropertyValue('--dock-left-px')`));
+  await evaluate(`${byId('resize-left-split')}.focus()`);
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter' });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
+  await waitFor('lower split reset', () => evaluate(
+    `!document.getElementById('workbench-stack').style.getPropertyValue('--dock-lower-px')`));
+  await evaluate(`${byId('resize-bottom')}.focus()`);
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter' });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
+  await waitFor('bottom dock reset', () => evaluate(
+    `!document.getElementById('workbench-stack').style.getPropertyValue('--dock-bottom-px')`));
+  assert.equal(await evaluate(
+    `document.getElementById('workbench-stack').style.getPropertyValue('--dock-left-split-px')`),
+    '', 'the override lives on --dock-lower-px only');
   // Center must remain usable throughout.
   assert.ok((await width('#center')) > 200, 'center stays wide enough');
+  await cdp('Emulation.clearDeviceMetricsOverride');
 
   // ---- two local sessions + split, font zoom ----
   const openLocal = async () => {
@@ -182,6 +222,19 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
       `${outlineText}.includes('echo __outline_two__')`));
     assert.equal(await evaluate(`${outlineText}.includes('echo __outline_one__')`), false,
       'first terminal command is isolated from the second outline');
+    // Long scrollback must not displace the recorded commands: flood the
+    // selected second PTY well past the recorder's retained window, then the
+    // earlier command must still be listed (and marked non-jumping once the
+    // underlying rows scrolled away).
+    const trimCommand = process.platform === 'win32'
+      ? `1..1150 | ForEach-Object { 'line' }; Write-Output '__harbor_trim_end__'`
+      : `i=0; while [ "$i" -lt 1150 ]; do printf 'line\\n'; i=$((i+1)); done; printf '__harbor_trim_end__\\n'`;
+    const secondId = await evaluate(`document.querySelector('#terminal-area .pane.active').dataset.sessionId`);
+    await evaluate(`window.harbor.write(${JSON.stringify(secondId)}, ${JSON.stringify(trimCommand + '\r')})`);
+    await waitFor('trim flood finished', () => evaluate(
+      `[...document.querySelectorAll(${JSON.stringify(`.pane[data-session-id="${secondId}"] .xterm-rows > div`)})].map(r => r.textContent).join(' ').includes('__harbor_trim_end__')`));
+    await waitFor('old command still outlined after scroll', () => evaluate(
+      `[...document.querySelectorAll('#outline-body .outline-nojump')].some(li => li.textContent === 'echo __outline_two__')`));
   } catch (err) {
     const diag = await evaluate(`JSON.stringify({
       outline: document.getElementById('outline-body').textContent,
@@ -303,7 +356,7 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
   assert.equal(await evaluate(`${firstTabRows}.includes('sched_no__')`), false,
     'canceled scheduled send typed its command on the pinned tab');
 
-  // ---- Agent dock: CLI propose → trusted approve → audit ----
+  // ---- Agent dock: CLI auto-discovery propose → Show terminal → approve ----
   // The second center tab is still focused; proposals for the first tab
   // must write only there. The marker is built at runtime from split
   // parts so only a real PTY write can emit the exact output line.
@@ -313,13 +366,17 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
   await evaluate(`${byId('dock-tab-agent')}.click()`);
   await waitFor('agent dock visible', () => evaluate(
     `!document.getElementById('agent-box').hidden`));
+  assert.equal(await evaluate(`document.getElementById('agent-toggle').getAttribute('aria-checked')`),
+    'false', 'agent bridge starts disabled');
   await trustedClick('#agent-toggle');
   await waitFor('agent bridge enabled', () => evaluate(
-    `Boolean(document.getElementById('agent-connection-file').value)`), 15000);
-  const connFile = await evaluate(`document.getElementById('agent-connection-file').value`);
-  const cliPath = await evaluate(`document.getElementById('agent-cli-path').value`);
+    `document.getElementById('agent-toggle').getAttribute('aria-checked') === 'true'`), 15000);
+  const agentState = await evaluate(`window.harbor.agentState()`);
+  const { cliPath, connectionFile: connFile } = agentState;
   assert.ok(connFile && cliPath, 'agent state exposes cliPath + connection file');
-  const agentCli = (...args) => execFileP(process.execPath, [cliPath, '--connection', connFile, ...args])
+  // Auto-discovery: no --connection — the isolated HOME registry finds
+  // exactly this one bridge.
+  const agentCli = (...args) => execFileP(process.execPath, [cliPath, ...args], { env: agentEnv })
     .then(({ stdout }) => JSON.parse(stdout));
   const listRes = await agentCli('list');
   assert.equal(listRes.ok, true);
@@ -327,15 +384,11 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
   const listIds = new Set(listRes.sessions.map((s) => s.id));
   assert.equal(listIds.size, listRes.sessions.length, 'session ids are distinct');
   assert.ok(listRes.sessions.some((s) => s.canPropose), 'at least one session can receive proposals');
-  assert.equal(await evaluate(`${byId('agent-target')}.value`), '', 'no implicit target');
-  // Pick the non-focused center terminal explicitly.
-  await evaluate(`(() => {
-    const sel = document.getElementById('agent-target');
-    sel.value = document.querySelector('#terminal-area .pane.split-secondary').dataset.sessionId;
-    sel.dispatchEvent(new Event('change'));
-  })()`);
-  const chosenId = await evaluate(`document.getElementById('agent-target').value`);
-  assert.ok(listIds.has(chosenId), 'dock target is a CLI-listed session');
+  // Propose to the split-secondary (non-active) pane — the pinned
+  // session, never whatever happens to be focused later.
+  const chosenId = await evaluate(
+    `document.querySelector('#terminal-area .pane.split-secondary')?.dataset.sessionId`);
+  assert.ok(chosenId && listIds.has(chosenId), 'split pane is a CLI-listed session');
   const prop = await agentCli('propose', chosenId, '--command', agentCmd);
   assert.equal(prop.ok, true);
   assert.equal(prop.status, 'pending');
@@ -343,20 +396,34 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
     `Boolean(document.querySelector('#agent-pending .agent-cmd'))`), 15000);
   assert.equal(await evaluate(`document.querySelector('#agent-pending .agent-cmd').textContent`),
     agentCmd, 'pending card shows the exact command verbatim');
+  // Approve stays disabled until the user shows the pinned terminal.
+  assert.equal(await evaluate(`document.querySelector('#agent-pending .agent-approve').disabled`),
+    true, 'approve is disabled before Show terminal');
   assert.equal(await evaluate(
     `[...document.querySelectorAll('.xterm-rows > div')]
       .some(row => row.textContent.trim() === 'agent_ok')`),
     false, 'a proposed command never types before approval');
+  await trustedClick('#agent-pending .agent-select');
+  await waitFor('pinned terminal focused by Show terminal', () => evaluate(
+    `document.querySelector('#terminal-area .pane.active')?.dataset.sessionId === ${JSON.stringify(chosenId)}`));
+  await waitFor('approve enabled after Show terminal', () => evaluate(
+    `!document.querySelector('#agent-pending .agent-approve').disabled`));
+  // Deliberately refocus the other tab before approving — the write must
+  // still land on the pinned session only.
+  const otherTab = `document.querySelector('#tabs .tab-item:not([data-sid=${JSON.stringify(chosenId)}]) .tab')`;
+  await evaluate(`${otherTab}?.click()`);
+  await waitFor('other tab refocused', () => evaluate(
+    `document.querySelector('#terminal-area .pane.active')?.dataset.sessionId !== ${JSON.stringify(chosenId)}`));
   await trustedClick('#agent-pending .agent-approve');
   await waitFor('approved proposal leaves the pending list', () => evaluate(
     `!document.querySelector('#agent-pending .agent-cmd')`), 15000);
   const agentRowText = (scope) => `[...document.querySelectorAll(${JSON.stringify(scope)})]
       .map(row => row.textContent.trim()).includes('agent_ok')`;
-  await waitFor('agent marker only on the pinned session', () => evaluate(
-    `[...document.querySelectorAll('#terminal-area .pane:not(.active) .xterm-rows > div')]
-      .some(row => row.textContent.trim() === 'agent_ok')`), 20000);
-  assert.equal(await evaluate(agentRowText('#terminal-area .pane.active .xterm-rows > div')), false,
-    'approved line must not land on the tab focused after proposing');
+  await waitFor('agent marker on the pinned session', () => evaluate(agentRowText(
+    `.pane[data-session-id=${JSON.stringify(chosenId)}] .xterm-rows > div`)), 20000);
+  assert.equal(await evaluate(agentRowText(
+    `#terminal-area .pane:not([data-session-id=${JSON.stringify(chosenId)}]) .xterm-rows > div`)), false,
+    'approved line must not land on the other center pane');
   assert.equal(await evaluate(agentRowText('#bottom-area .xterm-rows > div')), false,
     'approved line must not land on the bottom shell');
   const st = await agentCli('status', prop.id);
@@ -370,6 +437,9 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
   assert.equal(prop2.ok, true);
   await waitFor('second pending proposal card', () => evaluate(
     `Boolean(document.querySelector('#agent-pending .agent-cmd'))`), 15000);
+  await trustedClick('#agent-pending .agent-select');
+  await waitFor('second pinned terminal shown', () => evaluate(
+    `!document.querySelector('#agent-pending .agent-approve').disabled`));
   await trustedClick('#agent-pending .agent-reject');
   await waitFor('rejected proposal leaves the pending list', () => evaluate(
     `!document.querySelector('#agent-pending .agent-cmd')`), 15000);
@@ -380,13 +450,18 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
     `[...document.querySelectorAll('.xterm-rows > div')]
       .some(row => row.textContent.trim() === '__harbor_agent_no__')`),
     false, 'rejected proposal must never type');
-  // Disabling stops the bridge: the old descriptor can no longer be used.
+  // Disabling stops the bridge: auto-discovery and the stale explicit
+  // descriptor both fail closed; the audit view stays.
   await trustedClick('#agent-toggle');
   await waitFor('agent bridge disabled', () => evaluate(
-    `!document.getElementById('agent-connection-file').value`), 15000);
-  const dead = await execFileP(process.execPath, [cliPath, '--connection', connFile, 'list'])
+    `document.getElementById('agent-toggle').getAttribute('aria-checked') === 'false'`), 15000);
+  const deadAuto = await execFileP(process.execPath, [cliPath, 'list'], { env: agentEnv })
     .then(() => null, (err) => err);
-  assert.ok(dead, 'stale descriptor must fail after disable');
+  assert.ok(deadAuto, 'auto-discovery must fail after disable');
+  const deadExplicit = await execFileP(process.execPath,
+    [cliPath, '--connection', connFile, 'list'], { env: agentEnv })
+    .then(() => null, (err) => err);
+  assert.ok(deadExplicit, 'stale descriptor must fail after disable');
   assert.ok(await evaluate(
     `[...document.querySelectorAll('#agent-history *')].some(el => el.textContent.includes('sent'))`),
     'audit history stays visible after disabling');
@@ -463,11 +538,12 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture }) {
     await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter' });
     await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
   };
-  for (const id of ['resize-left', 'resize-right', 'resize-bottom']) {
+  for (const [id, prop] of [['resize-left', '--dock-left-px'],
+      ['resize-left-split', '--dock-lower-px'], ['resize-bottom', '--dock-bottom-px']]) {
     await evaluate(`${byId(id)}.focus()`);
     await pressEnter();
     await waitFor(`${id} reset`, () => evaluate(
-      `!document.getElementById('workbench-stack').style.getPropertyValue('--dock-${id.slice(7)}-px')`));
+      `!document.getElementById('workbench-stack').style.getPropertyValue('${prop}')`));
   }
   assert.equal(await evaluate(`localStorage.getItem('harbor.dock-sizes.v1')`), '{}',
     'all dock size overrides cleared');
@@ -527,11 +603,11 @@ async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
                 out.push(selector + ' text is too small or clipped');
               }
             }
-            for (const [tab, selector, container] of [
-              ['dock-tab-explorer', '#explorer-list li.quiet', '#explorer-list'],
-              ['dock-tab-filer', '#filer-body .quiet', '#filer-body'],
-              ['dock-tab-session', '#session-list li.quiet', '#session-list'],
-              ['dock-tab-outline', '#outline-body .quiet, #outline-body li', '#outline-body'],
+            for (const [tab, selector, container, action] of [
+              ['dock-tab-explorer', '#explorer-list li.quiet', '#explorer-list', '#explorer-gear'],
+              ['dock-tab-filer', '#filer-body .quiet', '#filer-body', '#filer-mode-remote'],
+              ['dock-tab-session', '#session-list li.quiet', '#session-list', '#btn-new-session-dock'],
+              ['dock-tab-outline', '#outline-body .quiet, #outline-body li', '#outline-body', '#btn-bookmark'],
             ]) {
               document.getElementById(tab).click();
               const node = el(selector);
@@ -546,8 +622,23 @@ async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
               // size and vertical clipping, not full-width visibility.
               if (parseFloat(getComputedStyle(node).fontSize) < 13 || text.height <= 0 ||
                   text.top < edge.top - 1 || text.bottom > edge.bottom + 1) {
-                out.push(selector + ' text is too small or clipped');
+                out.push(selector + ' text is too small or clipped' +
+                  ' (fs=' + getComputedStyle(node).fontSize +
+                  ' text=' + Math.round(text.top) + '-' + Math.round(text.bottom) +
+                  ' edge=' + Math.round(edge.top) + '-' + Math.round(edge.bottom) + ')');
               }
+              // Pane heads are hidden in compact viewports; the section
+              // actions live beside their filter inputs and must stay usable.
+              const menu = el('#filer-menu');
+              if (action === '#filer-mode-remote' && menu) menu.open = true;
+              const btn = el(action);
+              if (btn) {
+                const b = btn.getBoundingClientRect();
+                if (!btn.contains(document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2))) {
+                  out.push(action + ' is not hit-testable while ' + tab + ' is active');
+                }
+              } else out.push(action + ' is missing');
+              if (action === '#filer-mode-remote' && menu) menu.open = false;
             }
             const lock = rect('#st-lock');
             if (!el('#st-lock').contains(document.elementFromPoint(lock.x + lock.width / 2, lock.y + lock.height / 2))) {
@@ -560,7 +651,15 @@ async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
           return issues.length === 0;
         }, 5000);
       } catch (err) {
-        throw new Error(err.message + ': ' + (issues ?? []).join('; '));
+        const layout = await evaluate(`(() => {
+          const h = (s) => { const n = document.querySelector(s);
+            return n ? Math.round(n.getBoundingClientRect().height) : -1; };
+          return JSON.stringify({ body: document.body.className, ih: innerHeight,
+            dockLeft: h('#dock-left'), upper: h('#dock-left-upper'), lower: h('#dock-left-lower'),
+            bottom: h('#dock-bottom'), transfer: h('#transfer-dock'), transferHidden: document.getElementById('transfer-dock').hidden,
+            quickbar: h('#quickbar'), footer: h('.status-strip'), menubar: h('.menubar') });
+        })()`);
+        throw new Error(err.message + ': ' + (issues ?? []).join('; ') + ' | layout ' + layout);
       }
       await capture(`readable-workbench-${width}x${height}`);
     }

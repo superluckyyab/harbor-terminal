@@ -20,10 +20,69 @@ const DEADLINE_MS = 3000; // absolute per-connection deadline, not idle
 
 const utf8Fatal = () => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
+// Optional app-private discovery registry: each enabled bridge publishes
+// one unpredictable registration naming only its own private descriptor
+// (never the token). The CLI scans just this directory — it never probes
+// the user home or general temp space for endpoints.
+function defaultAgentDiscoveryDir() {
+  return path.join(os.homedir(), '.harbor-terminal', 'agent-v1');
+}
+
+// The app dir (~/.harbor-terminal) and the registry dir must each be a
+// real, non-symlink directory; on POSIX owned by this user with no
+// group/other access. The home itself is never probed.
+function checkPrivateDir(st, p) {
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`agent discovery path is not a private directory: ${p}`);
+  }
+  if (process.platform !== 'win32') {
+    if (st.uid !== process.getuid() || (st.mode & 0o077) !== 0) {
+      throw new Error(`agent discovery path must be owned and private: ${p}`);
+    }
+  }
+}
+
+// Validate the app parent and the registry dir on write; each level is
+// created non-recursively at 0700 only when missing (EEXIST re-validated).
+async function ensureDiscoveryDir(dir) {
+  for (const p of [path.dirname(dir), dir]) {
+    let st = await fsp.lstat(p).catch(() => null);
+    if (!st) {
+      await fsp.mkdir(p, { mode: 0o700 }).catch((err) => {
+        if (err?.code !== 'EEXIST') throw err;
+      });
+      st = await fsp.lstat(p);
+    }
+    checkPrivateDir(st, p);
+  }
+}
+
+// One exclusive 0600 registration written on an opened regular-file FD —
+// the payload names the bridge's private descriptor only, never the token.
+async function publishDiscovery(dir, connectionFile) {
+  await ensureDiscoveryDir(dir);
+  const regFile = path.join(dir, `${crypto.randomBytes(8).toString('hex')}.json`);
+  const fh = await fsp.open(regFile,
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL
+      | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0),
+    0o600);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) throw new Error('agent registration is not a regular file');
+    await fh.writeFile(`${JSON.stringify({ v: 1, connectionFile })}\n`);
+  } catch (err) {
+    try { await fh.close(); } catch { /* noop */ }
+    try { await fsp.unlink(regFile); } catch { /* noop */ }
+    throw err;
+  }
+  await fh.close();
+  return regFile;
+}
+
 // Start the bridge. `onRequest(validatedReq)` returns the reply object.
 // Resolves { endpoint, connectionFile, dir, stop, stopSync } after the
 // connection descriptor has been published (exclusive create, mode 0600).
-async function startAgentBridge({ onRequest, tmpDir = os.tmpdir() }) {
+async function startAgentBridge({ onRequest, tmpDir = os.tmpdir(), discoveryDir = null }) {
   const dir = await fsp.mkdtemp(path.join(tmpDir, 'harbor-ag-'));
   try { await fsp.chmod(dir, 0o700); } catch { /* Windows ACLs handle it */ }
   const endpoint = process.platform === 'win32'
@@ -91,9 +150,12 @@ async function startAgentBridge({ onRequest, tmpDir = os.tmpdir() }) {
   });
   server.on('error', () => {});
 
+  let discoveryFile = null;
   const removeFiles = () => {
-    // Remove only our own files — connection.json first so no client can
-    // resolve a live socket from a stale descriptor, then socket + dir.
+    // Remove only our own files — the registration first so no client can
+    // resolve a live bridge from a stale entry, then the descriptor so no
+    // stale endpoint survives, then socket + dir.
+    if (discoveryFile) { try { fs.unlinkSync(discoveryFile); } catch { /* gone */ } }
     try { fs.unlinkSync(connectionFile); } catch { /* already gone */ }
     if (process.platform !== 'win32') { try { fs.unlinkSync(endpoint); } catch { /* noop */ } }
     try { fs.rmdirSync(dir); } catch { /* leftover foreign content stays */ }
@@ -109,6 +171,11 @@ async function startAgentBridge({ onRequest, tmpDir = os.tmpdir() }) {
     await fsp.writeFile(connectionFile,
       `${JSON.stringify({ v: 1, endpoint, token })}\n`,
       { flag: 'wx', mode: 0o600 });
+    // Optional discovery registry — a registration failure fails closed:
+    // a bridge that cannot be announced correctly does not stay up.
+    if (discoveryDir) {
+      discoveryFile = await publishDiscovery(discoveryDir, connectionFile);
+    }
   } catch (err) {
     try { server.close(); } catch { /* noop */ }
     removeFiles(); // only the known descriptor/socket/owned empty dir
@@ -129,7 +196,7 @@ async function startAgentBridge({ onRequest, tmpDir = os.tmpdir() }) {
   };
   // Synchronous variant for quit/exit paths where a promise can't settle.
   const stopSync = () => { if (!stopped) { halt(); removeFiles(); } };
-  return { endpoint, connectionFile, dir, stop, stopSync };
+  return { endpoint, connectionFile, dir, discoveryFile, stop, stopSync };
 }
 
-module.exports = { startAgentBridge, MAX_CLIENTS, MAX_REQUEST, MAX_REPLY, DEADLINE_MS };
+module.exports = { startAgentBridge, defaultAgentDiscoveryDir, MAX_CLIENTS, MAX_REQUEST, MAX_REPLY, DEADLINE_MS };

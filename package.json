@@ -32,7 +32,8 @@
     "productName": "Harbor Terminal",
     "npmRebuild": false,
     "extraResources": [
-      { "from": "harbor-agent.cjs", "to": "harbor-agent.cjs" }
+      { "from": "harbor-agent.cjs", "to": "harbor-agent.cjs" },
+      { "from": ".devin/skills/harbor-terminal/SKILL.md", "to": "harbor-agent-skill.md" }
     ],
     "asarUnpack": [
       "node_modules/@lydell/node-pty/**/*",

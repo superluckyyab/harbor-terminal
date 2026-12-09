@@ -82,7 +82,7 @@ test('wrapped continuation joins without a break', () => {
   o.dispose();
 });
 
-test('overflow keeps 100, stale markers prune their entry', () => {
+test('overflow keeps 100; disposed markers keep their entry (no jump)', () => {
   const f = fakeTerm();
   const o = attachShellOutline(f.term, () => {});
   for (let i = 0; i < 105; i++) {
@@ -92,8 +92,9 @@ test('overflow keeps 100, stale markers prune their entry', () => {
   assert.equal(o.entries.length, 100);
   assert.equal(o.entries[0].label, 'c5');
   const victim = o.entries[3];
-  victim.marker.dispose();
-  assert.equal(o.entries.includes(victim), false);
+  victim.marker.dispose(); // scrollback trim: entry stays, jump target dies
+  assert.equal(o.entries.includes(victim), true);
+  assert.equal(victim.marker.isDisposed, true);
   o.dispose();
 });
 
@@ -142,4 +143,20 @@ test('alternate buffer is ignored, entries cleaned on dispose', () => {
   assert.equal(o.entries.length, 1);
   o.dispose();
   assert.equal(o.entries.length, 0);
+});
+
+test('entries survive marker disposal; oldest are still capped at 100', async () => {
+  const f = fakeTerm();
+  const o = attachShellOutline(f.term, () => {});
+  feedCommand(f, '$ ', 'echo kept');
+  assert.equal(o.entries.length, 1);
+  o.entries[0].marker.dispose(); // scrollback trimmed
+  assert.equal(o.entries.length, 1);
+  assert.equal(o.entries[0].label, 'echo kept');
+  assert.equal(o.entries[0].marker.isDisposed, true);
+  for (let i = 0; i < 100; i += 1) {
+    feedCommand(f, '$ ', `cmd ${i}`);
+  }
+  assert.equal(o.entries.length, 100);
+  o.dispose();
 });

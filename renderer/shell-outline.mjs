@@ -85,10 +85,9 @@ export function attachShellOutline(term, onChange) {
     if (!label) { p.marker.dispose(); return true; }
     const entry = { marker: p.marker, label, kind: 'command' };
     entries.push(entry);
-    p.marker.onDispose(() => {
-      const i = entries.indexOf(entry);
-      if (i >= 0) { entries.splice(i, 1); schedule(); }
-    });
+    // Scrollback trimming may dispose the marker later; the command itself
+    // stays in the Outline — only its jump target is lost.
+    p.marker.onDispose(() => schedule());
     while (entries.length > MAX_ENTRIES) entries.shift().marker.dispose();
     schedule();
     return true;

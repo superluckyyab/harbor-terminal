@@ -73,13 +73,13 @@ body {
 /* ---------- docks ---------- */
 .workbench { flex: 1; display: flex; min-height: 0; }
 .workbench-stack { display: flex; flex: 1; flex-direction: column; min-height: 0;
-  --left-default: 170px; --right-default: 190px; --dock-min: 110px;
+  --left-default: 250px; --dock-min: 110px;
   --dock-max: max(var(--dock-min), calc(50% - 112px));
   --dock-bottom-min: 112px; --workbench-reserve: 124px; }
 .workbench-stack:has(#zmodem-auto:not([hidden])) { --workbench-reserve: 180px; }
 .dock { display: flex; flex-direction: column; background: var(--chrome); min-width: 0; }
-.dock-left { flex: 0 0 16.5%; border-right: 1px solid var(--sep-left); box-shadow: inset -1px 0 0 var(--sep-left2); min-width: 110px; }
-.dock-right { flex: 0 0 16.5%; border-left: 1px solid var(--sep-right); min-width: 110px; }
+.dock-left { border-right: 1px solid var(--sep-left); box-shadow: inset -1px 0 0 var(--sep-left2); }
+.dock-section { display: flex; flex: 1 1 0; min-height: 0; flex-direction: column; }
 .pane-box { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
 .pane-box[hidden] { display: none; }
 .dock-tabs {
@@ -89,7 +89,7 @@ body {
 .panel-tab {
   flex: 1; border: none; border-right: 1px solid var(--border); background: transparent;
   color: var(--muted); font: inherit; font-size: var(--ui-font-size); padding: 0 8px;
-  min-width: 52px;
+  min-width: 0;
   text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .panel-tab:last-child { border-right: none; }
@@ -114,6 +114,9 @@ body {
   background: var(--bg); border: 1px solid var(--border); color: var(--text);
 }
 .filter:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
+.dock-filter-row { flex: none; display: flex; align-items: center; margin: 4px 0; padding: 0 6px; gap: 2px; }
+.dock-filter-row .filter { flex: 1; margin: 0; min-width: 0; }
+.dock-filter-row .pt-btn { flex: none; }
 .dock-list { list-style: none; margin: 0; padding: 2px 4px; overflow-y: auto; flex: 1; }
 .dock-list li {
   display: flex; align-items: center; gap: 6px; padding: 2px 6px;
@@ -410,13 +413,20 @@ dialog.palette .filter { margin: 8px 10px 4px; width: calc(100% - 20px); box-siz
 }
 
 /* ---------- view toggles ---------- */
-body.hide-left .dock-left,
-body.hide-right .dock-right,
+body.hide-left #dock-left-upper,
+body.hide-right #dock-left-lower,
+body.hide-left #resize-left-split,
+body.hide-right #resize-left-split,
+body.hide-left.hide-right .dock-left,
 body.hide-bottom .dock-bottom { display: none; }
-body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
+body.focus-mode .dock-left { display: none; }
+body:not(.hide-left):not(.hide-right) #dock-left-lower {
+  flex: 0 0 clamp(min(76px, calc((100% - 5px) / 2)), var(--dock-lower-px, calc((100% - 5px) / 2)),
+    max(calc((100% - 5px) / 2), calc(100% - 81px)));
+}
 
 @media (max-width: 700px) {
-  .dock-left, .dock-right { min-width: 86px; flex-basis: 18%; }
+  .panel-tab { padding-inline: 4px; }
   .status-right .st:nth-child(-n+3) { display: none; }
 }
 
@@ -435,7 +445,7 @@ body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
 .linklike:hover, .linklike:focus-visible { color: var(--text); outline: 1px solid var(--border); }
 .pt-btn.seg.active { color: var(--accent-text); background: var(--accent); border-color: var(--accent); }
 .filer-remote-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; font-size: 11px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
-.filer-remote-actions { display: flex; gap: 4px; }
+.filer-remote-actions { display: flex; flex-wrap: wrap; gap: 4px; }
 .filer-entry { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .filer-dl { padding: 0 6px; font-size: var(--ui-font-size); }
 
@@ -448,7 +458,6 @@ body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
 
 /* Keep Remote Filer controls and file rows inside their pane when the
    Transfer dock reduces the workbench height. Use one scroll surface. */
-.dock-left:has(#filer-remote-bar:not([hidden])) > .pane-box:first-child { flex: 1 1 0; }
 #filer-box:has(#filer-remote-bar:not([hidden])) {
   flex: 2 1 0; overflow: auto; scrollbar-width: thin;
   scrollbar-color: var(--border) var(--chrome);
@@ -518,9 +527,8 @@ body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
 .menu-drop button { padding: 3px 12px; }
 .mb-tool { padding: 1px 4px; height: 22px; white-space: nowrap; }
 
-/* docks: measured 170/173 at 1024 (separators declared on .dock above) */
+/* Sidebar width and center reserve (section height is independent). */
 .dock-left { flex: 0 0 auto; flex-basis: clamp(var(--dock-min), var(--dock-left-px, var(--left-default)), var(--dock-max)); min-width: var(--dock-min); position: relative; }
-.dock-right { flex: 0 0 auto; flex-basis: clamp(var(--dock-min), var(--dock-right-px, var(--right-default)), var(--dock-max)); min-width: var(--dock-min); position: relative; }
 .pane-head { padding: 0 5px; }
 .pt-btn { padding: 0 5px; }
 
@@ -585,6 +593,10 @@ body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
   #explorer-filter, #session-filter, #filer-filter, #outline-filter { height: 20px; }
   .workbench .dock-list, .workbench .dock-list li { padding-block: 0; }
   .workbench .dock-body { padding: 0 6px; }
+  #dock-left .dock-tabs { height: 22px; flex-basis: 22px; }
+  #dock-left .pane-head { display: none; }
+  #dock-left .dock-filter-row { margin: 2px 0; }
+  #dock-left #explorer-filter, #dock-left #session-filter, #dock-left #outline-filter { height: 18px; }
 }
 
 /* caret-row tint, scoped to the xterm row containing the cursor */
@@ -593,7 +605,7 @@ body.focus-mode .dock-left, body.focus-mode .dock-right { display: none; }
 
 /* responsive narrow docks */
 @media (max-width: 700px) {
-  .workbench-stack { --dock-min: 96px; --left-default: 132px; --right-default: 170px; }
+  .workbench-stack { --dock-min: 96px; --left-default: 188px; }
   .menu-label, .mb-tool { padding-inline: 2px; }
   .menubar-tools { gap: 0; }
 }
@@ -1093,14 +1105,14 @@ body.lock-error > :not(script) { visibility: hidden; }
   background: transparent;
 }
 .grip-left { top: 0; bottom: 0; right: -3px; width: 6px; cursor: col-resize; }
-.grip-right { top: 0; bottom: 0; left: -3px; width: 6px; cursor: col-resize; }
+.grip-left-split { position: relative; flex: 0 0 5px; background: var(--border); cursor: row-resize; }
 .grip-bottom { left: 0; right: 0; top: -3px; height: 6px; cursor: row-resize; }
 .grip-left:hover, .grip-left.dragging { box-shadow: inset -1px 0 0 var(--ns-focus); }
-.grip-right:hover, .grip-right.dragging { box-shadow: inset 1px 0 0 var(--ns-focus); }
+.grip-left-split:hover, .grip-left-split.dragging { background: var(--ns-focus); }
 .grip-bottom:hover, .grip-bottom.dragging { box-shadow: inset 0 1px 0 var(--ns-focus); }
 .dock-grip:focus-visible { outline: 1px solid var(--ns-focus); outline-offset: -1px; }
 body.dock-dragging { cursor: col-resize; }
-body.dock-dragging:has(.grip-bottom.dragging) { cursor: row-resize; }
+body.dock-dragging:has(.grip-bottom.dragging, .grip-left-split.dragging) { cursor: row-resize; }
 
 /* Quick Commands manager — 680×440 logical */
 .qbm { width: min(680px, calc(100vw - 24px)); height: 440px; max-width: none;
@@ -1120,16 +1132,11 @@ body.dock-dragging:has(.grip-bottom.dragging) { cursor: row-resize; }
 .qbm-foot .btn { width: 76px; height: 26px; padding: 0; }
 
 /* ---------- Agent review dock ---------- */
-.dock-right.agent-open { --right-default: 300px; }
 .agent-body { padding: 8px 10px; overflow-y: auto; overflow-x: hidden;
   display: flex; flex-direction: column; gap: 8px; font-size: var(--ui-font-size); }
-.agent-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.agent-field > span { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .5px; }
-.agent-field select, .agent-field textarea, .agent-field input {
-  background: var(--bg); border: 1px solid var(--border); color: var(--text);
-  font: inherit; padding: 3px 6px; min-width: 0; }
-.agent-field textarea { resize: none; }
-.agent-field input[readonly] { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.agent-body .agent-setup { justify-content: flex-start; }
+.agent-body > .quiet { overflow-wrap: anywhere; }
+#agent-toggle[aria-checked="true"] { border-color: var(--accent); color: var(--accent); }
 .agent-list { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
 .agent-subhead { color: var(--muted); font-size: 10px; letter-spacing: .5px; text-transform: uppercase; }
 .agent-prop, .agent-hist { border: 1px solid var(--border); padding: 6px; display: flex; flex-direction: column; gap: 5px; }
@@ -1138,8 +1145,9 @@ body.dock-dragging:has(.grip-bottom.dragging) { cursor: row-resize; }
   font: var(--ui-font-size)/1.4 ui-monospace, Menlo, monospace; white-space: pre-wrap;
   overflow-wrap: anywhere; user-select: text; max-height: 120px; overflow-y: auto; }
 .agent-actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
-.agent-histall { color: var(--muted); font-size: var(--ui-font-size); overflow-wrap: anywhere; }
 .agent-body > * { flex-shrink: 0; }
-.agent-desc, .agent-msg { min-height: 1em; overflow-wrap: anywhere; }
+.agent-msg:not(:empty) { min-height: 1em; overflow-wrap: anywhere; }
+.agent-msg:empty { display: none; }
 .agent-msg.bad { color: var(--err, #e88); }
-.agent-details summary { cursor: pointer; color: var(--muted); }
+.outline-target { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.outline-nojump { opacity: .55; }

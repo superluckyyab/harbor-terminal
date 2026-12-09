@@ -32,6 +32,7 @@ const child = spawn(executable, [
   // avoiding GUI-only authorization for an unsigned CI build.
   ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
   ...(rz ? ['--inspect=127.0.0.1:0'] : []),
+  ...(process.platform === 'linux' && process.env.HARBOR_OZONE === 'headless' ? ['--ozone-platform=headless'] : []),
   '--disable-gpu',
 ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 let log = '';
@@ -211,7 +212,9 @@ try {
   `));
   assert.deepEqual(runtimeErrors, []);
   console.log(`Packaged ${process.platform}/${process.arch}: renderer, New Session, OneKeys Manager, Screen Lock, and local PTY passed.`);
-  await smokeWorkbench({ cdp, evaluate, waitFor, capture });
+  // agentEnv carries the isolated HOME/USERPROFILE so the Agent CLI's
+  // auto-discovery scans only this run's private registry.
+  await smokeWorkbench({ cdp, evaluate, waitFor, capture, agentEnv: env });
   assert.deepEqual(runtimeErrors, []);
   console.log(`Packaged ${process.platform}/${process.arch}: dock resize, font zoom, scheduled Sender, Agent CLI review, Quick Commands and readable compact chrome passed.`);
   if (rz) {

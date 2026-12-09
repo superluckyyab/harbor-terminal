@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { smokeOnekeys } from './smoke-onekeys.mjs';
 import {
-  startSshFixture, FIXTURE_USER, FIXTURE_PASSWORD, REMOTE_HOME, REMOTE_INBOX,
+  startSshFixture, FIXTURE_USER, FIXTURE_PASSWORD, REMOTE_HOME, REMOTE_INBOX, REMOTE_OTHER,
 } from './ssh-fixture.mjs';
 
 const payload = Buffer.from(Array.from({ length: 38_913 }, (_, i) => i & 0xff));
@@ -14,6 +16,7 @@ const ascii = Buffer.from('transfer fixture\n');
 const downloadNames = ['from-sz.bin', 'from-sz.txt'];
 const resumeName = 'resume-large.bin';
 const RESUME_SIZE = 65 * 1024 * 1024 + 257;
+const execFileP = promisify(execFile);
 const pane = '.terminal-host[data-file-drop="pane"]';
 const filer = '#filer-box[data-file-drop="filer"]';
 
@@ -25,7 +28,7 @@ async function sha256File(p) {
 
 // Replace only the OS-modal responses. The app's ownership checks, rendered
 // password prompt, native DropEvent, IPC handlers and on-disk writes are real.
-async function installFixtureDialogs(inspector, { fingerprint, localDir, port, pickerPath, savePaths }) {
+async function installFixtureDialogs(inspector, { fingerprint, localDir, port, pickerPath, savePaths, skillParent }) {
   const url = new URL(inspector);
   assert.equal(url.hostname, '127.0.0.1');
   assert.equal(url.protocol, 'ws:');
@@ -39,7 +42,7 @@ async function installFixtureDialogs(inspector, { fingerprint, localDir, port, p
     const expression = `(() => {
       const {BrowserWindow, dialog} = process.mainModule.require('electron');
       BrowserWindow.getAllWindows()[0].setSize(1024, 650);
-      const expected = ${JSON.stringify({ fingerprint, localDir, port, pickerPath, savePaths })};
+      const expected = ${JSON.stringify({ fingerprint, localDir, port, pickerPath, savePaths, skillParent })};
       const message = dialog.showMessageBox;
       const open = dialog.showOpenDialog;
       const save = dialog.showSaveDialog;
@@ -65,6 +68,10 @@ async function installFixtureDialogs(inspector, { fingerprint, localDir, port, p
         if (opts.title === 'Upload file via SFTP') {
           if (!opts.properties.includes('openFile')) throw Error('Unexpected SFTP upload picker');
           return Promise.resolve({canceled:false,filePaths:[expected.pickerPath]});
+        }
+        if (opts.title === 'Choose where to save the Harbor skill') {
+          if (!opts.properties.includes('openDirectory')) throw Error('Unexpected skill destination picker');
+          return Promise.resolve({canceled:false,filePaths:[expected.skillParent]});
         }
         return open.apply(this, arguments);
       };
@@ -99,8 +106,9 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
   const received = path.join(scratch, 'received');
   const serverDir = path.join(scratch, 'peer-files');
   const dropTree = path.join(out, 'drop-dir');
+  const skillParent = path.join(scratch, 'skill-dest');
   await Promise.all([
-    out, received, serverDir,
+    out, received, serverDir, skillParent,
     path.join(dropTree, 'sub'), path.join(dropTree, 'empty-sub'),
   ].map((dir) => mkdir(dir, { recursive: true })));
   const drops = ['pane-upload.bin', 'filer-upload.bin', 'rz-upload.bin', 'rz-empty.txt'].map((name) => path.join(out, name));
@@ -174,12 +182,39 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     const ws = await waitFor('loopback Node inspector', inspector);
     const fingerprint = `SHA256:${createHash('sha256').update(fixture.hostKey).digest('base64').replace(/=+$/, '')}`;
     await installFixtureDialogs(ws, {
-      fingerprint, localDir: received, port: fixture.port, pickerPath,
+      fingerprint, localDir: received, port: fixture.port, pickerPath, skillParent,
       savePaths: {
         'picker-upload.bin': path.join(received, 'picker-upload.bin'),
         'cancel-download.bin': path.join(received, 'cancel-download.bin'),
       },
     });
+
+    // Download Skill… — the fixture dialog answers only the exact
+    // directory picker; the exported folder holds the static SKILL.md and
+    // the standalone CLI, nothing else.
+    await evaluate(`${byId('dock-tab-agent')}.click()`);
+    await waitFor('agent panel visible', () => evaluate(
+      `!document.getElementById('agent-box').hidden`));
+    await click('#agent-download');
+    await waitFor('skill folder saved', () => evaluate(
+      `document.getElementById('agent-msg').textContent.includes('harbor-terminal skill folder')`));
+    const skillDir = path.join(skillParent, 'harbor-terminal');
+    assert.deepEqual((await readdir(skillDir)).sort(), ['SKILL.md', 'harbor-agent.cjs'],
+      'exactly the two skill files are exported');
+    const skillText = await readFile(path.join(skillDir, 'SKILL.md'), 'utf8');
+    assert.match(skillText, /^---\r?\n[\s\S]*name:\s*harbor-terminal[\s\S]*---/,
+      'SKILL.md carries its frontmatter');
+    const exportedCli = path.join(skillDir, 'harbor-agent.cjs');
+    const { stdout: helpOut } = await execFileP(process.execPath, [exportedCli, '--help']);
+    assert.match(helpOut, /propose SESSION_ID/, 'exported CLI runs standalone');
+    for (const name of ['SKILL.md', 'harbor-agent.cjs']) {
+      const text = await readFile(path.join(skillDir, name), 'utf8');
+      assert.equal(/"token"\s*:\s*"[A-Za-z0-9_-]{16,}"/.test(text), false,
+        `${name} ships no credentials`);
+      assert.equal(/BEGIN (RSA |OPENSSH |)PRIVATE KEY/.test(text), false,
+        `${name} ships no private keys`);
+    }
+    console.log('Packaged Agent skill download: picker, exclusive folder export, standalone CLI passed.');
     await evaluate(`(() => {
       ${byId('btn-new-tab')}.click();
       ${byId('host')}.value = '127.0.0.1';
@@ -218,10 +253,121 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     assert.deepEqual(fixture.files.get(`${REMOTE_HOME}/drop-dir/root-note.txt`), ascii);
     assert.deepEqual(fixture.files.get(`${REMOTE_HOME}/drop-dir/sub/nested.bin`), payload);
 
+    // Shell cwd reporting: the fixture emits an OSC 7 hint split across
+    // channel writes; Connect must land in the reported folder on this same
+    // pinned SSH connection, not the login directory. The fixture prints a
+    // marker right after the OSC — wait for it, never the echoed command.
+    const paneRows = (sid) => `[...document.querySelectorAll('.pane[data-session-id=${JSON.stringify(sid)}]` +
+      ` .xterm-rows > div')].map((r) => r.textContent).join(' ')`;
+    const listedNames = `[...document.querySelectorAll('#filer-body .filer-entry')].map((e) => e.textContent)`;
+    const selectTab = (sid) => evaluate(
+      `document.querySelector(${JSON.stringify(`#tabs .tab-item[data-sid="${sid}"] .tab`)})?.click()`);
+    await write(`cwd-split ${REMOTE_INBOX}\r`);
+    await waitFor('first OSC 7 report emitted', () => evaluate(
+      `${paneRows(id)}.includes('__fixture_cwd_reported_cwd-split__')`));
+    await evaluate(`${byId('dock-tab-filer')}.click()`);
+    await waitFor('Filer tab visible', () => evaluate(`!${byId('filer-box')}.hidden`));
     await evaluate(`${byId('filer-mode-remote')}.click(); ${byId('rf-connect')}.click()`);
-    await waitFor('SFTP inbox row', () => evaluate(`[...document.querySelectorAll('#filer-body button')].some(b=>b.textContent.includes('inbox'))`));
-    await evaluate(`[...document.querySelectorAll('#filer-body button')].find(b=>b.textContent.includes('inbox')).click()`);
-    await waitFor('Remote Filer pins inbox', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(filer)}) && ${byId('filer-crumbs')}.textContent.includes('inbox'))`));
+    await waitFor('Filer follows terminal cwd on connect', () => evaluate(
+      `${byId('filer-crumbs')}.textContent === ${JSON.stringify(REMOTE_INBOX)}`));
+    await waitFor('visible crumb and drop pin on A', () => evaluate(
+      `!${byId('filer-crumbs')}.hidden && document.querySelector(${JSON.stringify(filer)})?.dataset.dropSession === ${JSON.stringify(id)}`));
+    await waitFor('inbox sentinel listed', () => evaluate(
+      `${listedNames}.some((n) => n.includes('inbox-sentinel.bin'))`));
+
+    // A second fixture SSH tab with its own distinct cwd: selecting it
+    // swaps the whole remote view — exact session pin, no stale listing.
+    await evaluate(`(() => {
+      ${byId('btn-new-tab')}.click();
+      ${byId('host')}.value = '127.0.0.1';
+      ${byId('port')}.value = ${JSON.stringify(String(fixture.port))};
+      ${byId('user')}.value = ${JSON.stringify(FIXTURE_USER)};
+      ${byId('connect-form')}.requestSubmit();
+    })()`);
+    await waitFor('second masked SSH password prompt', () => evaluate("Boolean(document.querySelector('#ssh-auth[open] input[type=password]'))"));
+    await evaluate(`document.querySelector('#ssh-auth input[type=password]').value = ${JSON.stringify(FIXTURE_PASSWORD)}`);
+    await click('#ssh-auth-go');
+    const id2 = await waitFor('second connected SSH pane', () => evaluate(
+      `[...document.querySelectorAll(${JSON.stringify(pane)})].map((p) => p.dataset.dropSession).find((x) => x !== ${JSON.stringify(id)})`));
+    assert.equal(fixture.authentications, 2);
+    // B has reported no cwd yet — following it must land on the login
+    // directory (remote cwd unknown), then move once it reports.
+    await waitFor('B login-directory fallback', () => evaluate(
+      `${byId('filer-crumbs')}.textContent === ${JSON.stringify(REMOTE_HOME)}`));
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(filer)})?.dataset.dropSession`), id2);
+    await evaluate(`window.harbor.write(${JSON.stringify(id2)}, ${JSON.stringify(`cwd1337 ${REMOTE_OTHER}\r`)})`);
+    await waitFor('OSC 1337 report emitted', () => evaluate(
+      `${paneRows(id2)}.includes('__fixture_cwd_reported_cwd1337__')`));
+    await waitFor('Filer follows B to its reported folder', () => evaluate(
+      `${byId('filer-crumbs')}.textContent === ${JSON.stringify(REMOTE_OTHER)}`));
+    await waitFor("B's own sentinel listed, no A row", () => evaluate(
+      `${listedNames}.some((n) => n.includes('other-sentinel.bin'))
+        && !${listedNames}.some((n) => n.includes('inbox-sentinel.bin'))`));
+
+    // Back to A before arming the gate — a plain selection swap lists A
+    // again from its own browser.
+    await selectTab(id);
+    await waitFor('Filer back on A inbox', () => evaluate(
+      `${byId('filer-crumbs')}.textContent === ${JSON.stringify(REMOTE_INBOX)}`));
+    await waitFor('A sentinel re-listed', () => evaluate(
+      `${listedNames}.some((n) => n.includes('inbox-sentinel.bin'))`));
+
+    // A→B→A selection race: arm the gate so B's follow-connect READDIR is
+    // deterministically held while the user switches back — the view must
+    // clear synchronously, then A is genuinely re-listed (never a replay
+    // of its destroyed browser's DOM).
+    fixture.listGate.enabled = true;
+    await selectTab(id2);
+    await waitFor('B connect READDIR held at the fixture', () => fixture.listGate.held > 0);
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(filer)})?.dataset.dropSession`), undefined,
+      'a pending held connect exposes no drop pin');
+    await selectTab(id);
+    assert.equal(await evaluate(`[...document.querySelectorAll('#filer-body .filer-entry')].length`), 0,
+      'no stale listing may linger across the rapid switch');
+    assert.equal(await evaluate(`${byId('filer-actions')}.hidden`), true,
+      'mutation toolbar hides while the new target resolves');
+    assert.equal(await evaluate(`${byId('filer-crumbs')}.hidden`), true,
+      'stale crumbs hide while the new target resolves');
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(filer)})?.dataset.dropSession`), undefined,
+      'no drop pin while the new target resolves');
+    // B's reply flushes; the reconcile connects A and re-lists it — a
+    // file added after the switch must appear, proving a fresh listing.
+    fixture.files.set(`${REMOTE_INBOX}/fresh-a.bin`, Buffer.from('fresh a'));
+    fixture.releaseListGate();
+    await waitFor('Filer follows selection back to A', () => evaluate(
+      `${byId('filer-crumbs')}.textContent === ${JSON.stringify(REMOTE_INBOX)}`));
+    await waitFor('fresh A file genuinely re-listed', () => evaluate(
+      `${listedNames}.some((n) => n.includes('fresh-a.bin'))`));
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(filer)})?.dataset.dropSession`), id);
+
+    // Explicit Disconnect stops cwd following until Remote is chosen
+    // again — a selection change alone must not reconnect.
+    await evaluate(`${byId('rf-disconnect')}.click()`);
+    await waitFor('disconnect settles', () => evaluate(
+      `${byId('rf-disconnect')}.hidden && !${byId('rf-connect')}.hidden`));
+    await selectTab(id2);
+    await sleep(400);
+    assert.equal(await evaluate(`${byId('filer-crumbs')}.hidden`), true,
+      'disconnect stops cwd following on selection change');
+    await evaluate(`${byId('filer-mode-remote')}.click()`);
+    await waitFor('Remote choice resumes following B', () => evaluate(
+      `${byId('filer-crumbs')}.textContent === ${JSON.stringify(REMOTE_OTHER)}`));
+    await selectTab(id);
+    await waitFor('Filer resumes on A inbox', () => evaluate(
+      `${byId('filer-crumbs')}.textContent === ${JSON.stringify(REMOTE_INBOX)}`));
+    await waitFor('A listing restored after resume', () => evaluate(
+      `${listedNames}.some((n) => n.includes('inbox-sentinel.bin'))`));
+
+    // Explicit absolute-path navigation drives sftp:nav 'path' — no PTY
+    // writes involved; 'Terminal folder' resumes cwd following.
+    await evaluate(`${byId('rf-goto')}.click()`);
+    await evaluate(`${byId('prompt-input')}.value = ${JSON.stringify(REMOTE_HOME)}`);
+    await evaluate(`${byId('prompt-ok')}.click()`);
+    await waitFor('Go to path lands on home', () => evaluate(
+      `${byId('filer-crumbs')}.textContent === ${JSON.stringify(REMOTE_HOME)}`));
+    await evaluate(`${byId('rf-terminal')}.click()`);
+    await waitFor('Terminal folder resumes inbox', () => evaluate(
+      `${byId('filer-crumbs')}.textContent === ${JSON.stringify(REMOTE_INBOX)}`));
     await drop(filer, [drops[1]]);
     await waitFor('Remote Filer native file drop completes', hasTransfer(/^Uploaded 1\/1.*\/inbox/));
     assert.deepEqual(fixture.files.get(`${REMOTE_INBOX}/filer-upload.bin`), ascii);
@@ -235,7 +381,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     assert.equal(fixture.directories.has(`${REMOTE_INBOX}/drop-dir/sub`), true);
     assert.equal(fixture.directories.has(`${REMOTE_INBOX}/drop-dir/empty-sub`), true);
     assert.deepEqual(fixture.files.get(`${REMOTE_INBOX}/drop-dir/sub/nested.bin`), payload);
-    assert.equal(fixture.authentications, 1, 'SFTP reuses the authenticated terminal connection');
+    assert.equal(fixture.authentications, 2, 'SFTP reuses the authenticated terminal connection');
 
     // Remote Filer picker upload → picker download → mid-flight cancel.
     await waitFor('Filer released after upload', () => evaluate(`!${byId('rf-upload')}.disabled`));
@@ -257,9 +403,13 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await waitFor('active transfer row', () => evaluate("Boolean(document.querySelector('#transfer-jobs .transfer-job[data-phase=running] button:not([hidden])'))"));
     await waitFor('confirmed progress row', () => evaluate("document.querySelector('#transfer-jobs .transfer-job[data-phase=running] progress')?.value > 0"));
     assert.equal(await evaluate(`(async () => {
-      try { await window.harbor.sftpUpload(); return false; }
+      try { await window.harbor.sftpUpload(${JSON.stringify(id)}); return false; }
       catch (error) { return error.message.includes('An SFTP transfer is already in progress'); }
     })()`), true);
+    assert.equal(await evaluate(`(async () => {
+      try { await window.harbor.sftpUpload(${JSON.stringify(id2)}); return false; }
+      catch (error) { return error.message.includes('Remote browser changed'); }
+    })()`), true, 'an upload pinned to another session is refused while A owns the Filer');
     await capture('transfer-active');
     await click('#transfer-hide');
     assert.equal(await evaluate(`${byId('transfer-dock')}.hidden`), true);
@@ -272,7 +422,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await waitFor('SFTP download canceled', hasTransfer(/^Download canceled/));
     await assert.rejects(stat(path.join(received, 'cancel-download.bin')), { code: 'ENOENT' });
     assert.equal(await evaluate(`${byId('filer-crumbs')}.textContent`), REMOTE_INBOX);
-    assert.equal(fixture.authentications, 1);
+    assert.equal(fixture.authentications, 2);
     await capture('transfer-history');
     await click('#transfer-clear');
     assert.equal(await evaluate(`${byId('transfer-jobs')}.childElementCount`), 0);
@@ -372,7 +522,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       [...document.querySelectorAll('#terminal-area .xterm-rows > div')]
         .some(row=>row.textContent.includes('__fixture_shell_resumed__'))
     `));
-    assert.equal(fixture.authentications, 1);
+    assert.equal(fixture.authentications, 2);
     console.log('Packaged automatic ZMODEM: real rz and sz, multi-file byte equality, cancellation, >64 MiB staged resume and resumed SSH shell passed.');
     await smokeOnekeys({ cdp, evaluate, waitFor, capture, fixture, profile });
     console.log('Packaged OneKeys: locked Manager, vault save/reveal/cancel, endpoint detach and saved-password SSH login passed.');

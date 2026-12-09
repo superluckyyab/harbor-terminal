@@ -11,8 +11,9 @@ export const FIXTURE_USER = 'harbor-fixture';
 export const FIXTURE_PASSWORD = 'harbor-fixture-loopback-only';
 export const REMOTE_HOME = '/home/fixture';
 export const REMOTE_INBOX = `${REMOTE_HOME}/inbox`;
+export const REMOTE_OTHER = `${REMOTE_HOME}/other`;
 
-function serveSftp(sftp, files, directories, readGate) {
+function serveSftp(sftp, files, directories, readGate, listGate) {
   const handles = new Map();
   let nextHandle = 0;
   const openHandle = (id, value) => {
@@ -46,23 +47,34 @@ function serveSftp(sftp, files, directories, readGate) {
     const dir = handle(h, 'dir');
     if (!dir) return sftp.status(id, status.FAILURE);
     if (dir.listed) return sftp.status(id, status.EOF);
-    dir.listed = true;
-    const entries = [];
-    for (const p of directories) {
-      if (p === dir.path) continue;
-      const slash = p.lastIndexOf('/');
-      if (p.slice(0, slash) === dir.path) {
-        entries.push({ filename: p.slice(slash + 1), attrs: attrs(true) });
+    const reply = () => {
+      dir.listed = true;
+      const entries = [];
+      for (const p of directories) {
+        if (p === dir.path) continue;
+        const slash = p.lastIndexOf('/');
+        if (p.slice(0, slash) === dir.path) {
+          entries.push({ filename: p.slice(slash + 1), attrs: attrs(true) });
+        }
       }
-    }
-    for (const [p, data] of files) {
-      const slash = p.lastIndexOf('/');
-      if (p.slice(0, slash) === dir.path) {
-        entries.push({ filename: p.slice(slash + 1), attrs: attrs(false, data.length) });
+      for (const [p, data] of files) {
+        const slash = p.lastIndexOf('/');
+        if (p.slice(0, slash) === dir.path) {
+          entries.push({ filename: p.slice(slash + 1), attrs: attrs(false, data.length) });
+        }
       }
+      if (entries.length) return sftp.name(id, entries);
+      sftp.status(id, status.EOF);
+    };
+    // The A→B→A selection race: READDIR for REMOTE_OTHER is held while the
+    // gate is armed so a connect for that directory is deterministically
+    // pending — release() flushes held replies, no timers involved.
+    if (listGate.enabled && dir.path === REMOTE_OTHER) {
+      listGate.held += 1;
+      listGate.waiters.push(reply);
+      return;
     }
-    if (entries.length) return sftp.name(id, entries);
-    sftp.status(id, status.EOF);
+    reply();
   });
   sftp.on('MKDIR', (id, p) => {
     const slash = p.lastIndexOf('/');
@@ -133,9 +145,14 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
     modulusLength: 2048,
     privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
   }).privateKey;
-  const files = new Map();
-  const directories = new Set([REMOTE_HOME, REMOTE_INBOX]);
+  const files = new Map([
+    // Per-directory sentinels so listings prove which session was read.
+    [`${REMOTE_INBOX}/inbox-sentinel.bin`, Buffer.from('inbox sentinel')],
+    [`${REMOTE_OTHER}/other-sentinel.bin`, Buffer.from('other sentinel')],
+  ]);
+  const directories = new Set([REMOTE_HOME, REMOTE_INBOX, REMOTE_OTHER]);
   const readGate = { reached: false };
+  const listGate = { enabled: false, held: 0, waiters: [] };
   const connections = new Set();
   const peers = new Set();
   const peerRuns = [];
@@ -199,6 +216,26 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
             shell.write('__fixture_shell_resumed__\r\n');
             return;
           }
+          // cwd <dir> / cwd-split <dir> / cwd1337 <dir>: emit the shell's
+          // working-directory report only for known fixture directories —
+          // the split form deliberately fragments the OSC across writes.
+          const cwdMatch = /^(cwd|cwd-split|cwd1337) (\S+)$/.exec(cmd);
+          if (cwdMatch) {
+            const arg = cwdMatch[2];
+            if (!directories.has(arg)) return;
+            if (cwdMatch[1] === 'cwd1337') {
+              shell.write(`\x1b]1337;CurrentDir=${arg}\x07`);
+            } else if (cwdMatch[1] === 'cwd-split') {
+              shell.write('\x1b]7;file://fix');
+              shell.write(`ture${arg}\x07`);
+            } else {
+              shell.write(`\x1b]7;file://fixture${arg}\x07`);
+            }
+            // A visible marker after the report lets the smoke wait for
+            // the actual emission instead of the echoed command line.
+            shell.write(`\r\n__fixture_cwd_reported_${cwdMatch[1]}__\r\n`);
+            return;
+          }
           if (cmd !== 'rz' && cmd !== 'sz' && cmd !== 'sz-resume') return;
           if (cmd === 'sz-resume' && typeof resumeName !== 'string') return;
           // rz/lrz and sz/lsz default to ZMODEM; older sz lacks -Z.
@@ -253,7 +290,7 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
           });
         });
       });
-      session.on('sftp', (a) => serveSftp(a(), files, directories, readGate));
+      session.on('sftp', (a) => serveSftp(a(), files, directories, readGate, listGate));
     }));
   });
   await new Promise((resolve, reject) => {
@@ -266,6 +303,11 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
     files,
     directories,
     readGate,
+    listGate,
+    releaseListGate() {
+      listGate.enabled = false;
+      for (const reply of listGate.waiters.splice(0)) reply();
+    },
     peerRuns,
     get authentications() { return authentications; },
     async close() {

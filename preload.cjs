@@ -56,6 +56,9 @@ contextBridge.exposeInMainWorld('harbor', {
     return ipcRenderer.invoke('agent:set-enabled', on === true);
   },
   agentState: () => ipcRenderer.invoke('agent:state'),
+  agentDownloadSkill: () => navigator.userActivation?.isActive
+    ? ipcRenderer.invoke('agent:download-skill')
+    : Promise.reject(new Error('Download requires a user gesture')),
   agentSyncSessions: (rows) => ipcRenderer.send('agent:sync-sessions', rows),
   agentReview: (id, action) => {
     if (typeof navigator !== 'undefined' && navigator.userActivation
@@ -88,12 +91,12 @@ contextBridge.exposeInMainWorld('harbor', {
   filerChoose: () => ipcRenderer.invoke('filer:choose'),
   filerNavigate: (action, name) => ipcRenderer.invoke('filer:navigate', action, name),
   filerMutate: (action, name, newName) => ipcRenderer.invoke('filer:mutate', action, name, newName),
-  sftpConnect: (id) => ipcRenderer.invoke('sftp:connect', id),
+  sftpConnect: (id, pathHint) => ipcRenderer.invoke('sftp:connect', id, pathHint),
   sftpDisconnect: () => ipcRenderer.invoke('sftp:disconnect'),
-  sftpNav: (action, name) => ipcRenderer.invoke('sftp:nav', action, name),
-  sftpUpload: () => ipcRenderer.invoke('sftp:upload'),
-  sftpDownload: (name) => ipcRenderer.invoke('sftp:download', name),
-  sftpMutate: (action, name, newName) => ipcRenderer.invoke('sftp:mutate', action, name, newName),
+  sftpNav: (action, name, id) => ipcRenderer.invoke('sftp:nav', action, name, id),
+  sftpUpload: (id) => ipcRenderer.invoke('sftp:upload', id),
+  sftpDownload: (name, id) => ipcRenderer.invoke('sftp:download', name, id),
+  sftpMutate: (action, name, newName, id) => ipcRenderer.invoke('sftp:mutate', action, name, newName, id),
   // Clipboard reads additionally require an active user gesture where the
   // UA API exists — a background script path never reaches the IPC. When
   // no gesture is present we resolve empty so the caller opens its blank

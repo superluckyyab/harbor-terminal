@@ -11,10 +11,10 @@ export const DEFAULT_FONT_SIZE = 15;
 export function cleanDockSizes(raw) {
   const out = {};
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return out;
-  for (const name of ['left', 'right', 'bottom']) {
+  for (const name of ['left', 'lower', 'bottom']) {
     const v = raw[name];
     if (typeof v !== 'number' || !Number.isInteger(v) || v > 1920) continue;
-    if (name === 'bottom' ? v >= 90 : v >= 96) out[name] = v;
+    if (v >= (name === 'lower' ? 1 : name === 'bottom' ? 90 : 96)) out[name] = v;
   }
   return out;
 }
@@ -30,7 +30,12 @@ export function cleanDockTabs(raw) {
 }
 
 // [min, max] rendered bounds for a dock edge at the current window size.
-export function dockBounds(name, { width, height, compact, modem }) {
+export function dockBounds(name, { width, height, compact, modem, sideHeight }) {
+  if (name === 'lower') {
+    const available = Math.max(0, Math.floor(sideHeight) - 5);
+    const min = Math.min(76, Math.floor(available / 2));
+    return [min, Math.min(1920, available - min)];
+  }
   if (name === 'bottom') {
     return [112, Math.max(112, Math.min(1920, Math.floor(height * 0.55),
       Math.floor(height - (modem ? 180 : 124))))];
@@ -60,17 +65,16 @@ export function normalizeFontSize(v, fallback = DEFAULT_FONT_SIZE) {
   return Math.max(6, Math.min(32, i));
 }
 
-// Drag the three outer dock edges. Sign convention: dragging right grows the
-// left dock (+1), shrinks... bottom/horizontal uses -1 (drag up grows).
-const SIGN = { left: 1, right: -1, bottom: -1 };
-const AXIS = { left: 'x', right: 'x', bottom: 'y' };
+// Dragging right grows the sidebar; dragging up grows the lower or bottom group.
+const SIGN = { left: 1, lower: -1, bottom: -1 };
+const AXIS = { left: 'x', lower: 'y', bottom: 'y' };
 const KEY_STEP = 8;
 
 export function installDockResizers({ $, blocked }) {
   const stack = $('workbench-stack');
   const docks = {
     left: { dock: $('dock-left'), grip: $('resize-left') },
-    right: { dock: $('dock-right'), grip: $('resize-right') },
+    lower: { dock: $('dock-left-lower'), grip: $('resize-left-split') },
     bottom: { dock: $('dock-bottom'), grip: $('resize-bottom') },
   };
   let stored = {};
@@ -87,6 +91,7 @@ export function installDockResizers({ $, blocked }) {
   const bounds = (name) => dockBounds(name, {
     width: $('workbench').getBoundingClientRect().width,
     height: stack.getBoundingClientRect().height,
+    sideHeight: docks.left.dock.getBoundingClientRect().height,
     compact: compact(), modem: modemVisible(),
   });
   const currentPx = (name) => {
@@ -180,12 +185,8 @@ export function installDockResizers({ $, blocked }) {
     grip.addEventListener('keydown', (e) => {
       if (blocked()) return;
       const horizontal = AXIS[name] === 'x';
-      const plus = horizontal
-        ? (name === 'left' ? e.key === 'ArrowRight' : e.key === 'ArrowLeft')
-        : e.key === 'ArrowUp';
-      const minus = horizontal
-        ? (name === 'left' ? e.key === 'ArrowLeft' : e.key === 'ArrowRight')
-        : e.key === 'ArrowDown';
+      const plus = e.key === (horizontal ? 'ArrowRight' : 'ArrowUp');
+      const minus = e.key === (horizontal ? 'ArrowLeft' : 'ArrowDown');
       const cur = currentPx(name);
       if (plus) setPx(name, cur + KEY_STEP);
       else if (minus) setPx(name, cur - KEY_STEP);

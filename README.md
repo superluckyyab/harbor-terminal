@@ -3,9 +3,10 @@
 An independent, tabbed terminal for **macOS** and **Windows** with:
 
 - WindTerm-inspired workbench layout: menu bar (Session/Edit/Search/
-  Selection/Goto/View/Mode/Tool/Window/Help), Explorer + Filer and
-  Session + Outline side docks (each pair stacked behind persistent panel
-  tabs), Sender + Shell bottom dock, context row, and an unclipped status strip
+  Selection/Goto/View/Mode/Tool/Window/Help), a single stacked left
+  sidebar (Explorer + Filer above, Session + Outline + Agent below, each
+  pair behind persistent panel tabs), Sender + Shell bottom dock,
+  context row, and an unclipped status strip
 - Multiple terminal tabs (create, switch, close) plus a two-column split view
 - Local interactive shell (system default shell per platform)
 - SSH via a built-in SSH2 client (agent, key files, password and
@@ -25,7 +26,10 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   Commands typed in each terminal are kept in that terminal's own Outline,
   isolated from other tabs and published only after matching terminal echo
   (so no-echo password input is not captured); semantic shell commands also
-  appear automatically when the shell emits OSC 133 markers (local/SSH/tmux)
+  appear automatically when the shell emits OSC 133 markers (local/SSH/tmux).
+  The Outline follows the selected workbench terminal and keeps up to 100
+  recent commands per source even after scrollback is trimmed — trimmed
+  entries stay listed but can no longer jump to their line.
 - Screen lock: opaque in-app cover with a scrypt master-password verifier
   (app privacy only — not an OS lock, no encryption; Ctrl+Alt+L)
 - Search Online: send the query or terminal selection to a fixed provider
@@ -39,7 +43,7 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   job per window from a compact dialog that pins the exact target and
   payload (1–100 rounds, second-resolution waits, 24h cap) — cancelable
   with the same Cancel, never persisted
-- Agent dock (right sidebar): optional local CLI bridge that lets a
+- Agent dock (left sidebar, lower group): optional local CLI bridge that lets a
   same-machine agent (e.g. DeepSeek Harness) *propose* shell lines for a
   chosen terminal — a real user reviews the exact command and target and
   approves each send in Harbor, with an append-only audit log. Off by
@@ -60,6 +64,17 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   the configured keys or agent. Drop files or entire folders into the
   Remote Filer or onto an SSH pane after a native confirmation. Nested
   and empty folders are preserved; existing files are not overwritten.
+  The Remote Filer follows the selected SSH/SFTP terminal: selecting
+  another live SSH tab swaps the browser to that connection, a non-SSH
+  selection shows no remote listing, and an explicit Disconnect stops
+  following until Connect or Remote is chosen again. When the shell
+  reports its working directory (OSC 7 `file://…` or OSC 1337
+  `CurrentDir=…`), the Filer lists that path on the same pinned
+  connection — the reported authority is never used as an endpoint —
+  otherwise it starts in the SFTP login directory. `Go to path…`
+  navigates to an absolute path you type (run `pwd` in the terminal and
+  paste it when the shell does not report one); `Terminal folder`
+  resumes following the reported directory after manual browsing.
   Listings are capped at 500 entries. Picker-based SFTP file transfers
   remain single-file, capped at 64 MiB; remote entries of
   kind `link` are refused. Current-directory
@@ -76,8 +91,9 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   preferences to localStorage. Restore is manual-only and starts remote
   sessions on confirmation (a spawned tab may still be connecting) —
   nothing auto-opens on startup
-- Resizable dock edges: the left Explorer/Filer, right Session/Outline,
-  and bottom Shell/Sender edges have thin drag separators (pointer,
+- Resizable dock edges: the left sidebar width, the upper/lower split
+  inside the left sidebar (drag up to grow Session/Outline/Agent), and
+  the bottom Shell/Sender edge have thin drag separators (pointer,
   arrow-key ±8px, Home/End bounds, Enter/double-click reset, persisted in
   `harbor.dock-sizes.v1`); the center workbench keeps a minimum reserve.
 - Terminal font zoom (View menu): ⌘+/⌘− on macOS and Ctrl++/Ctrl+- on

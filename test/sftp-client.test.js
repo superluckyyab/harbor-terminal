@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { PassThrough, Writable } = require('node:stream');
 const {
-  createSftpClient, spawnArgv, validateRemoteName, SftpError,
+  createSftpClient, spawnArgv, validateRemoteName, validateRemotePath, SftpError,
   SSH_FXP, SSH_FX, SSH_FXF, CHUNK,
 } = require('../sftp-client.cjs');
 
@@ -86,6 +86,15 @@ test('validateRemoteName bounds and traversal', () => {
   }
   // lone surrogate does not round-trip UTF-8
   assert.throws(() => validateRemoteName('lone‑x'.replace('‑', '\ud800')));
+});
+
+test('validateRemotePath normalizes a single trailing slash, keeps root', () => {
+  assert.equal(validateRemotePath('/link/'), '/link');
+  assert.equal(validateRemotePath('/a/b/'), '/a/b');
+  assert.equal(validateRemotePath('/'), '/');
+  for (const bad of ['/a//', '//', '/a/../b', 'relative', '/a\\b']) {
+    assert.throws(() => validateRemotePath(bad), /Invalid remote path/);
+  }
 });
 
 test('init handshake resolves on VERSION 3, rejects other versions', async () => {
