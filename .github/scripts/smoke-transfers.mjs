@@ -5,6 +5,7 @@ import { createReadStream } from 'node:fs';
 import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { withSmokeViewport } from './smoke-viewport.mjs';
 import { promisify } from 'node:util';
 import { smokeOnekeys } from './smoke-onekeys.mjs';
 import { startSshFixture, FIXTURE_USER, FIXTURE_PASSWORD, REMOTE_HOME } from './ssh-fixture.mjs';
@@ -131,17 +132,18 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
   const fixture = await startSshFixture({ rz, sz, serverDir, downloadNames, resumeName });
   const byId = (id) => `document.getElementById(${JSON.stringify(id)})`;
   const text = (id) => evaluate(`${byId(id)}.textContent`);
+  const hitPoint = (selector) => evaluate(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return null;
+    el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return null;
+    const x = Math.round(r.x + r.width / 2);
+    const y = Math.round(r.y + r.height / 2);
+    return el.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+  })()`);
   async function point(selector) {
-    const at = await evaluate(`(() => {
-      const el = document.querySelector(${JSON.stringify(selector)});
-      if (!el) return null;
-      el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
-      const r = el.getBoundingClientRect();
-      if (r.width < 1 || r.height < 1) return null;
-      const x = Math.round(r.x + r.width / 2);
-      const y = Math.round(r.y + r.height / 2);
-      return el.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
-    })()`);
+    const at = await hitPoint(selector);
     assert.ok(at, `Visible control not found: ${selector}`);
     return at;
   }
@@ -234,15 +236,15 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await evaluate(`${byId('btn-modal-cancel')}.click()`);
     await openConnection();
     assert.equal(await evaluate(`${consent}.checked`), false, 'canceling and reopening clears the grant');
-    await cdp('Emulation.setDeviceMetricsOverride', { width: 480, height: 360, deviceScaleFactor: 1, mobile: false });
-    try {
-      await waitFor('compact SSH connect dialog', () => evaluate('innerWidth === 480 && innerHeight === 360'));
+    await withSmokeViewport({ cdp, evaluate, waitFor }, { width: 480, height: 360 }, async () => {
       await point('#agent-inspect-consent');
       await point('#btn-open');
       await capture('ssh-inspect-compact');
-    } finally {
-      await cdp('Emulation.clearDeviceMetricsOverride');
-    }
+    });
+    // DOM size alone is not hit-test readiness on Windows — wait until both
+    // controls are physically clickable again before dispatching real clicks.
+    await waitFor('hit-testable SSH connect controls after viewport restore',
+      async () => Boolean(await hitPoint('#agent-inspect-consent') && await hitPoint('#btn-open')), 5000);
     await click('#agent-inspect-consent');
     await click('#btn-open');
     await waitFor('masked SSH password prompt', () => evaluate("Boolean(document.querySelector('#ssh-auth[open] input[type=password]'))"));
