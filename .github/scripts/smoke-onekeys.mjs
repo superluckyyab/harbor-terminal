@@ -90,6 +90,7 @@ export async function smokeOnekeys({ cdp, evaluate, waitFor, capture, fixture, p
   assert.equal(await readFile(vaultPath, 'utf8'), before, 'Cancel keeps the vault untouched');
 
   // ---- New Session: preset select → endpoint edit detaches; connect ----
+  const expectedAuthentications = fixture.authentications + 1;
   await evaluate(`${byId('btn-new-tab')}.click()`);
   await evaluate(`(() => {
     const sel = ${byId('f-onekey')};
@@ -122,6 +123,6 @@ export async function smokeOnekeys({ cdp, evaluate, waitFor, capture, fixture, p
     return rows.some(r => r.textContent.includes('__fixture_ssh_ready__'))
       && !document.getElementById('ssh-auth').open;
   })()`));
-  await waitFor('third fixture authentication', async () => fixture.authentications === 3);
-  assert.equal(fixture.authentications, 3, 'saved password logged in — no second manual auth');
+  await waitFor('one additional fixture authentication', () => fixture.authentications === expectedAuthentications);
+  assert.equal(fixture.authentications, expectedAuthentications, 'saved password logged in without manual auth');
 }

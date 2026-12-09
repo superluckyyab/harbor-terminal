@@ -5,12 +5,14 @@
 
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { stat } from 'node:fs/promises';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const execFileP = promisify(execFile);
 
-export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, agentEnv = process.env }) {
+export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile, agentEnv = process.env }) {
   const byId = (id) => `document.getElementById(${JSON.stringify(id)})`;
 
   async function point(selector) {
@@ -265,11 +267,14 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, agentEnv
   await trustedRightClick('#terminal-area .pane.active');
   await waitFor('terminal context menu', () => evaluate(`Boolean(document.querySelector('.popup-menu'))`));
   const menuText = await evaluate(`[...document.querySelectorAll('.popup-menu button')].map(b => b.textContent).join('|')`);
-  for (const item of ['Copy', 'Paste…', 'Select All', 'Open Remote Filer', 'Rename…', 'Duplicate', 'Reconnect', 'Properties…', 'Close']) {
+  for (const item of ['Copy', 'Paste…', 'Select All', 'Rename…', 'Duplicate', 'Reconnect', 'Properties…', 'Close']) {
     assert.ok(menuText.includes(item), `terminal menu contains ${item}`);
   }
-  assert.equal(await evaluate(`[...document.querySelectorAll('.popup-menu button')].find(b => b.textContent === 'Open Remote Filer').disabled`),
-    true, 'local terminal cannot open a Remote Filer');
+  assert.doesNotMatch(menuText, /filer/i, 'terminal menu no longer exposes the Filer');
+  assert.equal(await evaluate(`Boolean(document.querySelector('#dock-tab-filer, #filer-box, #btn-remote-filer'))`),
+    false, 'Filer panel, tab and context button are absent');
+  assert.deepEqual(await evaluate(`Object.keys(window.harbor).filter(k => /^(filer|sftp)/.test(k))`),
+    [], 'the renderer bridge exposes no graphical browser APIs');
   const propertiesAt = await evaluate(`(() => {
     const b = [...document.querySelectorAll('.popup-menu button')].find(x => x.textContent === 'Properties…');
     const r = b.getBoundingClientRect();
@@ -368,12 +373,16 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, agentEnv
     `!document.getElementById('agent-box').hidden`));
   assert.equal(await evaluate(`document.getElementById('agent-toggle').getAttribute('aria-checked')`),
     'false', 'agent bridge starts disabled');
+  const agentIdle = () => evaluate(`document.getElementById('agent-pending').hidden
+    && !document.getElementById('agent-history') && !document.getElementById('agent-msg').textContent`);
+  assert.equal(await agentIdle(), true, 'idle panel shows no instructions, pending rows or history');
   await trustedClick('#agent-toggle');
   await waitFor('agent bridge enabled', () => evaluate(
     `document.getElementById('agent-toggle').getAttribute('aria-checked') === 'true'`), 15000);
   const agentState = await evaluate(`window.harbor.agentState()`);
   const { cliPath, connectionFile: connFile } = agentState;
   assert.ok(connFile && cliPath, 'agent state exposes cliPath + connection file');
+  assert.equal(Object.hasOwn(agentState, 'history') || Object.hasOwn(agentState, 'auditPath'), false);
   // Auto-discovery: no --connection — the isolated HOME registry finds
   // exactly this one bridge.
   const agentCli = (...args) => execFileP(process.execPath, [cliPath, ...args], { env: agentEnv })
@@ -428,8 +437,18 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, agentEnv
     'approved line must not land on the bottom shell');
   const st = await agentCli('status', prop.id);
   assert.equal(st.status, 'sent');
-  await waitFor('audit row visible', () => evaluate(
-    `[...document.querySelectorAll('#agent-history *')].some(el => el.textContent.includes('sent'))`), 15000);
+  await waitFor('idle Agent panel after delivery', agentIdle);
+  await assert.rejects(stat(path.join(profile, 'agent-audit.v1.jsonl')), { code: 'ENOENT' });
+  // Focus the exact receiver and verify the approved line went through the
+  // same Outline as typed commands, not a separate Agent history.
+  await evaluate(`document.querySelector('#tabs .tab-item[data-sid=${JSON.stringify(chosenId)}] .tab').click()`);
+  await evaluate(`${byId('dock-tab-outline')}.click()`);
+  const outlineHasAgentCmd = (s) => evaluate(`[...document.querySelectorAll('#outline-body li')]
+    .some(li => li.textContent === ${JSON.stringify(s)})`);
+  await waitFor('full approved line in the pinned terminal Outline', () => outlineHasAgentCmd(agentCmd));
+  await evaluate(`${otherTab}?.click()`);
+  assert.equal(await outlineHasAgentCmd(agentCmd), false, 'approved command stays isolated to its terminal');
+  await evaluate(`${byId('dock-tab-agent')}.click()`);
   // Reject path: a second proposal is discarded without any PTY write.
   const prop2 = await agentCli('propose', chosenId, '--command',
     process.platform === 'win32' ? `Write-Output ('__harbor_' + 'agent_no__')`
@@ -450,8 +469,7 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, agentEnv
     `[...document.querySelectorAll('.xterm-rows > div')]
       .some(row => row.textContent.trim() === '__harbor_agent_no__')`),
     false, 'rejected proposal must never type');
-  // Disabling stops the bridge: auto-discovery and the stale explicit
-  // descriptor both fail closed; the audit view stays.
+  // Disabling stops auto-discovery and revokes the stale descriptor.
   await trustedClick('#agent-toggle');
   await waitFor('agent bridge disabled', () => evaluate(
     `document.getElementById('agent-toggle').getAttribute('aria-checked') === 'false'`), 15000);
@@ -462,9 +480,7 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, agentEnv
     [cliPath, '--connection', connFile, 'list'], { env: agentEnv })
     .then(() => null, (err) => err);
   assert.ok(deadExplicit, 'stale descriptor must fail after disable');
-  assert.ok(await evaluate(
-    `[...document.querySelectorAll('#agent-history *')].some(el => el.textContent.includes('sent'))`),
-    'audit history stays visible after disabling');
+  assert.equal(await agentIdle(), true, 'no Agent history remains after disabling');
   await capture('agent-dock');
 
   // ---- Quick Commands: manager + scoped bar send ----
@@ -605,7 +621,6 @@ async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
             }
             for (const [tab, selector, container, action] of [
               ['dock-tab-explorer', '#explorer-list li.quiet', '#explorer-list', '#explorer-gear'],
-              ['dock-tab-filer', '#filer-body .quiet', '#filer-body', '#filer-mode-remote'],
               ['dock-tab-session', '#session-list li.quiet', '#session-list', '#btn-new-session-dock'],
               ['dock-tab-outline', '#outline-body .quiet, #outline-body li', '#outline-body', '#btn-bookmark'],
             ]) {
@@ -629,8 +644,6 @@ async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
               }
               // Pane heads are hidden in compact viewports; the section
               // actions live beside their filter inputs and must stay usable.
-              const menu = el('#filer-menu');
-              if (action === '#filer-mode-remote' && menu) menu.open = true;
               const btn = el(action);
               if (btn) {
                 const b = btn.getBoundingClientRect();
@@ -638,7 +651,6 @@ async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
                   out.push(action + ' is not hit-testable while ' + tab + ' is active');
                 }
               } else out.push(action + ' is missing');
-              if (action === '#filer-mode-remote' && menu) menu.open = false;
             }
             const lock = rect('#st-lock');
             if (!el('#st-lock').contains(document.elementFromPoint(lock.x + lock.width / 2, lock.y + lock.height / 2))) {
@@ -664,7 +676,7 @@ async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
       await capture(`readable-workbench-${width}x${height}`);
     }
     assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem('harbor.dock-tabs.v1'))`),
-      { left: 'filer', right: 'outline' }, 'stacked panel selection persists');
+      { left: 'explorer', right: 'outline' }, 'lower panel selection persists with Explorer above');
   } finally {
     await cdp('Emulation.clearDeviceMetricsOverride');
     if (!await transferHidden()) await evaluate(toggleTransfer);

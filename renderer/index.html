@@ -23,9 +23,8 @@
 <div class="workbench" id="workbench">
   <aside class="dock dock-left" id="dock-left">
     <div class="dock-section" id="dock-left-upper">
-    <div class="dock-tabs" role="tablist" aria-label="Explorer and Filer panels">
+    <div class="dock-tabs" role="tablist" aria-label="Explorer panel">
       <button type="button" class="panel-tab active" id="dock-tab-explorer" role="tab" aria-selected="true" aria-controls="explorer-box" data-dock-side="left" data-dock-panel="explorer">Explorer</button>
-      <button type="button" class="panel-tab" id="dock-tab-filer" role="tab" aria-selected="false" aria-controls="filer-box" data-dock-side="left" data-dock-panel="filer" tabindex="-1">Filer</button>
     </div>
     <section class="pane-box" id="explorer-box" role="tabpanel" aria-labelledby="dock-tab-explorer">
       <header class="pane-head"><span class="sq sq-pink"></span>Explorer</header>
@@ -34,46 +33,6 @@
         <button type="button" class="pt-btn" id="explorer-gear" title="Explorer" aria-label="Explorer actions">…</button>
       </div>
       <ul class="dock-list" id="explorer-list"></ul>
-    </section>
-    <section class="pane-box" id="filer-box" role="tabpanel" aria-labelledby="dock-tab-filer" hidden>
-      <header class="pane-head"><span class="sq sq-blue"></span>Filer</header>
-      <div class="filer-toolbar">
-        <input class="filter" id="filer-filter" type="text" placeholder="Filter" aria-label="Filter filer">
-        <button type="button" class="pt-btn" id="filer-up" title="Up" disabled>↑</button>
-        <button type="button" class="pt-btn" id="filer-refresh" title="Refresh" disabled>↻</button>
-        <details class="pt-menu" id="filer-menu">
-          <summary class="pt-btn" title="Filer actions" aria-label="Filer actions">…</summary>
-          <div class="pt-menu-list">
-            <button type="button" class="pt-btn seg active" id="filer-mode-local" title="Local files">Local</button>
-            <button type="button" class="pt-btn seg" id="filer-mode-remote" title="Remote files (SFTP)">Remote</button>
-            <button type="button" class="pt-btn" id="filer-open" title="Choose folder">Open…</button>
-          </div>
-        </details>
-      </div>
-      <div class="filer-remote-bar" id="filer-remote-bar" hidden>
-        <span class="quiet" id="rf-status">Not connected</span>
-        <span class="filer-remote-actions">
-          <button type="button" class="pt-btn" id="rf-connect">Connect</button>
-          <button type="button" class="pt-btn" id="rf-disconnect" hidden>Disconnect</button>
-          <button type="button" class="pt-btn" id="rf-upload" hidden>Upload…</button>
-          <button type="button" class="pt-btn" id="rf-goto" hidden>Go to path…</button>
-          <button type="button" class="pt-btn" id="rf-terminal" hidden>Terminal folder</button>
-        </span>
-      </div>
-      <div class="filer-actions" id="filer-actions" hidden>
-        <button type="button" class="pt-btn" id="fa-mkdir" title="New folder">+Dir</button>
-        <button type="button" class="pt-btn" id="fa-create" title="New empty file">+File</button>
-        <button type="button" class="pt-btn" id="fa-copy" title="Copy selected file" hidden>Copy…</button>
-        <button type="button" class="pt-btn" id="fa-rename" title="Rename selected" hidden>Rename…</button>
-        <button type="button" class="pt-btn btn-danger" id="fa-delete" title="Delete selected" hidden>Delete…</button>
-      </div>
-      <form class="filer-form" id="filer-form" hidden>
-        <input type="text" id="filer-form-name" maxlength="255" autocomplete="off" spellcheck="false" placeholder="name">
-        <button type="submit" class="pt-btn" id="filer-form-ok">OK</button>
-        <button type="button" class="pt-btn" id="filer-form-cancel">Cancel</button>
-      </form>
-      <div class="filer-crumbs quiet" id="filer-crumbs" hidden></div>
-      <div class="dock-body dock-empty" id="filer-body"><span class="quiet">No folder</span></div>
     </section>
     </div>
     <div id="resize-left-split" class="dock-grip grip-left-split" role="separator" tabindex="0" aria-label="Resize the lower sidebar group" aria-orientation="horizontal" aria-controls="dock-left-lower"></div>
@@ -107,10 +66,8 @@
           <button type="button" id="agent-download" class="btn">Download Skill…</button>
         </div>
         <div id="agent-error" class="okm-error" role="alert" hidden></div>
-        <div class="quiet">Save the skill folder in <code>~/.dsh/skills</code> (or <code>$DSH_HOME/skills</code>), then ask dsh to use <code>harbor-terminal</code>.</div>
         <div id="agent-msg" class="quiet agent-msg" role="status" aria-live="polite"></div>
-        <div id="agent-pending" class="agent-list"></div>
-        <div id="agent-history" class="agent-list"></div>
+        <div id="agent-pending" class="agent-list" hidden></div>
       </div>
     </section>
     </div>
@@ -133,7 +90,6 @@
           <span class="ctx-sep">▸</span>
           <span id="ctx-target" class="ctx-target">no session</span>
           <span class="ctx-spacer"></span>
-          <button type="button" id="btn-remote-filer" class="ctx-btn" title="Open Remote Filer" aria-label="Open Remote Filer" disabled>▤</button>
           <button type="button" id="btn-reconnect" class="ctx-btn" title="Reconnect" aria-label="Reconnect" disabled>↻</button>
         </span>
       </div>
@@ -208,10 +164,9 @@
   <header class="pane-head transfer-head">
     <span class="sq transfer-dot" aria-hidden="true"></span>Transfer
     <span class="quiet" id="transfer-empty">No file transfers.</span>
-    <span class="pane-tools"><button type="button" class="pt-btn" id="transfer-clear" disabled>Clear finished</button>
-      <button type="button" class="pt-btn" id="transfer-hide" title="Hide Transfer" aria-label="Hide Transfer">×</button></span>
+    <span class="pane-tools"><button type="button" class="pt-btn" id="transfer-hide" title="Hide Transfer" aria-label="Hide Transfer">×</button></span>
   </header>
-  <ol id="transfer-jobs" aria-label="Recent file transfers"></ol>
+  <ol id="transfer-jobs" aria-label="Current transfer"></ol>
 </section>
 <div class="quickbar" id="quickbar" hidden>
   <details id="qb-options" class="pt-menu">
@@ -450,6 +405,10 @@
     </div>
     <div class="connect-error" id="connect-error" hidden role="alert"></div>
     <div class="modal-actions">
+      <label id="agent-inspect-option" class="agent-inspect-option" hidden
+        title="Enable Local CLI in Agent first. Grants connection/upload status and direct terminal command execution without further prompts until this connection closes, Harbor locks, or Local CLI turns off.">
+        <input id="agent-inspect-consent" type="checkbox"> Allow Local CLI to control this terminal
+      </label>
       <button type="button" id="btn-modal-cancel" class="btn">Cancel</button>
       <button type="submit" id="btn-open" class="btn btn-primary">Connect</button>
     </div>

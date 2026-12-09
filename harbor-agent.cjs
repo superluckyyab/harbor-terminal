@@ -3,9 +3,12 @@
 
 // Harbor Terminal agent CLI — standalone, Node stdlib only.
 //   node harbor-agent.cjs [--connection FILE] list
+//   node harbor-agent.cjs [--connection FILE] exec SESSION_ID --command LINE
+//   node harbor-agent.cjs [--connection FILE] exec SESSION_ID --stdin
 //   node harbor-agent.cjs [--connection FILE] propose SESSION_ID --command LINE
 //   node harbor-agent.cjs [--connection FILE] propose SESSION_ID --stdin
 //   node harbor-agent.cjs [--connection FILE] status PROPOSAL_ID
+//   node harbor-agent.cjs [--connection FILE] inspect SESSION_ID
 // Without --connection, the app-private discovery registry under
 // ~/.harbor-terminal/agent-v1 is scanned for exactly one responding
 // bridge; anything else needs the explicit descriptor.
@@ -29,11 +32,15 @@ const REG_NAME = /^[0-9a-f]{16}\.json$/;
 
 const USAGE = `Usage:
   node harbor-agent.cjs [--connection FILE] list
+  node harbor-agent.cjs [--connection FILE] exec SESSION_ID (--command LINE | --stdin)
   node harbor-agent.cjs [--connection FILE] propose SESSION_ID (--command LINE | --stdin)
   node harbor-agent.cjs [--connection FILE] status PROPOSAL_ID
-Prints JSON to stdout. propose queues a command for review in Harbor —
-it never executes anything itself. Without --connection, exactly one
-running bridge is auto-discovered from ~/.harbor-terminal/agent-v1.`;
+  node harbor-agent.cjs [--connection FILE] inspect SESSION_ID
+Prints JSON to stdout. exec immediately sends a command to a built-in SSH
+terminal authorized for Local CLI control at Connect. propose queues a command
+for review in Harbor. inspect reads connection/upload status for authorized
+sessions. Without --connection, exactly one running bridge is auto-discovered
+from ~/.harbor-terminal/agent-v1.`;
 
 function defaultAgentDiscoveryDir() {
   return path.join(os.homedir(), '.harbor-terminal', 'agent-v1');
@@ -272,15 +279,18 @@ function parseArgs(argv) {
   }
   const op = args[0];
   if (op === 'list' && args.length === 1) return { connectionFile, req: { op: 'list' } };
-  if (op === 'propose' && args.length >= 3) {
+  if ((op === 'exec' || op === 'propose') && args.length >= 3) {
     const sessionId = args[1];
     if (args[2] === '--command' && args.length === 4) {
-      return { connectionFile, req: { op: 'propose', sessionId, command: args[3] } };
+      return { connectionFile, req: { op, sessionId, command: args[3] } };
     }
     if (args[2] === '--stdin' && args.length === 3) {
-      return { connectionFile, stdin: true, req: { op: 'propose', sessionId } };
+      return { connectionFile, stdin: true, req: { op, sessionId } };
     }
     throw new Error(USAGE);
+  }
+  if (op === 'inspect' && args.length === 2) {
+    return { connectionFile, req: { op: 'inspect', sessionId: args[1] } };
   }
   if (op === 'status' && args.length === 2) {
     return { connectionFile, req: { op: 'status', id: args[1] } };

@@ -4,8 +4,8 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
 
 - WindTerm-inspired workbench layout: menu bar (Session/Edit/Search/
   Selection/Goto/View/Mode/Tool/Window/Help), a single stacked left
-  sidebar (Explorer + Filer above, Session + Outline + Agent below, each
-  pair behind persistent panel tabs), Sender + Shell bottom dock,
+  sidebar (Explorer above; Session, Outline, and Agent below with the
+  selected tab remembered), Sender + Shell bottom dock,
   context row, and an unclipped status strip
 - Multiple terminal tabs (create, switch, close) plus a two-column split view
 - Local interactive shell (system default shell per platform)
@@ -43,46 +43,21 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   job per window from a compact dialog that pins the exact target and
   payload (1–100 rounds, second-resolution waits, 24h cap) — cancelable
   with the same Cancel, never persisted
-- Agent dock (left sidebar, lower group): optional local CLI bridge that lets a
-  same-machine agent (e.g. DeepSeek Harness) *propose* shell lines for a
-  chosen terminal — a real user reviews the exact command and target and
-  approves each send in Harbor, with an append-only audit log. Off by
-  default, never reads terminal output; see [docs/agent-cli.md](docs/agent-cli.md)
+- Agent dock (left sidebar, lower group): optional local CLI bridge for a
+  same-machine agent (e.g. DeepSeek Harness). A built-in SSH connection can
+  be authorized once at Connect for unattended status queries and direct
+  terminal command execution; other terminals can still use per-command
+  proposals reviewed in Harbor. No separate Agent send history or audit file
+  is written: echoed commands can appear in that terminal's Outline.
+  Off by default, never shares terminal output with the CLI; see
+  [docs/agent-cli.md](docs/agent-cli.md)
 - Focus Mode and per-dock View toggles
 - Disconnect banner with manual Enter/button reconnect per session
-- Local Filer: native folder chooser, directory-first listing of one
-  chosen folder (enter subdirectories, up, refresh, filter, select), capped
-  at 500 entries. Current-directory CRUD only: new folder, new empty file
-  (create-exclusive), copy a file to a new exclusive name, and move a file
-  or *empty* folder to the system Trash after a native confirmation —
-  symlinks are refused, no rename/move, no recursion, files are never
-  opened or launched
-- Remote SFTP Filer: graphical browse/download/upload bound to a live SSH
-  or SFTP tab, opened directly from the terminal context row or right-click
-  menu. The built-in SSH client reuses the authenticated connection;
-  System OpenSSH uses a separate `ssh -s sftp` channel in BatchMode with
-  the configured keys or agent. Drop files or entire folders into the
-  Remote Filer or onto an SSH pane after a native confirmation. Nested
-  and empty folders are preserved; existing files are not overwritten.
-  The Remote Filer follows the selected SSH/SFTP terminal: selecting
-  another live SSH tab swaps the browser to that connection, a non-SSH
-  selection shows no remote listing, and an explicit Disconnect stops
-  following until Connect or Remote is chosen again. When the shell
-  reports its working directory (OSC 7 `file://…` or OSC 1337
-  `CurrentDir=…`), the Filer lists that path on the same pinned
-  connection — the reported authority is never used as an endpoint —
-  otherwise it starts in the SFTP login directory. `Go to path…`
-  navigates to an absolute path you type (run `pwd` in the terminal and
-  paste it when the shell does not report one); `Terminal folder`
-  resumes following the reported directory after manual browsing.
-  Listings are capped at 500 entries. Picker-based SFTP file transfers
-  remain single-file, capped at 64 MiB; remote entries of
-  kind `link` are refused. Current-directory
-  CRUD: new folder, touch (create-exclusive empty file), standard v3
-  rename (never overwrites an existing target), and remove/rmdir of a
-  single file or empty folder — always after an explicit native
-  confirmation naming host + path; no recursive delete. One remote browser per
-  window, torn down with its session
+- Drop files or folders directly onto a live SSH or SFTP terminal to upload
+  them. Nested and empty folders are preserved; existing files are not
+  overwritten. The built-in SSH client reuses the authenticated
+  connection; System OpenSSH opens a separate `ssh -s sftp` process in
+  BatchMode using configured keys or an SSH agent.
 - Session management: saved-session one-click open/group/rename/actions,
   rename a tab's display name, duplicate an active
   session (tunnels excluded — each would rebind the same port), and an
@@ -106,8 +81,8 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   sshd `GatewayPorts` policy applies, trusted servers only), and dynamic
   (`-D` SOCKS) modes; all binds fixed to 127.0.0.1, `ssh_config` bypassed
   via `-F none`, forwards run in visible PTY tabs
-- Structured ProxyJump on SSH sessions (`-J`), carried into that tab's
-  remote SFTP browser; saved in SSH profiles and workspaces
+- Structured ProxyJump on SSH sessions (`-J`), inherited by drag-and-drop
+  uploads and saved in SSH profiles and workspaces
 - tmux attach on macOS: `tmux attach-session -t =<name>` or
   create-or-attach (`new-session -A -s`) from the fixed trusted binary
   paths; closing the tab detaches the client only — no server management.
@@ -166,19 +141,16 @@ listed above.
 
 ### SSH file transfers
 
-- **Transfer dock:** SFTP/ZMODEM drops and Remote Filer uploads/downloads open the
-  bottom Transfer dock. Uploads require a native confirmation naming the SSH
-  target and remote directory. The dock shows byte progress, observed
-  average rate and time remaining when known, and the SSH target. Use
-  **View → Transfer** to reopen it. Hiding it does not cancel; **Cancel**
-  stops the job's SFTP channel without dropping the SSH session or Remote
-  Filer. A canceled or failed upload can leave partial files or folders on
-  the server. One SFTP transfer is active per window; only the last 20 jobs
-  are kept in memory. **Clear finished** clears history, and locking clears
-  the dock.
-- **SFTP drop:** Drop files and folders on an SSH pane or in Remote Filer.
-  The confirmation names the host and the matching Filer directory, or
-  the SFTP login directory if no matching Filer is connected. Harbor does
+- **Transfer dock:** SFTP drops and their ZMODEM fallback open the bottom
+  Transfer dock. It shows progress, rate and time remaining when known,
+  and the SSH target. One drop job can be active per window. Only the current
+  job or its result is shown; the next transfer replaces the result. Use
+  **View → Transfer** to reopen the dock. Hiding it does not cancel an
+  upload; closing a finished result dismisses it. **Cancel** stops the job
+  without dropping the SSH session. A canceled or failed upload can leave
+  partial files or folders on the server.
+- **SFTP drop:** Drop files and folders onto a live SSH or SFTP terminal.
+  Confirm the host and SFTP login directory before any upload. Harbor does
   not guess the shell's current directory. Drop limits are 256 selected
   paths, 4,096 total entries, 32 nested levels, and just under 4 GiB of
   file data. Links and special files are not uploaded. On a built-in SSH
@@ -213,9 +185,8 @@ listed above.
 
 This is **not** a WindTerm clone and does not claim parity. Notable gaps:
 
-- The remote Filer has recursive SFTP drop uploads, but no recursive
-  download/delete, SFTP resume, chmod, or list multi-select.
-- Local Filer has no rename/move (no safe cross-platform no-replace)
+- No graphical local or remote file browser. Use an interactive SFTP tab,
+  SCP, ZMODEM, or terminal drag-and-drop uploads.
 - Tunnels: loopback-bound local forwards, remote (`-R`) server-side
   binds (sshd `GatewayPorts` policy may override), and dynamic (`-D`)
   SOCKS on 127.0.0.1; `ssh_config` is bypassed so user-defined

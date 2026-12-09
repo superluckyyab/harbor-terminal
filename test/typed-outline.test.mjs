@@ -165,18 +165,94 @@ test('command publishes when its marker died between submit and echo', () => {
 test('unsupported CSI/SS3 tails never enter the edited line', () => {
   const h = harness();
   h.rec.input('ec');
-  h.rec.input('\x1b[8;24;80t'); // xterm window-op: consume whole, cancel line
-  h.rec.input('ho hi\r');
-  // 'ec' was discarded as uncertain; '8;24;80t' never entered the line and
-  // the fresh 'ho hi' tail is proven by the colored/plain echo.
+  h.rec.input('\x1b[8;24;80t'); // xterm window-op: consumed whole, line poisoned
+  h.rec.input('ho hi\r'); // submit while uncertain drops the whole command
   h.rec.output('$ echo hi\r\n');
-  assert.deepEqual(h.commands, [['ho hi', 1]]);
+  assert.deepEqual(h.commands, []);
+  // Next line recovers normally.
+  h.rec.input('echo ok\r');
+  h.rec.output('$ echo ok\r\n');
+  assert.deepEqual(h.commands, [['echo ok', 1]]);
   const h2 = harness();
   h2.rec.input('ec');
-  h2.rec.input('\x1bOP'); // SS3 F1 — consumed, line canceled
+  h2.rec.input('\x1bOP'); // SS3 F1 — consumed, line poisoned
   h2.rec.input('ho yo\r');
   h2.rec.output('$ echo yo\r\n');
-  assert.deepEqual(h2.commands, [['ho yo', 1]]);
+  assert.deepEqual(h2.commands, []);
+});
+
+test('uncertain edit: suffix can never prove against unrelated echo', () => {
+  // The dev.19 repro: 'his' + unknown CSI + 'tory' must not publish 'tory'.
+  const h = harness();
+  h.rec.input('his');
+  h.rec.input('\x1b[8;24;80t');
+  h.rec.input('tory\r');
+  h.rec.output('$ history\r\n');
+  assert.deepEqual(h.commands, [], 'suffix fragment must never record');
+  assert.deepEqual(h.discarded, []);
+});
+
+test('uncertain edit recovers on Ctrl+C and on the next Enter', () => {
+  const h = harness();
+  h.rec.input('ab');
+  h.rec.input('\x1b[?25l'); // unknown CSI — poisoned
+  h.rec.input('cd\r'); // dropped while uncertain
+  h.rec.output('$ cd\r\n');
+  assert.deepEqual(h.commands, []);
+  h.rec.input('ef\r'); // fresh line records normally
+  h.rec.output('$ ef\r\n');
+  assert.deepEqual(h.commands, [['ef', 1]]);
+
+  const h2 = harness();
+  h2.rec.input('ab');
+  h2.rec.input('\x1b[?25l');
+  h2.rec.input('\x03'); // Ctrl+C clears editing/uncertain/echo as fresh line
+  h2.rec.input('gh\r');
+  h2.rec.output('$ gh\r\n');
+  assert.deepEqual(h2.commands, [['gh', 1]]);
+});
+
+test('full command with focus reply split across output chunks', () => {
+  const h = harness();
+  h.rec.input('history\r');
+  h.rec.output('\x1b[I'); // focus-in reply arrives first — stripped as TERM_REPLY
+  h.rec.output('$ hist');
+  h.rec.output('ory\r\n');
+  assert.deepEqual(h.commands, [['history', 1]]);
+});
+
+test('cursor-left editing and overflow suffix never record', () => {
+  const h = harness();
+  h.rec.input('eco\x1b[Dh\x1b[C hi\r'); // left-insert 'h', right — 'echo hi'
+  h.rec.output('$ echo hi\r\n');
+  assert.deepEqual(h.commands, [['echo hi', 1]]);
+
+  // LINE_BOUND overflow poisons the line: a surviving suffix cannot record.
+  const h2 = harness();
+  h2.rec.input('x'.repeat(1100));
+  h2.rec.input('tail\r');
+  h2.rec.output('$ tail\r\n');
+  assert.deepEqual(h2.commands, []);
+});
+
+test('approvedCommand queues echo proof independently of typing', () => {
+  const h = harness();
+  // No publish without a matching shell echo.
+  h.rec.approvedCommand('ls -la');
+  h.rec.output('unrelated output\r\n');
+  h.fireAll();
+  assert.deepEqual(h.commands, []);
+  assert.deepEqual(h.discarded, [1]);
+
+  const h2 = harness();
+  h2.rec.input('partial ty'); // in-progress typing is cleared, never merged
+  h2.rec.approvedCommand('git status');
+  h2.rec.output('$ git status\r\n'); // echo proves the approved line
+  assert.deepEqual(h2.commands, [['git status', 1]]);
+  // A subsequent typed line still records normally.
+  h2.rec.input('pwd\r');
+  h2.rec.output('$ pwd\r\n');
+  assert.deepEqual(h2.commands, [['git status', 1], ['pwd', 2]]);
 });
 
 test('dispose clears pending timers and discards markers', () => {

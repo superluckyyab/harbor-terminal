@@ -1,13 +1,13 @@
 'use strict';
 
-// Agent proposal control: main-owned state for the local CLI bridge.
-// The bridge transports proposals only; a real user reviews and approves
-// inside Harbor. This module is dependency-injected (sessions accessor,
-// writer, clock, notifier) so every rule is unit-testable without
-// Electron, a PTY, or a real socket.
+// Agent control: main-owned state for the local CLI bridge.
+// The bridge transports proposals, scoped status, and direct command execution
+// for built-in SSH connections explicitly authorized at creation. Other commands
+// still require review inside Harbor. This module is dependency-injected
+// (sessions accessor, writer, clock, notifier) so every rule is unit-testable
+// without Electron, a PTY, or a real socket.
 
 const crypto = require('node:crypto');
-const { appendAudit, readAudit } = require('./agent-audit.cjs');
 
 const PROPOSE_MAX_BYTES = 4096;          // exact command, UTF-8
 const PENDING_MAX = 24;
@@ -41,7 +41,7 @@ function remoteEndpoint(remote) {
   return `${remote.user ? `${remote.user}@` : ''}${host}${suffix}`;
 }
 
-// Can this exact main session entry accept an approved line right now?
+// Can this exact main session entry accept an agent line right now?
 // `ready` comes from the renderer sync snapshot (live, shell up);
 // `locked` from the caller. Only local/tmux and authenticated built-in
 // SSH in UTF-8 — never OpenSSH pre-login, raw sockets, SFTP, tunnels, or
@@ -56,19 +56,16 @@ function entryCanPropose(entry, { ready, locked }) {
 }
 
 function createAgentControl({
-  auditPath,
   getEntry,          // (id) -> live main session entry | undefined
   entries,           // () -> iterable of [id, entry]
   locked = () => false,
-  writeLine,         // (entry, `${command}\r`) -> true | false | throws
+  writeLine,         // (entry, `${command}\r`, sessionId) -> true | false | throws
+  canInspect = () => false, // main-owned grant: exact live builtin-SSH entry
+  getUpload = () => null,   // main-owned live upload display snapshot
   now = () => Date.now(),
   expiryMs = EXPIRY_MS,
   onChanged = () => {},
-  // Audit appender, injectable for tests; production appends + fsyncs on
-  // the same FD with cap/reserve semantics (see agent-audit.cjs).
-  appendRecord = null,
 }) {
-  const auditAppend = (record, opts) => (appendRecord || appendAudit)(auditPath, record, opts);
   const pending = new Map();   // id -> proposal {…, entry, status, timer}
   const finished = [];         // bounded ring of terminal statuses
   const synced = new Map();    // sessionId -> {title, ready} from renderer
@@ -82,17 +79,14 @@ function createAgentControl({
     proposedAt: p.proposedAt, expiresAt: p.expiresAt, status: p.status,
   });
 
-  const finish = (p, status, extra = {}) => {
+  const finish = (p, status) => {
     clearTimeout(p.timer);
     pending.delete(p.id);
     p.status = status;
-    finished.push({
-      id: p.id, session: { ...p.session }, command: p.command,
-      at: iso(), status,
-    });
+    finished.push({ id: p.id, sessionId: p.session.id, status });
     if (finished.length > FINISHED_MAX) finished.splice(0, finished.length - FINISHED_MAX);
     onChanged();
-    return { ok: true, id: p.id, sessionId: p.session.id, status, ...extra };
+    return { ok: true, id: p.id, sessionId: p.session.id, status };
   };
 
   // A pending proposal dies at its deadline whether or not the timer has
@@ -112,23 +106,59 @@ function createAgentControl({
       || sanitizeTitle(entry.label)
       || remoteEndpoint(entry.remote)
       || id;
+    const canPropose = entryCanPropose(entry, { ready, locked: locked() });
+    const granted = inspectable(entry);
     return {
       id,
       title,
       kind: typeof entry.kind === 'string' ? entry.kind : '',
       endpoint: entry.remote ? remoteEndpoint(entry.remote) : '',
       ready,
-      canPropose: entryCanPropose(entry, { ready, locked: locked() }),
+      canPropose,
+      canInspect: granted,
+      canExec: granted && canPropose,
     };
   };
+
+  // Whitelist projection for a live upload display: phase + safe counters
+  // only — strings, paths, tokens, and errors never cross the bridge.
+  function projectUpload(display) {
+    if (!display || typeof display !== 'object') return null;
+    const phase = display.phase === 'waiting' || display.phase === 'running'
+      ? display.phase : null;
+    if (!phase) return null;
+    const int = (v, dflt) => Number.isSafeInteger(v) && v >= 0 ? v : dflt;
+    return {
+      phase,
+      bytes: int(display.bytes, 0),
+      totalBytes: int(display.total, null),
+    };
+  }
+
+  // Connection grant: exact live builtin-SSH entry, unlocked, and the
+  // main-side epoch grant — never a renderer synced flag. It scopes both
+  // metadata inspection and, when the shell is writable, direct execution.
+  function inspectable(entry) {
+    return !locked() && entry?.kind === 'ssh' && entry.builtinSsh === true
+      && canInspect(entry) === true;
+  }
 
   return {
     // ---- external request surface (bridge dispatch target) ----
     handle(req) {
       if (!req || typeof req !== 'object') return { ok: false, error: 'bad request' };
       if (req.op === 'list') return { ok: true, sessions: this.list() };
+      if (req.op === 'exec') return this.exec(req.sessionId, req.command);
       if (req.op === 'propose') return this.propose(req.sessionId, req.command);
       if (req.op === 'status') return this.status(req.id);
+      if (req.op === 'inspect') {
+        // Metadata only: the request carries no command/path/extra keys.
+        const keys = Object.keys(req);
+        if (keys.some((k) => !['v', 'token', 'op', 'sessionId'].includes(k))) {
+          return { ok: false, error: 'unsupported operation' };
+        }
+        return this.inspect(req.sessionId);
+      }
       // 'approve' and everything else: never an external operation.
       return { ok: false, error: 'unsupported operation' };
     },
@@ -140,6 +170,27 @@ function createAgentControl({
         out.push(row);
       }
       return out;
+    },
+
+    exec(sessionId, command) {
+      if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(sessionId)) {
+        return { ok: false, error: 'invalid session id' };
+      }
+      if (!validCommand(command)) {
+        return { ok: false, error: 'command must be one printable line (≤4 KiB UTF-8)' };
+      }
+      const entry = getEntry(sessionId);
+      if (!entry) return { ok: false, error: 'no such live session' };
+      if (!rowFor(sessionId, entry).canExec) {
+        return { ok: false, error: 'session cannot accept direct execution' };
+      }
+      let status;
+      try {
+        status = writeLine(entry, `${command}\r`, sessionId) === true ? 'sent' : 'not-sent';
+      } catch {
+        status = 'delivery-unknown';
+      }
+      return { ok: true, sessionId, status };
     },
 
     propose(sessionId, command) {
@@ -172,13 +223,32 @@ function createAgentControl({
       return { ok: true, id: p.id, sessionId: p.session.id, status: 'pending', expiresAt: p.expiresAt };
     },
 
+    // Scoped read-only status: connection phase plus the live native
+    // pane-drop upload counters. Never writes, never touches the terminal,
+    // never returns paths, names, tokens, or raw output.
+    inspect(sessionId) {
+      if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(sessionId)) {
+        return { ok: false, error: 'invalid session id' };
+      }
+      const entry = getEntry(sessionId);
+      if (!entry || !inspectable(entry)) {
+        return { ok: false, error: 'session is not authorized for inspection' };
+      }
+      const upload = projectUpload(getUpload(entry));
+      return {
+        ok: true, sessionId,
+        connection: entry.sshStarting === true ? 'connecting' : 'connected',
+        upload,
+      };
+    },
+
     status(id) {
       const p = livePending(id);
       if (p) {
         return { ok: true, id: p.id, sessionId: p.session.id, status: 'pending', expiresAt: p.expiresAt };
       }
       const f = finished.find((r) => r.id === id);
-      if (f) return { ok: true, id: f.id, sessionId: f.session.id, status: f.status };
+      if (f) return { ok: true, id: f.id, sessionId: f.sessionId, status: f.status };
       return { ok: false, error: 'unknown proposal' };
     },
 
@@ -189,6 +259,7 @@ function createAgentControl({
         const dup = finished.find((r) => r.id === id);
         return { ok: false, error: dup ? `already ${dup.status}` : 'unknown proposal' };
       }
+      if (p.dispatching) return { ok: false, error: 'review already in progress' };
       if (action === 'reject') return finish(p, 'rejected');
       if (action !== 'approve') return { ok: false, error: 'unknown action' };
       // Re-verify the exact entry object and full eligibility at click
@@ -199,36 +270,18 @@ function createAgentControl({
       if (!entryCanPropose(entry, { ready, locked: locked() })) {
         return finish(p, 'not-sent');
       }
-      // Fail closed: reserve room, append + flush the dispatch record
-      // BEFORE touching the terminal. No write without a durable audit.
-      const record = {
-        v: 1, type: 'dispatch', id: p.id, at: iso(),
-        session: p.session, command: p.command, state: 'dispatching',
-      };
-      // Cap + reserve are enforced inside the append on the same opened
-      // FD — a missing/full/foreign audit file fails closed, nothing sent.
-      try {
-        auditAppend(record, { reserve: true });
-      } catch (err) {
-        return finish(p, 'not-sent', {
-          reason: `audit unavailable: ${String(err && err.message ? err.message : err).slice(0, 120)}`,
-        });
-      }
-      // Instant review: audit, write and outcome are one synchronous chain.
+      // Reentrancy guard: a writer that synchronously re-enters review for
+      // the same proposal must not produce a second wire write.
+      p.dispatching = true;
+      // Instant review: eligibility checks, the single wire write and the
+      // terminal status are one synchronous chain — no persistence layer.
       let status;
       try {
-        status = writeLine(entry, `${p.command}\r`) === true ? 'sent' : 'not-sent';
+        status = writeLine(entry, `${p.command}\r`, p.session.id) === true ? 'sent' : 'not-sent';
       } catch {
         status = 'delivery-unknown';
       }
-      // Best-effort outcome link (no cap reserve — it was counted already).
-      // If this append fails the dispatching record stays on disk; the
-      // reply still reports the true wire status plus a visible warning.
-      let auditWarning;
-      try {
-        auditAppend({ v: 1, type: 'outcome', id: p.id, at: iso(), status }, { reserve: false });
-      } catch { auditWarning = 'wire result sent but the outcome record could not be appended'; }
-      return finish(p, status, auditWarning ? { auditWarning } : {});
+      return finish(p, status);
     },
 
     // ---- renderer sync + lifecycle ----
@@ -257,8 +310,7 @@ function createAgentControl({
     },
 
     // Bridge revoked (disable/lock/destroy/quit): pending die and the
-    // in-memory finished statuses go with them — durable history lives in
-    // the audit file only.
+    // in-memory finished statuses go with them — nothing is persisted.
     clearPending() {
       for (const [pid, p] of [...pending]) finish(p, 'expired');
       finished.length = 0;
@@ -267,12 +319,6 @@ function createAgentControl({
     pendingList() {
       return [...pending.values()].map(publicRow);
     },
-
-    history() {
-      return finished.slice(-FINISHED_MAX).map((r) => ({ ...r, session: { ...r.session } }));
-    },
-
-    readAudit(max) { return readAudit(auditPath, max); },
 
     destroy() {
       for (const p of pending.values()) clearTimeout(p.timer);

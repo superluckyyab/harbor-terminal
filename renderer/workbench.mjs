@@ -26,7 +26,6 @@ export function cleanDockSizes(raw) {
 export function cleanDockTabs(raw) {
   const out = { left: 'explorer', right: 'session' };
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return out;
-  if (raw.left === 'filer') out.left = 'filer';
   if (raw.right === 'outline' || raw.right === 'agent') out.right = raw.right;
   return out;
 }

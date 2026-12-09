@@ -143,7 +143,7 @@ test('ssh and sftp descriptors expose ssh executable in remote metadata', () => 
     { host: s.remote.host, user: s.remote.user, port: s.remote.port },
     { host: 'example.com', user: null, port: 22 });
   const f = resolveSftp({ host: '10.0.0.5', user: 'alice', port: '2222' }, 'darwin');
-  // The interactive tab is the sftp CLI, but the remote filer always spawns
+  // The interactive tab is the sftp CLI, but the drop upload spawns
   // the subsystem through ssh -s.
   assert.equal(f.executable, '/usr/bin/sftp');
   assert.equal(f.remote.executable, '/usr/bin/ssh');

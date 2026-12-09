@@ -44,8 +44,23 @@ export function attachShellOutline(term, onChange) {
       // as a space; wrapped continuation joins without a separator.
       if (i > startLine && !line.isWrapped && text) text += ' ';
       const isLast = i === endLine;
-      const endCol = isLast ? buf.cursorX : line.length;
       const start = i === startLine ? startCol : 0;
+      let endCol;
+      if (isLast) {
+        // The cursor can sit anywhere after editing — the command extends
+        // to the last contiguous occupied cell at or right of it, never
+        // across a blank gap. A cursor parked before B still reads from B.
+        endCol = Math.min(Math.max(buf.cursorX | 0, 0), line.length);
+        if (endCol < start) endCol = start;
+        while (endCol < line.length) {
+          const cell = typeof line.getCell === 'function' ? line.getCell(endCol) : null;
+          const occupied = cell && (cell.getChars() !== '' || cell.getWidth() === 0);
+          if (!occupied) break;
+          endCol += 1;
+        }
+      } else {
+        endCol = line.length;
+      }
       if (endCol > start) {
         const next = isLast ? null : buf.getLine(i + 1);
         // Trim only when the next line is not a continuation; preserve

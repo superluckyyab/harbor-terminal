@@ -7,7 +7,6 @@ const { resolveSession, validateSerialPath, validateIdentityFile, defaultEnv, de
 const { makeDecoder, encodeText } = require('./terminal-codec.cjs');
 const { createSocketTransport, createSerialTransport } = require('./transport.cjs');
 const { SerialPort } = require('serialport');
-const filer = require('./local-filer.cjs');
 const sftp = require('./sftp-client.cjs');
 const { createSessionLog, autoLogFileName } = require('./session-log.cjs');
 const scp = require('./scp-client.cjs');
@@ -25,7 +24,6 @@ const { uploadZmodemExec } = require('./zmodem-exec.cjs');
 const { planSftpDrop, uploadSftpDrop } = require('./sftp-drop.cjs');
 const { startAgentBridge, defaultAgentDiscoveryDir } = require('./agent-bridge.cjs');
 const { createAgentControl } = require('./agent-control.cjs');
-const { HISTORY_MAX: AGENT_HISTORY_MAX } = require('./agent-audit.cjs');
 const os = require('node:os');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -51,14 +49,6 @@ function dropAutoLog() {
   autoLog = null;
   autoLogToken += 1;
 }
-// Per-window local filer state: { root, rel, chain } where root is the
-// realpath of the user-chosen directory and chain serializes async work so
-// concurrent IPC can't race navigation. Never persisted anywhere.
-const filerStates = new Map(); // webContentsId -> state
-// One remote SFTP browser per window: { client, cwd, sessionId, chain }.
-// cwd is a server-side POSIX path; the session id pins it to a live,
-// user-selected ssh/sftp tab — the filer can never choose its own host.
-const remoteStates = new Map();
 const scpStates = new Map(); // wcId -> { sessionId, kill() } — one SCP transfer per window
 // One binary modem transfer per window: { sessionId, codec, timer, saveAs,
 // finish(result) } — the codec drives bytes, this state owns lifecycle.
@@ -126,7 +116,6 @@ function destroySession(id) {
       cancelModem(wcId, st, 'session closed');
     }
   }
-  disconnectRemoteForSession(id); // onExit skips cleanup once entry is deleted first
   try { entry.autoZ?.dispose(); } catch { /* gone */ }
   try {
     entry.pty.kill();
@@ -187,8 +176,6 @@ function createWindow() {
   const wcId = wc.id;
   wc.on('render-process-gone', () => {
     destroySessionsFor(wcId);
-    filerStates.delete(wcId);
-    disconnectRemote(wcId);
     killScpFor(wcId);
     cancelModem(wcId, null, 'renderer gone');
     if (autoLog?.webContentsId === wcId) dropAutoLog();
@@ -197,8 +184,6 @@ function createWindow() {
   wc.on('destroyed', () => {
     destroySessionsFor(wcId);
     if (autoLog?.webContentsId === wcId) dropAutoLog();
-    filerStates.delete(wcId);
-    disconnectRemote(wcId);
     killScpFor(wcId);
     cancelModem(wcId, null, 'window destroyed');
     agentDisableSync();
@@ -213,7 +198,7 @@ function createWindow() {
 
 // ---- typed IPC surface (invoke handlers; no arbitrary spawn/query) ----
 
-ipcMain.handle('session:create', async (event, id, request) => {
+ipcMain.handle('session:create', async (event, id, request, agentInspect) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   validateSessionId(id);
   if (sessions.size >= MAX_SESSIONS) {
@@ -307,6 +292,15 @@ ipcMain.handle('session:create', async (event, id, request) => {
     encoding: useCodec ? (descriptor.encoding || 'utf8') : null,
     canModem, kind: descriptor.kind, modem: null,
     builtinSsh: Boolean(descriptor.builtinSsh), sshStarting: Boolean(descriptor.builtinSsh) };
+  // One-time Local CLI status + terminal-control opt-in: granted only at
+  // creation, only for a validated built-in SSH descriptor while the bridge
+  // is live and this window is focused. Transient arg — never persisted.
+  if (agentInspect === true && descriptor.kind === 'ssh' && descriptor.builtinSsh === true
+      && agentBridge !== null
+      && (mainWindow.isFocused() || event.sender.isFocused())
+      && !(screenLock && screenLock.state().locked)) {
+    entry.agentInspectEpoch = agentEpoch;
+  }
   sessions.set(id, entry);
 
   const sendToOwner = (channel, ...args) => {
@@ -427,7 +421,6 @@ ipcMain.handle('session:create', async (event, id, request) => {
     sessions.delete(id);
     _agentCtl?.dropSession(id); // pending proposals die with their target
     stopLog(id, entry);
-    disconnectRemoteForSession(id);
     killScpForSession(id);
   });
 
@@ -648,7 +641,7 @@ async function confirmSshHost(event, id, peer, fingerprint, signal) {
 }
 
 // ---- SFTP transfer jobs (dock) ----
-// SFTP jobs are exclusive per window. A borrowed Filer only pins the
+// SFTP jobs are exclusive per window. Each job opens its own disposable
 // destination and busy slot; the job owns a separate, disposable channel.
 const sftpTransfers = new Map(); // wcId -> live job state
 
@@ -676,22 +669,16 @@ function transferSend(event, payload) {
   try { event.sender.send('sftp:transfer-state', payload); } catch { /* gone */ }
 }
 
-async function runSftpTransfer(event, id, entry, direction, browser, run) {
+async function runSftpTransfer(event, id, entry, direction, run) {
   const wcId = event.sender.id;
   if (!isOwnFrame(event) || !entry || sessions.get(id) !== entry
     || entry.webContentsId !== wcId || entry.sshStarting) {
     throw new Error('Session is not ready');
   }
   if (sftpTransfers.has(wcId)) throw new Error('An SFTP transfer is already in progress');
-  if (browser) {
-    if (remoteStates.get(wcId) !== browser || browser.sessionId !== id) {
-      throw new Error('Remote browser changed');
-    }
-    remoteAcquire(wcId);
-  }
   const verb = direction === 'upload' ? 'Upload' : 'Download';
-  const st = { id, token: crypto.randomUUID(), abort: new AbortController(),
-    browser, client: null, cwd: browser?.cwd ?? null,
+  const st = { id, entry, direction, token: crypto.randomUUID(), abort: new AbortController(),
+    client: null, cwd: null,
     display: { phase: 'waiting', text: `Preparing ${direction}...`, cancelable: true },
     mayLeavePartial: false };
   sftpTransfers.set(wcId, st);
@@ -702,7 +689,6 @@ async function runSftpTransfer(event, id, entry, direction, browser, run) {
       || sftpTransfers.get(wcId) !== st || st.abort.signal.aborted) {
       throw new Error(`${verb} canceled`);
     }
-    if (browser && remoteStates.get(wcId) !== browser) throw new Error('Remote browser changed');
   };
   const update = (patch) => {
     Object.assign(st.display, patch);
@@ -720,8 +706,14 @@ async function runSftpTransfer(event, id, entry, direction, browser, run) {
   let lastTick = -Infinity;
   st.progress = (text, bytes, total) => {
     check();
+    // Confirmed counters land in the RAM snapshot immediately — the DOM
+    // event below stays throttled, but inspect never sees a stale zero.
+    // The first real byte ack always renders even inside a throttle window.
+    const firstBytes = bytes > 0 && !(st.display.bytes > 0);
+    st.display.bytes = Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : 0;
+    st.display.total = Number.isSafeInteger(total) && total >= 0 ? total : null;
     const now = performance.now();
-    if (now - lastTick < 100) return;
+    if (!firstBytes && now - lastTick < 100) return;
     lastTick = now;
     update({ phase: 'running', text, cancelable: true, bytes, total });
   };
@@ -747,7 +739,6 @@ async function runSftpTransfer(event, id, entry, direction, browser, run) {
     return { failed: true, reason };
   } finally {
     st.client?.disconnect();
-    if (browser) remoteRelease(wcId, browser);
     if (sftpTransfers.get(wcId) === st) sftpTransfers.delete(wcId);
     if (final) update({ ...final, cancelable: false });
   }
@@ -781,7 +772,7 @@ async function confirmZmodemUpload(event, st, message, names) {
 // terminal. Only reached before SFTP has resolved a destination or mutated
 // anything, and only for file drops (folders remain SFTP-only).
 async function runZmodemDropUpload(event, id, entry, paths) {
-  return runSftpTransfer(event, id, entry, 'upload', null, async (st) => {
+  return runSftpTransfer(event, id, entry, 'upload', async (st) => {
     st.update({ text: 'Preparing ZMODEM fallback...', cancelable: true });
     const prepared = await prepareZmodemFiles(paths, st.check);
     st.check();
@@ -835,7 +826,7 @@ async function handleFileDrop(event, surface, id, paths) {
       report({ text: 'Drop upload needs an SSH or SFTP session.' });
       return;
     }
-    if (surface !== 'pane' && surface !== 'filer') {
+    if (surface !== 'pane') {
       report({ text: 'Unknown drop target.' });
       return;
     }
@@ -844,19 +835,19 @@ async function handleFileDrop(event, surface, id, paths) {
       return;
     }
     // A pending rz offer on THIS exact session claims a pane drop as the
-    // ZMODEM send consent — the SFTP slot is never touched. A filer-surface
-    // drop or a mismatched offer still routes to SFTP.
+    // ZMODEM send consent — the SFTP slot is never touched. A mismatched
+    // offer still routes to SFTP.
     const zs = modemStates.get(wcId);
-    if (surface === 'pane' && zs?.automatic && zs.entry === entry && entry.modem === zs) {
+    if (zs?.automatic && zs.entry === entry && entry.modem === zs) {
       if (zs.direction === 'send' && zs.phase === 'offer' && !zs.busy) {
-        // A waiting `rz` takes files only — folders go to the Filer.
+        // A waiting `rz` takes files only — folders stay SFTP-only.
         // Rejecting must NOT consume or cancel the live offer.
         zs.busy = true;
         try {
           for (const p of paths) {
             const lst = await fsp.lstat(p).catch(() => null);
             if (!lst || !lst.isFile()) {
-              report({ text: 'ZMODEM sends files only. Drop folders in the Remote Filer.' });
+              report({ text: 'ZMODEM sends files only. Cancel the request to upload folders via SFTP.' });
               return;
             }
             if (!isOwnFrame(event) || !offerOpen(zs)) throw new Error('offer expired');
@@ -874,19 +865,12 @@ async function handleFileDrop(event, surface, id, paths) {
       }
       return;
     }
-    const br = remoteStates.get(wcId);
-    const browser = br?.sessionId === id ? br : null;
-    if ((surface === 'filer' && !browser) || (browser && !browser.client)) {
-      throw new Error('Remote filer is not connected');
-    }
     let sftpReady = false;
-    const sftpResult = await runSftpTransfer(event, id, entry, 'upload', browser, async (st) => {
-      if (!browser) {
-        await st.open();
-        st.cwd = await st.client.realpath('.');
-        st.check();
-        sftpReady = true;
-      }
+    const sftpResult = await runSftpTransfer(event, id, entry, 'upload', async (st) => {
+      await st.open();
+      st.cwd = await st.client.realpath('.');
+      st.check();
+      sftpReady = true;
       const plan = await planSftpDrop(paths, st.check);
       st.check();
       const names = plan.items.slice(0, 8)
@@ -895,7 +879,6 @@ async function handleFileDrop(event, surface, id, paths) {
       if (!await confirmSftpUpload(event, st,
         `Upload ${plan.fileCount} file(s) and ${plan.dirCount} folder(s) to ${sshEndpoint(entry.remote)}?`,
         `${names}${plan.items.length > 8 ? ', …' : ''}`)) return { canceled: true };
-      if (browser) await st.open();
       st.update({ phase: 'running', text: 'Preparing remote files...', bytes: 0 });
       st.mayLeavePartial = true;
       const result = await uploadSftpDrop(st.client, st.cwd, plan, {
@@ -908,13 +891,13 @@ async function handleFileDrop(event, surface, id, paths) {
       return { text: `Uploaded ${result.files}/${plan.fileCount} file(s)`
         + (result.folders ? ` in ${result.folders} folder(s)` : '')
         + `, ${result.bytes} bytes to ${st.cwd}.`,
-        bytes: result.bytes, refreshFiler: Boolean(browser) };
+        bytes: result.bytes };
     });
     // Only a pre-destination SFTP failure may fall back. Once the subsystem
     // has resolved a cwd — and especially once planning/confirmation or any
     // remote mutation has started — the error stays an SFTP failure rather
     // than silently changing transport or destination.
-    if (sftpResult?.failed && surface === 'pane' && !browser && !sftpReady
+    if (sftpResult?.failed && !sftpReady
         && entry.builtinSsh && sessions.get(id) === entry && isOwnFrame(event)) {
       report({ text: `SFTP unavailable (${sftpResult.reason}); trying ZMODEM rz on a separate channel…` });
       await runZmodemDropUpload(event, id, entry, paths);
@@ -933,53 +916,6 @@ ipcMain.handle('serial:list', async (event) => {
       try { validateSerialPath(p); return true; } catch { return false; }
     })
     .map((p) => ({ path: p }));
-});
-
-// ---- local read-only filer (native chooser; no renderer-supplied paths) ----
-
-// Serialize all filer work for one window: the next step always observes the
-// state produced by the previous, and a destroyed window only sees a settled
-// no-op result.
-function filerRun(wcId, fn) {
-  const state = filerStates.get(wcId) || { root: null, rootName: '', rel: '', chain: Promise.resolve() };
-  filerStates.set(wcId, state);
-  const run = state.chain.then(() => fn(state));
-  state.chain = run.catch(() => {});
-  return run;
-}
-
-function filerListing(state) {
-  const crumbs = state.rel === '' ? [] : state.rel.split(/[\\/]/);
-  return filer.listDir(state.root, state.rel).then(({ entries, truncated }) => ({
-    rootName: state.rootName,
-    crumbs,
-    atRoot: state.rel === '',
-    entries,
-    truncated,
-  }));
-}
-
-ipcMain.handle('filer:choose', async (event) => {
-  if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  const res = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory'] });
-  if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
-    return { canceled: true };
-  }
-  const chosen = res.filePaths[0];
-  if (!isOwnFrame(event)) throw new Error('Rejected sender'); // re-check after await
-  return filerRun(event.sender.id, async (state) => {
-    // Candidate state: commit only after a successful listing while this is
-    // still the live sender for the same window state.
-    const candidate = {
-      root: await filer.canonicalRoot(chosen), // throws if not a folder
-      rootName: path.basename(chosen) || chosen,
-      rel: '',
-    };
-    const listing = await filerListing(candidate);
-    if (!isOwnFrame(event)) throw new Error('Rejected sender');
-    Object.assign(state, candidate);
-    return { canceled: false, ...listing };
-  });
 });
 
 // OneKey credential vault: one atomic userData file mixing sanitized
@@ -1046,127 +982,6 @@ ipcMain.handle('onekey:choose-identity', async (event) => {
   return { canceled: false, path: real };
 });
 
-ipcMain.handle('filer:navigate', async (event, action, name) => {
-  if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  if (action === 'enter') filer.validateChildName(name); // sync throw before enqueue
-  else if (action !== 'up' && action !== 'refresh') {
-    throw new Error(`Unknown filer action: ${JSON.stringify(action)}`);
-  }
-  return filerRun(event.sender.id, async (state) => {
-    if (!state.root) throw new Error('No folder selected');
-    // Compute the next relative path locally; listDir's own resolveInside
-    // validates it (directory, confinement, no symlink). Commit rel only
-    // after the listing succeeds so a failed navigation leaves the visible
-    // folder and Up exactly where they were.
-    const candidate = { ...state };
-    if (action === 'enter') {
-      candidate.rel = state.rel === '' ? name : path.join(state.rel, name);
-    } else if (action === 'up') {
-      candidate.rel = filer.parentRel(state.rel);
-    } // refresh: rel unchanged
-    const listing = await filerListing(candidate);
-    if (!isOwnFrame(event)) throw new Error('Rejected sender');
-    state.rel = candidate.rel;
-    return listing;
-  });
-});
-
-// Current-directory-only local mutations: mkdir / empty file / exclusive
-// copy / move-to-Trash. No rename/move (no safe cross-platform no-replace).
-ipcMain.handle('filer:mutate', async (event, action, name, newName) => {
-  if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  const MUT = ['mkdir', 'create', 'copy', 'trash'];
-  if (!MUT.includes(action)) {
-    throw new Error(`Unknown filer action: ${JSON.stringify(action)}`);
-  }
-  filer.validateChildName(name); // sync throw before enqueue
-  if (action === 'copy') {
-    filer.validateChildName(newName);
-    if (newName === name) throw new Error('Names must differ');
-  }
-  const wcId = event.sender.id;
-  const assertFilerCurrent = (state) => {
-    if (!isOwnFrame(event)) throw new Error('Rejected sender');
-    if (filerStates.get(wcId) !== state) throw new Error('Filer state replaced');
-  };
-  return filerRun(wcId, async (state) => {
-    if (!state.root) throw new Error('No folder selected');
-    assertFilerCurrent(state);
-    if (action === 'trash') {
-      // Verified snapshot BEFORE the native confirmation; re-verified right
-      // before trashItem so nothing that changed since can be deleted. The
-      // verify step is a best-effort recheck — the OS trash call itself is
-      // not atomic and cannot be made so.
-      const snap = await filer.trashSnapshot(state.root, state.rel, name);
-      assertFilerCurrent(state);
-      const res = await dialog.showMessageBox(mainWindow, {
-        type: 'warning',
-        buttons: ['Cancel', 'Move to Trash'],
-        defaultId: 0, cancelId: 0,
-        message: `Move "${name}" to the Trash?`,
-        detail: `${state.rootName}${state.rel ? ` › ${state.rel}` : ''} — the item goes to the system Trash; non-empty folders are refused.`,
-      });
-      if (res.response !== 1) return { canceled: true };
-      const abs = await filer.trashVerify(state.root, state.rel, name, snap);
-      assertFilerCurrent(state);
-      await shell.trashItem(abs);
-      assertFilerCurrent(state);
-      return { canceled: false, action, name };
-    }
-    const result = await filer.mutate(state.root, state.rel, action, name, newName);
-    assertFilerCurrent(state);
-    return { canceled: false, ...result };
-  });
-});
-
-// ---- remote SFTP browser (read/navigate + bounded transfers) ----
-
-// One remote operation at a time: reject concurrency rather than queueing
-// an unbounded number of transfers. disconnectRemote bypasses `busy`.
-// Sender must still own this frame AND this exact browser state after any
-// await (native dialog, wire request, or local file read).
-function assertRemoteCurrent(event, state) {
-  if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  if (remoteStates.get(event.sender.id) !== state) throw new Error('Browser replaced');
-}
-
-function remoteAcquire(wcId) {
-  const state = remoteStates.get(wcId);
-  if (!state || !state.client) throw new Error('No remote connection');
-  if (state.busy) throw new Error('Remote browser busy');
-  state.busy = true;
-  return state;
-}
-function remoteRelease(wcId, state) {
-  if (remoteStates.get(wcId) === state) state.busy = false;
-}
-
-// A browser pinned by a live operation or transfer may not be replaced by a
-// selection change — connect defers instead of tearing it down.
-function remoteRun(wcId, fn) {
-  const state = remoteAcquire(wcId);
-  return Promise.resolve()
-    .then(() => fn(state))
-    .finally(() => remoteRelease(wcId, state));
-}
-
-function disconnectRemote(wcId) {
-  const state = remoteStates.get(wcId);
-  if (!state) return;
-  remoteStates.delete(wcId);
-  if (sftpTransfers.get(wcId)?.browser === state) abortSftpTransfer(wcId);
-  try { state.client?.disconnect(); } catch { /* gone */ }
-}
-
-function disconnectRemoteForSession(sessionId) {
-  for (const [wcId, st] of [...remoteStates]) {
-    if (st.sessionId === sessionId) disconnectRemote(wcId);
-  }
-}
-
-// Neutralize a remote filename for use as a local save-dialog default:
-// colons (drive-letter confusion) and Windows device names are replaced.
-// Only the suggestion is affected — the remote path is never altered.
 const WIN_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 function safeSaveName(name) {
   if (/^[A-Za-z]:/.test(name) || name.includes(':') || WIN_RESERVED.test(name)) {
@@ -1175,31 +990,6 @@ function safeSaveName(name) {
   return name;
 }
 
-function remoteCrumbs(cwd) {
-  if (cwd === '/') return [];
-  return cwd.split('/').filter(Boolean);
-}
-
-// Resolve a requested absolute remote directory exactly: the path itself
-// may not be a symlink, and its canonical realpath must equal the request —
-// any difference means a component resolved through a symlink and the
-// listing would claim a directory the user never asked for.
-async function remoteResolveExactDir(event, state, requested) {
-  const attrs = await state.client.lstat(requested);
-  assertRemoteCurrent(event, state);
-  if (attrs.kind === 'link') throw new Error('Refusing remote symlink');
-  if (attrs.kind !== 'dir') throw new Error('Not a remote directory');
-  const canonical = await state.client.realpath(requested);
-  assertRemoteCurrent(event, state);
-  if (canonical !== requested) {
-    throw new Error(`Remote path resolves to ${canonical} — refusing to browse it`);
-  }
-  return canonical;
-}
-
-function remoteListing(state) {
-  return { cwd: state.cwd, crumbs: remoteCrumbs(state.cwd), atRoot: state.cwd === '/' };
-}
 
 // Open an SFTP client for a session: builtin SSH reuses the live
 // authenticated connection's subsystem channel; everything else spawns
@@ -1214,278 +1004,6 @@ async function openRemoteClient(entry, current) {
   current();
   return sftp.createSftpClient(entry.remote);
 }
-
-ipcMain.handle('sftp:connect', async (event, sessionId, pathHint) => {
-  if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  validateSessionId(sessionId);
-  // A terminal-reported cwd is only a path hint for this same pinned
-  // session — validate it exactly like explicit navigation; a malformed
-  // hint is ignored, never trusted.
-  if (pathHint !== undefined && pathHint !== null) {
-    try { pathHint = sftp.validateRemotePath(pathHint); } catch { pathHint = null; }
-  }
-  const entry = sessions.get(sessionId);
-  if (!entry || entry.webContentsId !== event.sender.id || entry.sshStarting) {
-    throw new Error('Not a live session of this window');
-  }
-  if (!entry.remote) throw new Error('Remote browsing requires an SSH or SFTP session');
-  const remote = { ...entry.remote }; // normalized at session:create only
-  const wcId = event.sender.id;
-  // At most one browser per window. A selection change waits for a pinned
-  // transfer/mutation instead of replacing its browser while it is busy.
-  const prev = remoteStates.get(wcId);
-  if (prev?.busy) return { deferred: true };
-  disconnectRemote(wcId);
-  // busy until the handshake + initial realpath settle, so no operation can
-  // run against a half-open browser. The slot is reserved before any
-  // async channel open so no second connect can interleave.
-  const state = { client: null, remote, cwd: null, sessionId, busy: true };
-  remoteStates.set(wcId, state);
-  const run = (async () => {
-    state.client = await openRemoteClient(entry, () => assertRemoteCurrent(event, state));
-    assertRemoteCurrent(event, state);
-    await state.client.init();
-    assertRemoteCurrent(event, state);
-    let cwd = null;
-    let listing;
-    let hintFailed = false;
-    if (pathHint) {
-      try {
-        cwd = await remoteResolveExactDir(event, state, pathHint);
-        assertRemoteCurrent(event, state);
-        listing = await state.client.listDir(cwd);
-      } catch {
-        assertRemoteCurrent(event, state);
-        cwd = null;
-        hintFailed = true;
-      }
-    }
-    if (cwd === null) {
-      cwd = await state.client.realpath('.');
-      assertRemoteCurrent(event, state);
-      listing = await state.client.listDir(cwd);
-    }
-    assertRemoteCurrent(event, state);
-    state.cwd = cwd;
-    state.busy = false;
-    return { ...remoteListing(state), ...listing, hintFailed };
-  })();
-  try {
-    return await run;
-  } catch (err) {
-    // Only tear down if this attempt is still the live browser — a newer
-    // connect that replaced us must survive our failure.
-    if (remoteStates.get(wcId) === state) disconnectRemote(wcId);
-    const tail = state.client?.stderrText;
-    if (tail) throw new Error(`${err.message} — ${tail.trim()}`);
-    throw err;
-  }
-});
-
-ipcMain.handle('sftp:disconnect', (event) => {
-  if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  disconnectRemote(event.sender.id);
-  return true;
-});
-
-ipcMain.handle('sftp:nav', async (event, action, name, sessionId) => {
-  if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  if (action === 'enter') sftp.validateRemoteName(name); // sync, pre-enqueue
-  else if (action === 'path') name = sftp.validateRemotePath(name); // sync, pre-enqueue
-  else if (action !== 'up' && action !== 'refresh') {
-    throw new Error(`Unknown sftp nav action: ${JSON.stringify(action)}`);
-  }
-  validateSessionId(sessionId);
-  return remoteRun(event.sender.id, async (state) => {
-    if (state.sessionId !== sessionId) throw new Error('Remote browser changed');
-    const candidate = { ...state };
-    if (action === 'enter') {
-      candidate.cwd = candidate.cwd === '/' ? `/${name}` : `${candidate.cwd}/${name}`;
-      const attrs = await state.client.lstat(candidate.cwd);
-      assertRemoteCurrent(event, state);
-      if (attrs.kind === 'link') throw new Error('Refusing remote symlink');
-      if (attrs.kind !== 'dir') throw new Error('Not a remote directory');
-    } else if (action === 'path') {
-      candidate.cwd = await remoteResolveExactDir(event, state, name);
-    } else if (action === 'up') {
-      const parent = candidate.cwd === '/' ? '/' : (require('node:path').posix.dirname(candidate.cwd) || '/');
-      candidate.cwd = parent;
-    }
-    assertRemoteCurrent(event, state);
-    const { entries, truncated } = await state.client.listDir(candidate.cwd);
-    assertRemoteCurrent(event, state);
-    state.cwd = candidate.cwd;
-    return { ...remoteListing(state), entries, truncated };
-  });
-});
-
-ipcMain.handle('sftp:upload', async (event, sessionId) => {
-  if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  const browser = remoteStates.get(event.sender.id);
-  if (!browser?.client) throw new Error('No remote connection');
-  validateSessionId(sessionId);
-  if (browser.sessionId !== sessionId) throw new Error('Remote browser changed');
-  const id = browser.sessionId;
-  const entry = sessions.get(id);
-  return runSftpTransfer(event, id, entry, 'upload', browser, async (st) => {
-    st.update({ text: 'Choose a local file...', cancelable: false });
-    const res = await dialog.showOpenDialog(mainWindow, {
-      title: 'Upload file via SFTP', properties: ['openFile'],
-    });
-    st.check();
-    if (res.canceled || !res.filePaths?.length) return { canceled: true };
-    const source = await tf.snapshotFile(res.filePaths[0], sftp.MAX_FILE);
-    st.check();
-    const name = sftp.validateRemoteName(source.leaf);
-    st.update({ text: 'Confirm upload destination...', bytes: 0, total: source.size, cancelable: true });
-    if (!await confirmSftpUpload(event, st, `Upload one file to ${sshEndpoint(entry.remote)}?`,
-      JSON.stringify(name))) return { canceled: true };
-    st.update({ phase: 'running', text: `Uploading ${name}...`,
-      bytes: 0, total: source.size, cancelable: true });
-    await st.open();
-    st.mayLeavePartial = true;
-    const { bytes } = await uploadSftpDrop(st.client, st.cwd, {
-      items: [{ parts: [name], kind: 'file', source, pins: [] }], total: source.size,
-    }, { check: st.check, onProgress: (n, total) => st.progress(`Uploading ${name}...`, n, total) });
-    return { name, bytes, text: `Uploaded ${name} (${bytes} bytes).` };
-  });
-});
-
-ipcMain.handle('sftp:download', async (event, name, sessionId) => {
-  if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  sftp.validateRemoteName(name);
-  const browser = remoteStates.get(event.sender.id);
-  if (!browser?.client) throw new Error('No remote connection');
-  validateSessionId(sessionId);
-  if (browser.sessionId !== sessionId) throw new Error('Remote browser changed');
-  const id = browser.sessionId;
-  return runSftpTransfer(event, id, sessions.get(id), 'download', browser, async (st) => {
-    await st.open();
-    const remotePath = path.posix.join(st.cwd, name);
-    const inspectFile = async () => {
-      const attrs = await st.client.lstat(remotePath);
-      st.check();
-      if (attrs.kind === 'link') throw new Error('Refusing remote symlink');
-      if (attrs.kind !== 'file') throw new Error('Not a remote file');
-      if (typeof attrs.size === 'number' && attrs.size > sftp.MAX_FILE) {
-        throw new Error(`Remote file exceeds ${sftp.MAX_FILE} bytes limit`);
-      }
-      return attrs;
-    };
-    const attrs = await inspectFile();
-    st.update({ text: `Choose where to save ${name}...`, cancelable: false });
-    const res = await dialog.showSaveDialog(mainWindow, {
-      title: 'Save SFTP download', defaultPath: safeSaveName(name),
-    });
-    st.check();
-    if (res.canceled || !res.filePath) return { canceled: true };
-    const localPath = tf.validateLocalPath(res.filePath);
-    // The remote path could have changed while the save picker was open.
-    const parent = await st.client.realpath(st.cwd);
-    st.check();
-    if (parent !== st.cwd) throw new Error('Remote directory changed');
-    if ((await inspectFile()).size !== attrs.size) throw new Error('Remote file size changed');
-    st.update({ phase: 'running', text: `Downloading ${name}...`,
-      bytes: 0, total: attrs.size, cancelable: true });
-    const { data, bytes } = await st.client.download(remotePath, attrs.size, {
-      check: st.check, onProgress: (n, total) => st.progress(`Downloading ${name}...`, n, total),
-    });
-    st.check();
-    // Once the exclusive local save starts, it is not UI-cancelable.
-    st.update({ text: `Saving ${name}...`, bytes, total: bytes, cancelable: false });
-    const fh = await fsp.open(localPath, 'wx', 0o600);
-    st.mayLeavePartial = true;
-    try {
-      st.check();
-      await fh.writeFile(data);
-    } finally { await fh.close(); }
-    return { name, bytes, text: `Downloaded ${name} (${bytes} bytes).` };
-  });
-});
-
-// Current-directory-only remote mutations. Destructive remove/rmdir get an
-// explicit native warning naming host + cwd + name, then the entry is
-// re-validated before anything is sent on the wire.
-ipcMain.handle('sftp:mutate', async (event, action, name, newName, sessionId) => {
-  if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  const MUT = ['mkdir', 'touch', 'rename', 'remove', 'rmdir'];
-  if (!MUT.includes(action)) {
-    throw new Error(`Unknown sftp action: ${JSON.stringify(action)}`);
-  }
-  sftp.validateRemoteName(name); // sync throw before enqueue
-  if (action === 'rename') {
-    sftp.validateRemoteName(newName);
-    if (newName === name) throw new Error('Names must differ');
-  }
-  validateSessionId(sessionId);
-  return remoteRun(event.sender.id, async (state) => {
-    if (state.sessionId !== sessionId) throw new Error('Remote browser changed');
-    const p = (n) => (state.cwd === '/' ? `/${n}` : `${state.cwd}/${n}`);
-    const src = p(name);
-
-    if (action === 'mkdir' || action === 'touch') {
-      // Best-effort existence precheck: only NO_SUCH_FILE may pass —
-      // permission errors and everything else refuse, never clobber.
-      try {
-        await state.client.lstat(src);
-        throw new Error(`"${name}" already exists remotely`);
-      } catch (err) {
-        if (err.sftpCode !== sftp.SSH_FX.NO_SUCH_FILE) throw err;
-      }
-      assertRemoteCurrent(event, state);
-      if (action === 'mkdir') await state.client.mkdir(src);
-      else await state.client.touch(src);
-      assertRemoteCurrent(event, state);
-      return { canceled: false, action, name };
-    }
-
-    if (action === 'rename') {
-      const attrs = await state.client.lstat(src);
-      if (attrs.kind === 'link') throw new Error('Refusing remote symlink');
-      const dst = p(newName);
-      try {
-        await state.client.lstat(dst);
-        throw new Error(`"${newName}" already exists remotely`);
-      } catch (err) {
-        if (err.sftpCode !== sftp.SSH_FX.NO_SUCH_FILE) throw err;
-      }
-      assertRemoteCurrent(event, state);
-      await state.client.rename(src, dst);
-      assertRemoteCurrent(event, state);
-      return { canceled: false, action, name, newName };
-    }
-
-    // remove / rmdir: verify kind via LSTAT, warn natively, re-verify.
-    const attrs = await state.client.lstat(src);
-    if (attrs.kind === 'link') throw new Error('Refusing remote symlink');
-    const want = action === 'remove' ? 'file' : 'dir';
-    if (attrs.kind !== want) {
-      throw new Error(action === 'remove'
-        ? `"${name}" is not a remote file` : `"${name}" is not a remote folder`);
-    }
-    const who = `${state.remote.user ? `${state.remote.user}@` : ''}${state.remote.host}:${state.remote.port}`;
-    assertRemoteCurrent(event, state);
-    const res = await dialog.showMessageBox(mainWindow, {
-      type: 'warning',
-      buttons: ['Cancel', action === 'remove' ? 'Remove file' : 'Remove empty folder'],
-      defaultId: 0, cancelId: 0,
-      message: action === 'remove'
-        ? `Remove remote file "${name}"?` : `Remove remote folder "${name}" (must be empty)?`,
-      detail: `${who} — ${src}
-This permanently deletes the remote item and cannot be undone.`,
-    });
-    if (res.response !== 1) return { canceled: true };
-    assertRemoteCurrent(event, state);
-    // Re-verify after the modal: the entry may have changed meanwhile.
-    const again = await state.client.lstat(src);
-    if (again.kind === 'link') throw new Error('Refusing remote symlink');
-    if (again.kind !== want) throw new Error(`"${name}" changed — refusing to delete`);
-    if (action === 'remove') await state.client.removeFile(src);
-    else await state.client.rmdir(src);
-    assertRemoteCurrent(event, state);
-    return { canceled: false, action, name };
-  });
-});
 
 // ---- manual session output logging ----
 // One log per session, file created exclusively at a native-picked path,
@@ -2300,9 +1818,10 @@ ipcMain.handle('modem:cancel', (event, id) => {
   return true;
 });
 
-// ---- local agent CLI bridge + review/audit (default off) ----
-// A same-machine Harness hands *proposals* to Harbor over a private IPC
-// socket; only a trusted in-app Approve writes a line to a pinned session.
+// ---- local agent CLI bridge + scoped control (default off) ----
+// A same-machine Harness hands proposals to Harbor over a private IPC socket;
+// a trusted in-app Approve releases those lines. A built-in SSH entry with the
+// exact creation-time grant also accepts direct exec writes without review.
 // The bridge token never leaves this process — renderers get sanitized
 // state only. Disabled, locked, destroyed window, or quit all stop the
 // bridge and clear pending proposals with no auto-restore.
@@ -2312,7 +1831,6 @@ function agentCtl() {
   if (!_agentCtl) {
     const ownedWcId = () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.id : null);
     _agentCtl = createAgentControl({
-      auditPath: path.join(app.getPath('userData'), 'agent-audit.v1.jsonl'),
       // Entries are scoped to the live owned window — a session belonging
       // to a destroyed webContents is never listable, proposable, or
       // writable even while its id still lingers in the map.
@@ -2325,7 +1843,17 @@ function agentCtl() {
         return [...sessions.entries()].filter(([, e]) => e.webContentsId === wc);
       },
       locked: () => Boolean(screenLock && screenLock.state().locked),
-      writeLine: entryTextWrite,
+      canInspect: (entry) => agentBridge !== null && entry.agentInspectEpoch === agentEpoch,
+      getUpload: (entry) => {
+        const st = sftpTransfers.get(entry?.webContentsId);
+        return st && st.entry === entry && st.direction === 'upload'
+          && !st.abort.signal.aborted ? st.display : null;
+      },
+      writeLine: (entry, text, sessionId) => {
+        const ok = entryTextWrite(entry, text);
+        if (ok === true) agentNotifySent(entry, sessionId, text);
+        return ok;
+      },
       onChanged: agentNotifyChanged,
     });
   }
@@ -2388,22 +1916,34 @@ ipcMain.handle('agent:download-skill', async (event) => {
   return { saved: true };
 });
 
+// After an agent write is accepted, tell the owning renderer the exact
+// command so its typed recorder can prove the shell echo into the Outline.
+// Publication is best-effort: a dead frame never changes the sent status.
+function agentNotifySent(entry, sessionId, text) {
+  try {
+    if (sessions.get(sessionId) !== entry) return;
+    if (screenLock && screenLock.state().locked) return;
+    const win = mainWindow;
+    if (!win || win.isDestroyed() || win.webContents.id !== entry.webContentsId) return;
+    win.webContents.send('agent:sent', sessionId, text.slice(0, -1)); // omit the write's Enter suffix
+  } catch { /* notification must never alter delivery */ }
+}
+
 function agentNotifyChanged() {
   const win = mainWindow;
   if (!win || win.isDestroyed()) return;
   try { win.webContents.send('agent:changed'); } catch { /* gone */ }
 }
 
-async function agentSnapshot() {
+function agentSnapshot() {
+  // Pending proposals only; sent command text is not kept in Agent state.
   return {
     enabled: agentBridge !== null,
     cliPath: agentCliPath(),
     connectionFile: agentBridge ? agentBridge.connectionFile : null,
-    auditPath: path.join(app.getPath('userData'), 'agent-audit.v1.jsonl'),
     error: agentBridgeError,
     sessions: agentCtl().list(),
     proposals: agentCtl().pendingList(),
-    history: await agentCtl().readAudit(AGENT_HISTORY_MAX),
   };
 }
 
@@ -2489,17 +2029,15 @@ ipcMain.handle('agent:set-enabled', async (event, enabled) => {
   if (enabled) await agentEnable();
   else await agentDisable();
   // Revalidate after the await: a lock may have landed mid-enable.
-  const snap = await agentSnapshot();
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  const snap = agentSnapshot();
   agentNotifyChanged();
   return snap;
 });
 
-ipcMain.handle('agent:state', async (event) => {
+ipcMain.handle('agent:state', (event) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  const snap = await agentSnapshot();
-  if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  return snap;
+  return agentSnapshot();
 });
 
 // Bounded session-title/ready snapshot from the owned unlocked frame —
@@ -2605,7 +2143,6 @@ app.on('window-all-closed', () => {
 });
 
 const killAll = () => {
-  for (const wcId of [...remoteStates.keys()]) disconnectRemote(wcId);
   for (const wcId of [...scpStates.keys()]) killScpFor(wcId);
   for (const id of [...sessions.keys()]) destroySession(id);
   _agentCtl?.clearPending();

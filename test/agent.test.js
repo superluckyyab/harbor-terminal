@@ -1,6 +1,7 @@
-// Agent control/bridge/CLI coverage: unit-level review + audit rules with
-// injected fakes, a real AF_UNIX socket bridge round-trip, a real temp
-// audit file, and the standalone CLI over execFile. No Electron, no PTY.
+// Agent control/bridge/CLI coverage: unit-level review and direct-execution
+// rules with injected fakes, a real AF_UNIX socket bridge round-trip, legacy
+// audit-helper file tests, and the standalone CLI over execFile. No Electron,
+// no PTY.
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -14,7 +15,7 @@ const { promisify } = require('node:util');
 const { createAgentControl, validCommand } = require('../agent-control.cjs');
 const { startAgentBridge } = require('../agent-bridge.cjs');
 const { readConnectionFile } = require('../harbor-agent.cjs');
-const { appendAudit, readAudit, AUDIT_MAX_BYTES } = require('../agent-audit.cjs');
+const { appendAudit, readAudit } = require('../agent-audit.cjs');
 
 const execFileP = promisify(execFile);
 const execFileStdin = (args, input) => new Promise((resolve, reject) => {
@@ -33,20 +34,20 @@ const liveEntry = (over = {}) => ({
   modem: null, builtinSsh: false, sshStarting: false, ...over,
 });
 
-// Wired control with fakes; exposes the writes/audit for assertions.
-function harness({ entries = {}, auditDir, writes = [], locked = false, expiryMs } = {}) {
+// Wired control with fakes; exposes the writes for assertions.
+function harness({ entries = {}, writes = [], locked = false, expiryMs,
+    canInspect = () => false, getUpload = () => null } = {}) {
   const map = new Map(Object.entries(entries));
-  const auditPath = path.join(auditDir || fs.mkdtempSync(path.join(os.tmpdir(), 'ha-audit-')), 'audit.jsonl');
   const ctl = createAgentControl({
-    auditPath,
     getEntry: (id) => map.get(id),
+    canInspect, getUpload,
     entries: () => [...map.entries()],
     locked: () => locked,
     writeLine: (entry, text) => { writes.push([entry, text]); return true; },
     expiryMs,
     now: () => 1700000000000,
   });
-  return { ctl, map, auditPath, writes };
+  return { ctl, map, writes };
 }
 
 const ready = (ctl, ids) => ctl.syncSessions(ids.map((id) => ({ id, title: `Tab ${id}`, ready: true })));
@@ -78,7 +79,7 @@ test('list: only primitive safe fields, no request/credential paths', () => {
   const rows = ctl.list();
   assert.equal(rows.length, 6);
   for (const r of rows) {
-    assert.deepEqual(Object.keys(r).sort(), ['canPropose', 'endpoint', 'id', 'kind', 'title']);
+    assert.deepEqual(Object.keys(r).sort(), ['canExec', 'canInspect', 'canPropose', 'endpoint', 'id', 'kind', 'title']);
   }
   const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
   assert.equal(byId[sid(1)].canPropose, true);
@@ -89,16 +90,14 @@ test('list: only primitive safe fields, no request/credential paths', () => {
   }
 });
 
-test('propose never writes or audits; wrong/unsupported/disconnected targets rejected', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ha-prop-'));
-  const { ctl, map, auditPath, writes } = harness({ auditDir: dir });
+test('propose never writes; wrong/unsupported/disconnected targets rejected', () => {
+  const { ctl, map, writes } = harness();
   map.set(sid(1), liveEntry());
   ready(ctl, [sid(1)]);
   const r = ctl.propose(sid(1), 'pwd');
   assert.equal(r.ok, true);
   assert.equal(r.status, 'pending');
   assert.equal(writes.length, 0, 'propose must never write');
-  assert.equal(fs.existsSync(auditPath), false, 'propose must never audit');
   assert.equal(ctl.propose('nosuchid!', 'pwd').ok, false);
   assert.equal(ctl.propose(sid(9), 'pwd').ok, false);        // unknown
   assert.equal(ctl.propose(sid(1), 'a\nb').ok, false);       // multiline
@@ -125,8 +124,8 @@ test('propose respects locked, busy modem, and unreadiness', () => {
   ctl.destroy(); lockedCtl.destroy();
 });
 
-test('review approve: audit-before-write, exactly one command+CR, sent status', async () => {
-  const { ctl, map, auditPath, writes } = harness();
+test('review approve: exactly one command+CR, sent status, no persistence', async () => {
+  const { ctl, map, writes } = harness();
   const entry = liveEntry();
   map.set(sid(1), entry);
   ready(ctl, [sid(1)]);
@@ -134,68 +133,33 @@ test('review approve: audit-before-write, exactly one command+CR, sent status', 
   const r = ctl.review(p.id, 'approve');
   assert.equal(r.ok, true);
   assert.equal(r.status, 'sent');
+  // No audit/persistence keys leak into the reply.
+  for (const k of Object.keys(r)) {
+    assert.ok(!/audit|command|output|history/i.test(k), `unexpected key ${k}`);
+  }
   assert.equal(writes.length, 1);
   assert.equal(writes[0][0], entry, 'writer pinned to the exact entry object');
   assert.equal(writes[0][1], 'echo hi\r');
-  const lines = fs.readFileSync(auditPath, 'utf8').trim().split('\n').map(JSON.parse);
-  assert.equal(lines.length, 2);
-  assert.equal(lines[0].type, 'dispatch');
-  assert.equal(lines[0].command, 'echo hi');
-  assert.equal(lines[0].session.id, sid(1));
-  assert.equal(lines[1].type, 'outcome');
-  assert.equal(lines[1].status, 'sent');
-  assert.equal(lines[1].id, p.id);
+  // status reports the bounded RAM outcome only.
+  const st = ctl.status(p.id);
+  assert.equal(st.ok, true);
+  assert.equal(st.status, 'sent');
+  for (const k of Object.keys(st)) {
+    assert.ok(!/audit|command|output|history/i.test(k), `unexpected status key ${k}`);
+  }
   // Repeat review is blocked — a double click can never replay.
   assert.equal(ctl.review(p.id, 'approve').ok, false);
+  assert.equal(ctl.review(p.id, 'reject').ok, false);
   assert.equal(writes.length, 1);
   ctl.destroy();
 });
 
-test('audit records exist before the wire write runs', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ha-order-'));
-  const auditPath = path.join(dir, 'audit.jsonl');
-  const map = new Map([[sid(1), liveEntry()]]);
-  let sawAudit = false;
-  const ctl = createAgentControl({
-    auditPath,
-    getEntry: (id) => map.get(id),
-    entries: () => [...map.entries()],
-    writeLine: () => {
-      sawAudit = fs.existsSync(auditPath)
-        && fs.readFileSync(auditPath, 'utf8').includes('"dispatching"');
-      return true;
-    },
-    now: () => 1,
-  });
-  ctl.syncSessions([{ id: sid(1), title: 't', ready: true }]);
-  const p = ctl.propose(sid(1), 'id');
-  assert.equal(ctl.review(p.id, 'approve').status, 'sent');
-  assert.equal(sawAudit, true, 'dispatch record must be flushed before writeLine');
-  ctl.destroy();
-});
-
-test('audit append failure → fail closed, no write at all', () => {
-  // auditPath inside a nonexistent directory: appendAudit throws.
-  const { ctl, map, writes } = harness({ auditDir: '/nonexistent-dir-harbor-x' });
-  map.set(sid(1), liveEntry());
-  ready(ctl, [sid(1)]);
-  const p = ctl.propose(sid(1), 'pwd');
-  const r = ctl.review(p.id, 'approve');
-  assert.equal(r.ok, true);
-  assert.equal(r.status, 'not-sent');
-  assert.equal(writes.length, 0);
-  ctl.destroy();
-});
-
-test('write false → not-sent; write throw → delivery-unknown; outcomes recorded', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ha-out-'));
-  const auditPath = path.join(dir, 'audit.jsonl');
+test('write false → not-sent; write throw → delivery-unknown; no persistence', () => {
   const map = new Map([[sid(1), liveEntry()]]);
   const modes = [() => false, () => { throw new Error('pty gone'); }];
   const statuses = [];
   for (const mode of modes) {
     const ctl = createAgentControl({
-      auditPath,
       getEntry: (id) => map.get(id),
       entries: () => [...map.entries()],
       writeLine: mode,
@@ -208,9 +172,29 @@ test('write false → not-sent; write throw → delivery-unknown; outcomes recor
     ctl.destroy();
   }
   assert.deepEqual(statuses, ['not-sent', 'delivery-unknown']);
-  const lines = fs.readFileSync(auditPath, 'utf8').trim().split('\n').map(JSON.parse);
-  const outcomes = lines.filter((l) => l.type === 'outcome').map((l) => l.status);
-  assert.deepEqual(outcomes, ['not-sent', 'delivery-unknown']);
+});
+
+test('reentrant review cannot double-write', () => {
+  const map = new Map([[sid(1), liveEntry()]]);
+  let inner = null;
+  const writes = [];
+  const ctl = createAgentControl({
+    getEntry: (id) => map.get(id),
+    entries: () => [...map.entries()],
+    writeLine: (entry, text) => {
+      writes.push(text);
+      if (inner === null) inner = ctl.review(p.id, 'approve'); // re-enter mid-write
+      return true;
+    },
+    now: () => 5,
+  });
+  ctl.syncSessions([{ id: sid(1), title: 't', ready: true }]);
+  const p = ctl.propose(sid(1), 'pwd');
+  const r = ctl.review(p.id, 'approve');
+  assert.equal(r.status, 'sent');
+  assert.equal(inner.ok, false, 'reentrant review refused');
+  assert.equal(writes.length, 1, 'exactly one wire write');
+  ctl.destroy();
 });
 
 test('replaced entry object for the same id is target-closed, never written', () => {
@@ -264,18 +248,19 @@ test('pending cap and per-proposal expiry', async () => {
   ctl2.destroy();
 });
 
-test('handle(): approve is never an external operation', () => {
+test('handle(): privileged renderer operations are never external operations', () => {
   const { ctl } = harness();
-  for (const op of ['approve', 'write', 'exec', 'read', 'close']) {
+  for (const op of ['approve', 'write', 'read', 'review', 'close']) {
     assert.equal(ctl.handle({ op }).ok, false, op);
   }
   assert.equal(ctl.handle(null).ok, false);
   ctl.destroy();
 });
 
-// ---------- real audit file ----------
+// ---------- legacy audit-helper file tests (agent-audit.cjs is no longer
+// wired into the control path; these cover the retained pure helpers only) ----------
 
-test('audit file: persists Unicode, skips torn lines, reload merges outcome', async () => {
+test('legacy audit helper: persists Unicode, skips torn lines, reload merges outcome', async () => {
   const dir = await mkTmp();
   const auditPath = path.join(dir, 'agent-audit.v1.jsonl');
   const rec = {
@@ -298,28 +283,6 @@ test('audit file: persists Unicode, skips torn lines, reload merges outcome', as
   assert.equal(rows[1].status, 'delivery-unknown');
   assert.equal(rows[2].id, 'req-3');
   assert.equal(rows[2].status, 'sent');
-});
-
-test('audit cap: no room → dispatch refuses before any write', async () => {
-  const dir = await mkTmp();
-  const auditPath = path.join(dir, 'agent-audit.v1.jsonl');
-  fs.writeFileSync(auditPath, Buffer.alloc(AUDIT_MAX_BYTES - 10, 0x20), { mode: 0o600 });
-  const { ctl, map, writes } = harness({ auditDir: dir });
-  // Point control at the nearly-full file.
-  const audit2 = path.join(dir, 'agent-audit.v1.jsonl');
-  const map2 = new Map([[sid(1), liveEntry()]]);
-  const ctl2 = require('../agent-control.cjs').createAgentControl({
-    auditPath: audit2,
-    getEntry: (id) => map2.get(id),
-    entries: () => [...map2.entries()],
-    writeLine: (e, t) => { writes.push(t); return true; },
-    now: () => 3,
-  });
-  ctl2.syncSessions([{ id: sid(1), title: 't', ready: true }]);
-  const p = ctl2.propose(sid(1), 'pwd');
-  assert.equal(ctl2.review(p.id, 'approve').status, 'not-sent');
-  assert.equal(writes.length, 0, 'full audit must fail closed');
-  ctl.destroy(); ctl2.destroy();
 });
 
 // ---------- real bridge socket (POSIX AF_UNIX) ----------
@@ -378,11 +341,19 @@ if (process.platform !== 'win32') {
 
 // ---------- standalone CLI over a real bridge ----------
 
-test('CLI: list/propose/status JSON end-to-end with real bridge', async (t) => {
-  const { ctl, map } = harness();
+test('CLI: list/exec/propose/status/inspect JSON end-to-end with real bridge', async (t) => {
+  const sshOk = sshEntry();
+  const sshDenied = sshEntry();
+  const granted = new Set([sshOk]);
+  const { ctl, map, writes } = harness({
+    canInspect: (e) => granted.has(e),
+    getUpload: () => ({ phase: 'waiting', bytes: 0, total: null, text: 'x', token: 'T' }),
+  });
   map.set(sid(1), liveEntry());
   map.set(sid(2), liveEntry({ kind: 'sftp' }));
-  ready(ctl, [sid(1), sid(2)]);
+  map.set(sid(7), sshOk);
+  map.set(sid(8), sshDenied);
+  ready(ctl, [sid(1), sid(2), sid(7), sid(8)]);
   const bridge = await startAgentBridge({
     onRequest: (req) => ctl.handle(req),
   });
@@ -394,9 +365,28 @@ test('CLI: list/propose/status JSON end-to-end with real bridge', async (t) => {
   const list = JSON.parse(listOut);
   assert.equal(list.ok, true);
   const ids = list.sessions.map((s) => s.id);
-  assert.deepEqual(ids.sort(), [sid(1), sid(2)].sort());
+  assert.deepEqual(ids.sort(), [sid(1), sid(2), sid(7), sid(8)].sort());
   assert.equal(list.sessions.find((s) => s.id === sid(1)).canPropose, true);
   assert.equal(list.sessions.find((s) => s.id === sid(2)).canPropose, false);
+  assert.equal(list.sessions.find((s) => s.id === sid(7)).canInspect, true);
+  assert.equal(list.sessions.find((s) => s.id === sid(8)).canInspect, false);
+  assert.equal(list.sessions.find((s) => s.id === sid(7)).canExec, true);
+  assert.equal(list.sessions.find((s) => s.id === sid(8)).canExec, false);
+  assert.equal(list.sessions.find((s) => s.id === sid(1)).canExec, false);
+
+  const { stdout: execOut } = await run('exec', sid(7), '--command', 'echo hi && pwd');
+  assert.deepEqual(JSON.parse(execOut), { ok: true, sessionId: sid(7), status: 'sent' });
+  assert.deepEqual(writes.at(-1), [sshOk, 'echo hi && pwd\r']);
+  assert.equal(ctl.pendingList().length, 0, 'exec bypasses the proposal queue');
+  const { stdout: execStdinOut } = await execFileStdin(
+    [CLI, '--connection', bridge.connectionFile, 'exec', sid(7), '--stdin'],
+    '  echo spaced  \n');
+  assert.deepEqual(JSON.parse(execStdinOut), { ok: true, sessionId: sid(7), status: 'sent' });
+  assert.deepEqual(writes.at(-1), [sshOk, '  echo spaced  \r']);
+  await assert.rejects(run('exec', sid(8), '--command', 'pwd'));
+  await assert.rejects(run('exec', sid(1), '--command', 'pwd'));
+  await assert.rejects(run('exec', sid(7), '--command', 'a\nb'));
+  await assert.rejects(run('exec', sid(7), '--command', 'pwd', 'extra'));
 
   const { stdout: propOut } = await run('propose', sid(1), '--command', 'echo hi');
   const prop = JSON.parse(propOut);
@@ -417,6 +407,17 @@ test('CLI: list/propose/status JSON end-to-end with real bridge', async (t) => {
   const sp = JSON.parse(stdinOut);
   assert.equal(sp.ok, true);
   assert.equal(ctl.pendingList().find((p) => p.id === sp.id).command, '  echo spaced  ');
+
+  // inspect: granted session returns the strict whitelist; ungranted
+  // builtin SSH is denied with a nonzero exit and JSON error.
+  const { stdout: inspOut } = await run('inspect', sid(7));
+  const insp = JSON.parse(inspOut);
+  assert.deepEqual(insp, { ok: true, sessionId: sid(7), connection: 'connected',
+    upload: { phase: 'waiting', bytes: 0, totalBytes: null } });
+  await assert.rejects(run('inspect', sid(8)));
+  await assert.rejects(run('inspect', sid(1))); // local — never inspectable
+  await assert.rejects(run('inspect', sid(7), 'extra')); // arity rejected
+  await assert.rejects(run('inspect', sid(7), '--command', 'pwd'));
 
   // A rejected command comes back nonzero with a JSON error.
   await assert.rejects(run('propose', sid(1), '--command', 'a\nb'));
@@ -576,4 +577,238 @@ test('readBoundedFile never blocks on a FIFO', { skip: process.platform === 'win
   const started = Date.now();
   await assert.rejects(readBoundedFile(fifo, 4096));
   assert.ok(Date.now() - started < 2000, 'FIFO open must not block');
+});
+
+
+// ---------- scoped inspect (read-only metadata) ----------
+
+const sshEntry = (over = {}) => liveEntry({ kind: 'ssh', builtinSsh: true, sshStarting: false, ...over });
+const INSPECT_DENIED = { ok: false, error: 'session is not authorized for inspection' };
+
+test('inspect: authorized builtin SSH returns whitelisted status only', () => {
+  const entry = sshEntry();
+  const granted = new Set([entry]); // exact object — a replacement never matches
+  const writes = [];
+  const { ctl } = harness({
+    entries: { [sid(1)]: entry }, writes,
+    canInspect: (e) => granted.has(e),
+    getUpload: () => ({ phase: 'running', bytes: 1234, total: 5000,
+      text: 'Uploading x', token: 'SECRET', cwd: '/home/u', endpoint: 'h' }),
+  });
+  ready(ctl, [sid(1)]);
+  const r = ctl.handle({ op: 'inspect', sessionId: sid(1) });
+  assert.deepEqual(r, { ok: true, sessionId: sid(1), connection: 'connected',
+    upload: { phase: 'running', bytes: 1234, totalBytes: 5000 } });
+  // list carries additive canInspect; propose/status/review unchanged.
+  const row = ctl.list().find((x) => x.id === sid(1));
+  assert.equal(row.canInspect, true);
+  assert.equal(row.canPropose, true);
+  // inspect itself never writes or proposes; the explicit propose operation
+  // still queues for review even when the connection also allows exec.
+  assert.equal(writes.length, 0);
+  assert.equal(ctl.pendingList().length, 0);
+  const p = ctl.propose(sid(1), 'pwd');
+  assert.equal(p.ok, true);
+  assert.equal(p.status, 'pending');
+  assert.equal(writes.length, 0, 'propose must not write');
+  ctl.destroy();
+});
+
+test('inspect: denied without grant, wrong kind, locked, or bad id', () => {
+  const entry = sshEntry();
+  const { ctl, map } = harness({ entries: { [sid(1)]: entry } });
+  ready(ctl, [sid(1)]);
+  assert.deepEqual(ctl.handle({ op: 'inspect', sessionId: sid(1) }), INSPECT_DENIED);
+  assert.deepEqual(ctl.handle({ op: 'inspect', sessionId: 'bad!' }),
+    { ok: false, error: 'invalid session id' });
+  map.set(sid(2), sshEntry({ sshStarting: true }));
+  assert.deepEqual(ctl.handle({ op: 'inspect', sessionId: sid(2) }), INSPECT_DENIED);
+  const { ctl: c2 } = harness({
+    entries: { [sid(3)]: liveEntry({ kind: 'ssh', builtinSsh: false }),
+               [sid(4)]: liveEntry({ kind: 'local' }),
+               [sid(5)]: sshEntry() },
+    canInspect: () => true, // grant exists but kinds are wrong / ungranted entry
+  });
+  c2.syncSessions([{ id: sid(3), title: 't', ready: true },
+                   { id: sid(4), title: 't', ready: true },
+                   { id: sid(5), title: 't', ready: true }]);
+  assert.deepEqual(c2.handle({ op: 'inspect', sessionId: sid(3) }), INSPECT_DENIED);
+  assert.deepEqual(c2.handle({ op: 'inspect', sessionId: sid(4) }), INSPECT_DENIED);
+  // sid(5) IS builtin ssh and canInspect grants — but this harness's
+  // entries map differs; grant via exact entry only.
+  ctl.destroy(); c2.destroy();
+});
+
+test('inspect: locked denies even with a live grant; getUpload not consulted', () => {
+  const entry = sshEntry();
+  let uploadCalls = 0;
+  const { ctl } = harness({
+    entries: { [sid(1)]: entry }, locked: true,
+    canInspect: (e) => e === entry,
+    getUpload: () => { uploadCalls += 1; return { phase: 'running', bytes: 1, total: 2 }; },
+  });
+  ready(ctl, [sid(1)]);
+  assert.deepEqual(ctl.handle({ op: 'inspect', sessionId: sid(1) }), INSPECT_DENIED);
+  assert.equal(uploadCalls, 0, 'locked must short-circuit before upload lookup');
+  ctl.destroy();
+});
+
+test('inspect: same-id replacement never inherits the grant', () => {
+  const first = sshEntry();
+  const second = sshEntry(); // same session id, different live entry object
+  const granted = new Set([first]);
+  const map = new Map([[sid(1), first]]);
+  const ctl = createAgentControl({
+    getEntry: (id) => map.get(id),
+    entries: () => [...map.entries()],
+    canInspect: (e) => granted.has(e),
+    getUpload: () => null,
+    now: () => 9,
+  });
+  ctl.syncSessions([{ id: sid(1), title: 't', ready: true }]);
+  assert.equal(ctl.handle({ op: 'inspect', sessionId: sid(1) }).ok, true);
+  map.set(sid(1), second); // reconnect/replacement — old grant must not follow
+  assert.deepEqual(ctl.handle({ op: 'inspect', sessionId: sid(1) }), INSPECT_DENIED);
+  ctl.destroy();
+});
+
+test('inspect: epoch lifecycle — connecting, connected, revoke dead', () => {
+  const entry = sshEntry({ sshStarting: true });
+  let epoch = 1;
+  const { ctl } = harness({
+    entries: { [sid(1)]: entry },
+    canInspect: (e) => e.agentInspectEpoch === epoch,
+    getUpload: () => null,
+  });
+  entry.agentInspectEpoch = 1;
+  ready(ctl, [sid(1)]);
+  const r1 = ctl.handle({ op: 'inspect', sessionId: sid(1) });
+  assert.equal(r1.connection, 'connecting');
+  entry.sshStarting = false; // auth finished — same grant, now connected
+  const r2 = ctl.handle({ op: 'inspect', sessionId: sid(1) });
+  assert.equal(r2.connection, 'connected');
+  epoch = 2; // bridge re-enable bumps epoch — old grant dead
+  assert.deepEqual(ctl.handle({ op: 'inspect', sessionId: sid(1) }), INSPECT_DENIED);
+  ctl.destroy();
+});
+
+test('inspect: upload projection — invalid phase/final null, counters clamp', () => {
+  const entry = sshEntry();
+  const cases = [
+    [{ phase: 'done', bytes: 5, total: 9 }, null],
+    [{ phase: 'running', bytes: -1, total: 'x' }, { phase: 'running', bytes: 0, totalBytes: null }],
+    [{ phase: 'waiting', bytes: 3.5, total: null }, { phase: 'waiting', bytes: 0, totalBytes: null }],
+    [null, null],
+    ['running', null],
+  ];
+  for (const [display, want] of cases) {
+    const { ctl } = harness({
+      entries: { [sid(1)]: entry },
+      canInspect: (e) => e === entry,
+      getUpload: () => display,
+    });
+    ready(ctl, [sid(1)]);
+    const r = ctl.handle({ op: 'inspect', sessionId: sid(1) });
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.upload, want, JSON.stringify(display));
+    ctl.destroy();
+  }
+});
+
+test('inspect rejects extra keys and never writes by itself', () => {
+  const entry = sshEntry();
+  const writes = [];
+  const { ctl } = harness({
+    entries: { [sid(1)]: entry }, writes,
+    canInspect: (e) => e === entry,
+  });
+  entry.agentInspectEpoch = 1;
+  ready(ctl, [sid(1)]);
+  assert.equal(ctl.handle({ op: 'inspect', sessionId: sid(1), command: 'pwd' }).ok, false);
+  assert.equal(ctl.handle({ op: 'inspect', sessionId: sid(1), path: '/etc' }).ok, false);
+  for (const op of ['read', 'write', 'approve', 'review', 'close']) {
+    assert.equal(ctl.handle({ op, sessionId: sid(1) }).ok, false, op);
+  }
+  assert.equal(writes.length, 0);
+  assert.equal(ctl.pendingList().length, 0);
+  ctl.destroy();
+});
+
+// ---------- connection-scoped direct SSH execution ----------
+
+test('exec: authorized builtin SSH writes arbitrary shell lines immediately without review', () => {
+  const entry = sshEntry();
+  const { ctl, writes } = harness({
+    entries: { [sid(1)]: entry },
+    canInspect: (e) => e === entry,
+  });
+  ready(ctl, [sid(1)]);
+  assert.equal(ctl.list()[0].canExec, true);
+  for (const command of ['pwd', 'id && printf "%s" "$HOME" | cat', 'sh -c \'exit 0\'']) {
+    const r = ctl.handle({ op: 'exec', sessionId: sid(1), command });
+    assert.deepEqual(r, { ok: true, sessionId: sid(1), status: 'sent' });
+  }
+  assert.deepEqual(writes.map(([, text]) => text), [
+    'pwd\r',
+    'id && printf "%s" "$HOME" | cat\r',
+    'sh -c \'exit 0\'\r',
+  ]);
+  assert.equal(ctl.pendingList().length, 0, 'direct execution creates no approval card');
+  ctl.destroy();
+});
+
+test('exec: requires the exact live connection grant and a writable SSH shell', () => {
+  const entry = sshEntry();
+  const { ctl, map, writes } = harness({ entries: { [sid(1)]: entry } });
+  ready(ctl, [sid(1)]);
+  assert.equal(ctl.list()[0].canExec, false);
+  assert.equal(ctl.exec(sid(1), 'pwd').ok, false, 'no connection grant');
+  map.set(sid(2), liveEntry());
+  map.set(sid(3), liveEntry({ kind: 'ssh', builtinSsh: false }));
+  map.set(sid(4), sshEntry({ sshStarting: true }));
+  ready(ctl, [sid(2), sid(3), sid(4)]);
+  for (const id of [sid(2), sid(3), sid(4)]) {
+    assert.equal(ctl.exec(id, 'pwd').ok, false, id);
+  }
+  const { ctl: granted, map: grantedMap, writes: grantedWrites } = harness({
+    entries: { [sid(1)]: entry }, canInspect: (e) => e === entry,
+  });
+  assert.equal(granted.exec(sid(1), 'pwd').ok, false, 'renderer not ready');
+  ready(granted, [sid(1)]);
+  entry.modem = { busy: true };
+  assert.equal(granted.exec(sid(1), 'pwd').ok, false, 'transfer owns the wire');
+  entry.modem = null;
+  assert.equal(granted.exec(sid(1), 'a\nb').ok, false, 'multiline input rejected');
+  grantedMap.set(sid(1), sshEntry());
+  assert.equal(granted.exec(sid(1), 'pwd').ok, false, 'same-id replacement does not inherit grant');
+  assert.equal(writes.length + grantedWrites.length, 0);
+  ctl.destroy(); granted.destroy();
+});
+
+test('exec: lock and bridge epoch revoke execution; failures report delivery state', () => {
+  const entry = sshEntry({ agentInspectEpoch: 1 });
+  let epoch = 1;
+  let locked = false;
+  let mode = () => true;
+  const map = new Map([[sid(1), entry]]);
+  const ctl = createAgentControl({
+    getEntry: (id) => map.get(id),
+    entries: () => [...map.entries()],
+    locked: () => locked,
+    canInspect: (e) => e.agentInspectEpoch === epoch,
+    writeLine: (...args) => mode(...args),
+  });
+  ready(ctl, [sid(1)]);
+  assert.equal(ctl.exec(sid(1), 'pwd').status, 'sent');
+  locked = true;
+  assert.equal(ctl.exec(sid(1), 'pwd').ok, false);
+  locked = false;
+  epoch = 2;
+  assert.equal(ctl.exec(sid(1), 'pwd').ok, false);
+  epoch = 1;
+  mode = () => false;
+  assert.equal(ctl.exec(sid(1), 'pwd').status, 'not-sent');
+  mode = () => { throw new Error('closed'); };
+  assert.equal(ctl.exec(sid(1), 'pwd').status, 'delivery-unknown');
+  ctl.destroy();
 });

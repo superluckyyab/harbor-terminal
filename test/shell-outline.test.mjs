@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import xterm from '@xterm/xterm';
 import { attachShellOutline } from '../renderer/shell-outline.mjs';
+
+const { Terminal } = xterm;
 
 // Minimal xterm-shaped fixture: marker registry, line buffer, OSC handler.
 // Mirrors real timing: at 'B' the cursor sits at the prompt's end; the
@@ -158,5 +161,47 @@ test('entries survive marker disposal; oldest are still capped at 100', async ()
     feedCommand(f, '$ ', `cmd ${i}`);
   }
   assert.equal(o.entries.length, 100);
+  o.dispose();
+});
+
+// Real xterm regressions: the DOM-less terminal's actual buffer/cell model —
+// cursor edits after B must not truncate the recorded command.
+test('real xterm: cursor moved back still records the full command', async () => {
+  const term = new Terminal({ cols: 32 });
+  const o = attachShellOutline(term, () => {});
+  await new Promise((r) => term.write('$ \x1b]133;B\x07history\x1b[3D\x1b]133;C\x07', r));
+  assert.equal(o.entries.length, 1);
+  assert.equal(o.entries[0].label, 'history');
+  o.dispose();
+});
+
+test('real xterm: cursor parked at B and split OSC writes', async () => {
+  const term = new Terminal({ cols: 32 });
+  const o = attachShellOutline(term, () => {});
+  await new Promise((r) => term.write('$ \x1b]133;B\x07git status', r));
+  await new Promise((r) => term.write('\x1b[9D\x1b]133;C\x07', r)); // cursor to B col
+  assert.equal(o.entries.length, 1);
+  assert.equal(o.entries[0].label, 'git status');
+  o.dispose();
+});
+
+test('real xterm: null-gap right text is never scanned across', async () => {
+  const term = new Terminal({ cols: 40 });
+  const o = attachShellOutline(term, () => {});
+  // 'ab' then cursor-forward jump leaves cols 4-7 never written (null
+  // cells); 'cd' sits beyond the gap and must stay out of the command.
+  await new Promise((r) => term.write('$ \x1b]133;B\x07ab\x1b[4Ccd\x1b[8D\x1b]133;C\x07', r));
+  assert.equal(o.entries.length, 1);
+  assert.equal(o.entries[0].label, 'ab');
+  o.dispose();
+});
+
+test('real xterm: wrapped command reads across the wrap boundary', async () => {
+  const term = new Terminal({ cols: 12 });
+  const o = attachShellOutline(term, () => {});
+  const cmd = 'echo averylongcommand';
+  await new Promise((r) => term.write(`$ \x1b]133;B\x07${cmd}\x1b]133;C\x07`, r));
+  assert.equal(o.entries.length, 1);
+  assert.equal(o.entries[0].label, cmd);
   o.dispose();
 });

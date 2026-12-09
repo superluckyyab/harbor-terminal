@@ -1,9 +1,8 @@
 # Use Harbor Terminal with DeepSeek Harness
 
-Harbor can hand a task to a local agent without letting the agent run shell
-commands on its own. The agent proposes commands for one of your existing
-Harbor terminals. You review the exact command and destination in Harbor
-before it is written to that terminal.
+DeepSeek Harness (dsh) can monitor and directly control an authorized Harbor
+SSH terminal without prompting for each command. Other open terminals can
+receive per-command proposals that still require review in Harbor.
 
 ## Set up the skill once
 
@@ -22,29 +21,78 @@ Harness and Harbor must run on the same machine, under the same user
 account, and on the same OS with the platform's native Node.js available
 to Harness — not split across a Windows host and a WSL pipe.
 
-## Propose and review
-
-Each task dsh performs runs the CLI with the absolute path of the
-downloaded script:
-
-```sh
-node "<skill dir>/harbor-agent.cjs" list
-node "<skill dir>/harbor-agent.cjs" propose SESSION_ID --command "pwd"
-node "<skill dir>/harbor-agent.cjs" status PROPOSAL_ID
-```
-
-The CLI finds the one running Harbor bridge automatically. If none — or
+Run the CLI with the absolute path of the downloaded script. It finds the
+one running Harbor bridge automatically. If none — or
 more than one — is running it fails closed and asks for an explicit
 `--connection FILE` pointing at the bridge's private `connection.json`
 descriptor. Pass it only for an existing private descriptor you already
 trust; do not share its contents.
 
-The CLI returns JSON. `list` shows live session IDs, names, endpoints, and
-whether each session accepts proposals. Use the exact ID; reconnecting or
-reopening creates a new one. `propose` only queues a printable one-line
-command (up to 4 KiB in UTF-8); it never executes it. Use `--stdin` instead
-of `--command` for shell metacharacters or quoting: a single trailing LF
-or CRLF from the pipe is removed, and all other line breaks are rejected.
+## Authorize and inspect an SSH connection
+
+With **Local CLI** on, open **New Session** with the built-in SSH client.
+Before choosing **Connect**, check **Allow Local CLI to control this
+terminal**. This applies only to the new connection and authorizes both
+status inspection and direct terminal command execution.
+
+```sh
+node "<skill dir>/harbor-agent.cjs" list
+node "<skill dir>/harbor-agent.cjs" inspect SESSION_ID
+```
+
+Use the exact ID from `list` with `canInspect: true`. `inspect` returns
+`connection` (`connecting` or `connected`) and `upload`. The latter is
+`null` when no SFTP drop upload or its ZMODEM fallback is active, or contains `phase`
+(`waiting` or `running`), `bytes`, and `totalBytes` (`null` if unknown).
+No filenames, paths, terminal output, or transfer history are returned.
+An `upload` value of `null` does not tell you how a transfer ended.
+Inspection itself never writes to the terminal or starts a transfer.
+
+Closing or reconnecting the session, locking Harbor, or turning Local CLI
+off revokes the grant. It does not carry over to duplicates or restored
+sessions. Reconnect and explicitly authorize the new connection to restore
+access.
+
+## Execute commands without per-command review
+
+A ready, authorized built-in SSH terminal reports `canExec: true` in `list`:
+
+```sh
+node "<skill dir>/harbor-agent.cjs" exec SESSION_ID --command "pwd"
+node "<skill dir>/harbor-agent.cjs" exec SESSION_ID --command "id && printf '%s\n' \"$HOME\""
+```
+
+`exec` immediately writes the exact command and Enter to the pinned SSH
+terminal. It creates no proposal and opens no confirmation dialog. Further
+`exec` calls on that same live connection need no additional approval.
+Harbor has no shell-command allowlist: pipelines, redirection, substitutions,
+compound commands, and other syntax interpreted by the remote shell are
+passed through unchanged.
+
+A command is one printable line of at most 4 KiB in UTF-8. Use `--stdin`
+instead of `--command` when piping the literal line is more convenient; one
+trailing LF or CRLF is removed, and all other line breaks are rejected.
+Do not interpolate a command into a local shell expression to invoke the
+CLI. Direct execution requires an authenticated, ready UTF-8 SSH shell and
+is refused while a binary transfer owns its wire.
+
+The immediate JSON result contains `status`. `sent` confirms only that
+Harbor accepted the terminal write, not that the remote command succeeded.
+`not-sent` means the transport rejected it, and `delivery-unknown` means the
+outcome is uncertain. Do not automatically repeat an uncertain command.
+`status PROPOSAL_ID` applies to reviewed proposals, not `exec` calls.
+
+## Propose and review on other terminals
+
+```sh
+node "<skill dir>/harbor-agent.cjs" propose SESSION_ID --command "pwd"
+node "<skill dir>/harbor-agent.cjs" status PROPOSAL_ID
+```
+
+`list` also includes `canPropose` for each live session. Use the exact ID;
+reconnecting or reopening creates a new one. `propose` only queues a
+printable one-line command (up to 4 KiB in UTF-8); it never executes it.
+Use `--stdin` with the same trailing-line-ending behavior as `exec`.
 `status` reports proposal or delivery state, not remote execution success.
 
 When a proposal arrives, Harbor shows it in **Agent** with its pinned
@@ -53,18 +101,19 @@ terminal and check it is at an empty shell prompt — not a password
 prompt or another program reading input. Approving a different terminal's
 proposal is impossible until its pinned terminal has been shown. Then
 choose **Approve & send** or **Reject**. Commands that reach the terminal
-appear there as the shell echoes them; the Agent history also records the
-line independently of shell echo.
+appear there as the shell echoes them.
 
 The panel is in Harbor, not a native DeepSeek Harness panel or a second
 SSH connection. Harbor does not use a DeepSeek API key or send anything
-to a model. Share terminal output with Harness yourself if it needs it;
-the CLI cannot read terminal output or keyboard input. Only a local
-shell, tmux, or an authenticated built-in SSH shell using UTF-8 can
-receive an approved command. A busy, disconnected, or read-only target
-cannot be used to redirect a proposal to another session.
+to a model. Only a local shell, tmux, or an authenticated built-in SSH
+shell using UTF-8 can receive an approved proposal. A busy, disconnected,
+or read-only target cannot be used to redirect a proposal to another session.
 
-## Privacy and history
+## Terminal output, privacy, and history
+
+The CLI cannot read terminal output or keyboard input for either `exec` or
+reviewed proposals. Watch the terminal in Harbor and share relevant output
+with Harness yourself if it needs it.
 
 The bridge starts disabled and uses local IPC, not an HTTP server. Its
 connection token lives only inside the private descriptor; the discovery
@@ -72,15 +121,14 @@ registry under `~/.harbor-terminal/agent-v1` lists descriptors but never
 tokens. Disabling the switch, locking Harbor, or closing its window
 revokes the connection and all pending proposals. Enable it again to get
 a new connection file. Do not share the connection file's contents; they
-grant local proposal access.
+grant local proposal access plus inspection and direct terminal control
+for connections authorized at Connect.
 
-Before sending, Harbor appends the exact reviewed command, session ID,
-endpoint and timestamp to `agent-audit.v1.jsonl` in its app data directory.
-It then records whether delivery to the terminal was accepted. The recent
-history can be inspected from the Agent dock after restart. The audit is
-not a terminal recording: it does not capture login/password input,
-output, manual keystrokes, or commands expanded by the shell. Any secret
-in an approved command is logged verbatim as plain text — do not put
-secrets in a proposal. If the audit is
-full, archive the file while Harbor is closed; Harbor does not overwrite
-old audit entries to make room for new commands.
+Harbor does not keep an Agent send log: nothing about a command is
+persisted beyond a pending proposal card and its bounded in-memory status.
+The terminal's own **Outline** panel is the only command history — it records
+what the shell echoes or marks semantically, on a best-effort basis, and
+may miss commands when the shell does not echo them (e.g. no-echo
+prompts). A sent command appears there only after the shell echoes it or
+emits its execution marker; Harbor never reads terminal output back for the
+Agent. Do not put secrets in an `exec` command or proposal.

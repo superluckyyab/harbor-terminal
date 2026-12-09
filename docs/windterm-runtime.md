@@ -24,8 +24,7 @@ cyan header marker, per-job direction and metadata, and a blue progress
 track. Frame 16 at x=188 paints #028cf9 to #007bdc in rows 1108–1125; this
 is a published historical frame, not a 2.7.0 capture at a verified display
 scale. Native pickers, font rasterization, and other child windows have not
-been pixel-matched. The Remote Filer scrolls inside its own pane when
-Transfer reduces available height. The current macOS session could not
+been pixel-matched. The dock shows just one job or its result. The current macOS session could not
 capture live WindTerm window pixels, so the public frames are a visual
 reference, not whole-window acceptance.
 
@@ -109,7 +108,7 @@ reference still differ; no pixel-equality claim is made.
   when nonempty) and an optional identity *file path* per client OS
   (Linux/macOS/Windows rows) chosen via a native picker — validated as a
   literal absolute path (`-i` + `IdentitiesOnly=yes`) and inherited by that
-  tab's SFTP browser and SCP transfers. Key bytes are never persisted;
+  tab's SFTP drop uploads and SCP transfers. Key bytes are never persisted;
   the built-in client reads the selected key only to authenticate. With
   the built-in SSH client a preset can
   also hold a saved password (a switch plus a masked field; the eye reveals
@@ -163,8 +162,8 @@ reference still differ; no pixel-equality claim is made.
   [official SSH OneKey demo](https://kingtoolbox.github.io/2023/06/07/onekey_ssh_onekey/);
   Screen Recording was unavailable for WindTerm, so this does not
   establish pixel equality.
-- Dock edges: thin separators resize the Explorer/Filer (left), Session/
-  Outline (right) and Shell/Sender (bottom) docks — pointer drag, keyboard
+- Dock edges: thin separators resize the left sidebar, its Explorer and
+  Session/Outline/Agent groups, and the Shell/Sender dock — pointer drag, keyboard
   ±8px / Home / End, Enter or double-click reset, persisted pixel sizes;
   the bottom dock keeps a 112px minimum and its resize limit normally
   reserves 124px for the workbench (180px with the ZMODEM bar).

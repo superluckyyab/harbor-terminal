@@ -1,11 +1,11 @@
 // Agent dock: lifecycle + rendering for the local Harbor Agent CLI
 // bridge. All content is text-only DOM (textContent / dir=ltr <pre>)
-// — nothing here executes, scrapes, or redirects
-// on its own; a real user approves one line at a time.
+// — this dock never executes, scrapes, or redirects on its own; its
+// proposal cards are reviewed one line at a time.
 
 const shortId = (id) => (typeof id === 'string' ? id.slice(0, 8) : '');
 
-// Human-friendly status text; internal audit values stay machine-stable.
+// Human-friendly status text; internal status values stay machine-stable.
 const statusText = (s) => (s === 'delivery-unknown' ? 'Delivery unconfirmed' : s);
 
 // A record is review-eligible only while it is the same live writable
@@ -25,7 +25,6 @@ export function initAgentDock({ $, api, hooks }) {
   const toggle = $('agent-toggle');
   const download = $('agent-download');
   const pendingEl = $('agent-pending');
-  const historyEl = $('agent-history');
   const errorEl = $('agent-error');
   const msgEl = $('agent-msg');
 
@@ -54,16 +53,18 @@ export function initAgentDock({ $, api, hooks }) {
     toggle.setAttribute('aria-checked', String(state.enabled));
     if (!state.enabled) selectedId = null;
 
-    // Pending proposals — each shows the pinned session label, endpoint,
-    // short id, times and the exact command; Approve is re-checked at click.
+    // Pending proposals — hidden entirely while disabled or empty; each
+    // card shows the pinned session label, endpoint, short id, times and
+    // the exact command; Approve is re-checked at click.
+    pendingEl.hidden = !state.enabled || state.proposals.length === 0;
     pendingEl.innerHTML = '';
-    const heading = document.createElement('div');
-    heading.className = 'agent-subhead';
-    heading.textContent = state.proposals.length
-      ? `Pending proposals (${state.proposals.length})`
-      : 'No pending proposals';
-    pendingEl.appendChild(heading);
-    for (const p of state.proposals) {
+    if (!pendingEl.hidden) {
+      const heading = document.createElement('div');
+      heading.className = 'agent-subhead';
+      heading.textContent = `Pending proposals (${state.proposals.length})`;
+      pendingEl.appendChild(heading);
+    }
+    for (const p of pendingEl.hidden ? [] : state.proposals) {
       const row = document.createElement('div');
       row.className = 'agent-prop';
       const meta = document.createElement('div');
@@ -97,34 +98,6 @@ export function initAgentDock({ $, api, hooks }) {
       row.append(meta, pre, actions);
       pendingEl.appendChild(row);
     }
-
-    // History: audit-backed across all sessions.
-    historyEl.innerHTML = '';
-    const rows = state.history;
-    const h2 = document.createElement('div');
-    h2.className = 'agent-subhead';
-    h2.textContent = 'History (all sessions)';
-    historyEl.appendChild(h2);
-    for (const r of rows.slice().reverse()) {
-      const row = document.createElement('div');
-      row.className = 'agent-hist';
-      const meta = document.createElement('div');
-      meta.className = 'agent-meta';
-      meta.textContent = `${statusText(r.status)} · ${r.session.title} (${r.session.kind}${r.session.endpoint ? ` ${r.session.endpoint}` : ''}) · ${fmtTime(r.at)} · #${shortId(r.id)}`;
-      meta.title = r.id;
-      const pre = document.createElement('pre');
-      pre.className = 'agent-cmd';
-      pre.dir = 'ltr';
-      pre.textContent = r.command;
-      row.append(meta, pre);
-      historyEl.appendChild(row);
-    }
-    if (rows.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'quiet';
-      empty.textContent = 'No recorded sends yet.';
-      historyEl.appendChild(empty);
-    }
   }
 
   async function reload() {
@@ -134,6 +107,7 @@ export function initAgentDock({ $, api, hooks }) {
       if (g !== gen) return; // a reset/lock happened underneath
       state = next;
       render();
+      hooks.onStateChanged?.();
     } catch { /* locked or window closing — keep last state */ }
   }
 
@@ -146,7 +120,9 @@ export function initAgentDock({ $, api, hooks }) {
         if (g !== gen) return;
         if (next && next.ok === false) { say(next.error || 'Toggle refused.', true); return; }
         state = next;
+        say('');
         render();
+        hooks.onStateChanged?.();
       })
       .catch((err) => say(`Toggle failed: ${err && err.message ? err.message : err}`, true))
       .finally(() => { toggle.disabled = false; });
@@ -156,7 +132,10 @@ export function initAgentDock({ $, api, hooks }) {
     download.disabled = true;
     try {
       const result = await api.agentDownloadSkill();
-      if (result.saved && !hooks.isLocked()) say('Saved the harbor-terminal skill folder.');
+      if (result.saved && !hooks.isLocked()) {
+        hooks.setStatus('Saved the harbor-terminal skill folder.');
+        say('');
+      }
     } catch (err) {
       if (!hooks.isLocked()) say(`Skill download failed: ${err.message}`, true);
     } finally { download.disabled = false; }
@@ -170,7 +149,8 @@ export function initAgentDock({ $, api, hooks }) {
         return;
       }
       selectedId = pick.dataset.sid;
-      say('Check the pinned terminal is at an idle shell prompt before approving.');
+      hooks.setStatus('Check the pinned terminal is at an idle shell prompt before approving.');
+      say('');
       render();
       return;
     }
@@ -201,9 +181,11 @@ export function initAgentDock({ $, api, hooks }) {
       if (r && r.ok === true) {
         const bits = [statusText(r.status)];
         if (r.reason) bits.push(`(${r.reason})`);
-        if (r.auditWarning) bits.push(`— warning: ${r.auditWarning}`);
-        say(`${action === 'approve' ? 'Reviewed' : 'Rejected'}: ${bits.join(' ')}`,
+        hooks.setStatus(`${action === 'approve' ? 'Reviewed' : 'Rejected'}: ${bits.join(' ')}`,
           r.status !== 'sent' && r.status !== 'rejected');
+        // Success clears the transient panel guidance (e.g. the idle-prompt
+        // reminder left by Show terminal); failures stay in the panel.
+        say('');
       } else {
         say((r && r.error) || 'Review failed.', true);
       }
@@ -219,19 +201,21 @@ export function initAgentDock({ $, api, hooks }) {
   return {
     reload,
     render,
-    // Lock teardown: wipe pending/history DOM and in-memory state —
-    // the disk audit is untouched, and any in-flight reload is dropped.
+    isEnabled: () => state?.enabled === true,
+    // Lock teardown: wipe pending DOM and in-memory state — nothing is
+    // persisted, and any in-flight reload is dropped.
     reset() {
       gen += 1;
       state = null;
       selectedId = null;
       lastMsg = '';
+      pendingEl.hidden = true;
       pendingEl.innerHTML = '';
-      historyEl.innerHTML = '';
       msgEl.textContent = '';
       toggle.textContent = 'Local CLI: Off';
       toggle.setAttribute('aria-checked', 'false');
       errorEl.hidden = true;
+      hooks.onStateChanged?.();
     },
   };
 }

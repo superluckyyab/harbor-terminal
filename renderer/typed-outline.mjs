@@ -10,6 +10,8 @@ const DEFAULT_ECHO_TIMEOUT = 2500;
 const ECHO_BOUND = 16 * 1024;
 const LINE_BOUND = 1024;
 const SEQ_BOUND = 4096; // max buffered bytes inside one escape string
+const APPROVED_MAX = 4096; // agent-sent lines: CLI's 4 KiB UTF-8 bound
+const MAX_PENDING = 32; // bounded echo-proof queue — oldest dropped first
 
 // Incremental terminal display/control stripper shared by echo matching:
 // a CSI/OSC/DCS split across output chunks is assembled in bounded state
@@ -130,6 +132,7 @@ export function createTypedCommandRecorder({
   let line = '';
   let cursor = 0;
   let editing = false;
+  let uncertain = false; // an unrecognized edit makes the line untrustworthy
   let echoCurrent = '';
   let pasteMode = false;
   let pasteBuf = '';
@@ -177,8 +180,15 @@ export function createTypedCommandRecorder({
     else discard(p.marker);
   }
 
-  function armPending(text, marker) {
-    const p = { text, echo: echoCurrent, marker, timer: null };
+  function armPending(text, marker, echo) {
+    while (pendings.length >= MAX_PENDING) {
+      const old = pendings.shift();
+      if (old.timer !== null) {
+        try { clearTimeoutFn(old.timer); } catch { /* injected timer */ }
+      }
+      discard(old.marker);
+    }
+    const p = { text, echo, marker, timer: null };
     pendings.push(p);
     p.timer = setTimeoutFn(() => finishPending(p), timeoutMs);
     // The complete echo commonly arrives before Enter's output chunk; finish
@@ -201,15 +211,14 @@ export function createTypedCommandRecorder({
   }
 
   function insert(text) {
+    if (uncertain) return; // cannot re-arm a suffix while the line is poisoned
     const clean = printableChunk(text);
     if (!clean) return;
     startLine();
     line = line.slice(0, cursor) + clean + line.slice(cursor);
     cursor += clean.length;
     if (line.length > LINE_BOUND) {
-      const overflow = line.length - LINE_BOUND;
-      line = line.slice(overflow);
-      cursor = Math.max(0, cursor - overflow);
+      markUncertain();
     }
   }
 
@@ -229,7 +238,24 @@ export function createTypedCommandRecorder({
     clearLine();
   }
 
+  // An edit we cannot interpret poisons the in-progress line AND the echo
+  // accumulated for it: the next submit drops the whole command rather than
+  // letting a surviving suffix prove against unrelated echo.
+  function markUncertain() {
+    uncertain = true;
+    cancelLine();
+    editing = false;
+    echoCurrent = '';
+  }
+
   function submit() {
+    if (uncertain) {
+      uncertain = false;
+      cancelLine();
+      editing = false;
+      echoCurrent = '';
+      return;
+    }
     const text = line.trim();
     clearLine();
     editing = false;
@@ -243,7 +269,7 @@ export function createTypedCommandRecorder({
       echoCurrent = '';
       return;
     }
-    armPending(text, marker);
+    armPending(text, marker, echoCurrent);
     echoCurrent = '';
   }
 
@@ -266,13 +292,13 @@ export function createTypedCommandRecorder({
         // never flattened into a fake one-line command. Only a printable
         // single-line paste participates in the Outline.
         if (!/[\x00-\x1f\x7f-\x9f]/.test(pasted) && pasted.length <= LINE_BOUND) insert(pasted);
-        else cancelLine();
+        else markUncertain();
         i = end + 5;
         continue;
       }
       if (ch === '\r') { submit(); continue; }
       if (ch === '\n') continue;
-      if (ch === '\x7f') { backspace(); continue; }
+      if (ch === '\x7f' || ch === '\x08') { backspace(); continue; }
       if (ch === '\x01') { if (editing) cursor = 0; continue; } // Ctrl+A
       if (ch === '\x05') { if (editing) cursor = line.length; continue; } // Ctrl+E
       if (ch === '\x15') { // Ctrl+U: kill before cursor
@@ -280,7 +306,13 @@ export function createTypedCommandRecorder({
         continue;
       }
       if (ch === '\x0b') { if (editing) line = line.slice(0, cursor); continue; } // Ctrl+K
-      if (ch === '\x03') { cancelLine(); continue; } // Ctrl+C
+      if (ch === '\x03') { // Ctrl+C: fresh line — editing, echo and uncertainty all reset
+        uncertain = false;
+        cancelLine();
+        editing = false;
+        echoCurrent = '';
+        continue;
+      }
       if (ch === '\x1b') {
         if (s.startsWith('\x1b[200~', i)) { pasteMode = true; pasteBuf = ''; i += 5; continue; }
         const seq = s.slice(i, i + 4);
@@ -289,10 +321,15 @@ export function createTypedCommandRecorder({
         if (seq.startsWith('\x1b[H') || seq.startsWith('\x1b[1~')) { if (editing) cursor = 0; i += seq.startsWith('\x1b[1~') ? 3 : 2; continue; }
         if (seq.startsWith('\x1b[F') || seq.startsWith('\x1b[4~')) { if (editing) cursor = line.length; i += seq.startsWith('\x1b[4~') ? 3 : 2; continue; }
         if (seq.startsWith('\x1b[3~')) { deleteForward(); i += 3; continue; }
+        // SS3 application-cursor keys: ESC O D/C/H/F mirror the CSI forms.
+        if (s.startsWith('\x1bOD')) { if (editing) cursor = Math.max(0, cursor - 1); i += 2; continue; }
+        if (s.startsWith('\x1bOC')) { if (editing) cursor = Math.min(line.length, cursor + 1); i += 2; continue; }
+        if (s.startsWith('\x1bOH')) { if (editing) cursor = 0; i += 2; continue; }
+        if (s.startsWith('\x1bOF')) { if (editing) cursor = line.length; i += 2; continue; }
         // An unrecognized CSI/SS3/ESC sequence is consumed whole — its tail
         // must never be typed into the line — and the in-progress input is
         // canceled as uncertain.
-        cancelLine();
+        markUncertain();
         if (s[i + 1] === '[') {
           let j = i + 2;
           while (j < s.length && s.charCodeAt(j) >= 0x20 && s.charCodeAt(j) <= 0x3f) j += 1;
@@ -323,6 +360,7 @@ export function createTypedCommandRecorder({
   // recorded): drop the in-progress line and pending proofs without
   // publishing — programs on the alt buffer never produce Outline entries.
   function altScreen() {
+    uncertain = false;
     cancelLine();
     editing = false;
     echoCurrent = '';
@@ -338,11 +376,30 @@ export function createTypedCommandRecorder({
     }
   }
 
+  // Agent-sent line: queues echo proof independently of live typing.
+  // Any in-progress editable input is cleared first — the agent command
+  // is a separate send and must never merge with or inherit a typed tail.
+  function approvedCommand(raw) {
+    if (disposed) return;
+    const text = String(raw ?? '').trim();
+    uncertain = false;
+    cancelLine();
+    editing = false;
+    echoCurrent = '';
+    pasteMode = false;
+    pasteBuf = '';
+    if (!text || text.length > APPROVED_MAX || /[\x00-\x1f\x7f-\x9f]/.test(text)) return;
+    let marker = null;
+    try { marker = captureMarker(text); } catch { marker = null; }
+    if (!marker) return;
+    armPending(text, marker, '');
+  }
+
   function dispose() {
     if (disposed) return;
     altScreen();
     disposed = true;
   }
 
-  return { input, output, altScreen, dispose };
+  return { input, output, altScreen, approvedCommand, dispose };
 }

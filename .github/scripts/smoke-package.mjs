@@ -222,12 +222,12 @@ try {
   console.log(`Packaged ${process.platform}/${process.arch}: renderer, New Session, OneKeys Manager, Screen Lock, and local PTY passed.`);
   // agentEnv carries the isolated HOME/USERPROFILE so the Agent CLI's
   // auto-discovery scans only this run's private registry.
-  await smokeWorkbench({ cdp, evaluate, waitFor, capture, agentEnv: env });
+  await smokeWorkbench({ cdp, evaluate, waitFor, capture, profile, agentEnv: env });
   assert.deepEqual(runtimeErrors, []);
   console.log(`Packaged ${process.platform}/${process.arch}: dock resize, font zoom, scheduled Sender, Agent CLI review, Quick Commands and readable compact chrome passed.`);
   if (rz) {
     await smokeTransfers({
-      rz, sz, scratch, cdp, evaluate, waitFor, capture, profile,
+      rz, sz, scratch, cdp, evaluate, waitFor, capture, profile, agentEnv: env,
       inspector: () => log.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/)?.[1],
     });
     assert.deepEqual(runtimeErrors, []);

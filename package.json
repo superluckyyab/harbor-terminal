@@ -1,6 +1,6 @@
 {
   "name": "harbor-terminal",
-  "version": "0.6.0-dev.19",
+  "version": "0.6.0-dev.20",
   "private": true,
   "description": "Independent tabbed local/SSH terminal for macOS and Windows. Not a fork or repackaging of any existing terminal project.",
   "main": "main.cjs",
@@ -54,7 +54,6 @@
       "sftp-drop.cjs",
       "sftp-client.cjs",
       "scp-client.cjs",
-      "local-filer.cjs",
       "session-log.cjs",
       "transport.cjs",
       "telnet.cjs",
@@ -66,7 +65,6 @@
       "onekey-store.cjs",
       "agent-bridge.cjs",
       "agent-control.cjs",
-      "agent-audit.cjs",
       "harbor-agent.cjs",
       "renderer/**",
       "package.json",

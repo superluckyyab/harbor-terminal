@@ -19,7 +19,7 @@ function subscribe(channel, id, callback) {
 // path-accepting function is ever exposed to the renderer.
 const DROP_MAX_FILES = 256; // same bound as transfer-file.cjs
 function hasFiles(event) { return Array.from(event.dataTransfer?.types || []).includes('Files'); }
-function dropTarget(event) { return event.target?.closest?.('[data-file-drop][data-drop-session]'); }
+function dropTarget(event) { return event.target?.closest?.('[data-file-drop="pane"][data-drop-session]'); }
 window.addEventListener('dragover', (e) => {
   if (!hasFiles(e)) return;
   e.preventDefault();
@@ -43,7 +43,8 @@ window.addEventListener('drop', (e) => {
 
 contextBridge.exposeInMainWorld('harbor', {
   isMac: process.platform === 'darwin',
-  createSession: (id, request) => ipcRenderer.invoke('session:create', id, request),
+  createSession: (id, request, agentInspect) => ipcRenderer.invoke('session:create', id, request,
+    agentInspect === true && navigator.userActivation?.isActive === true),
   write: (id, data) => ipcRenderer.invoke('session:write', id, data),
   scheduledWrite: (id, data) => ipcRenderer.invoke('session:scheduled-write', id, data),
   // Local agent bridge: toggle + sanitized state; the connection token
@@ -88,15 +89,6 @@ contextBridge.exposeInMainWorld('harbor', {
   revealOneKeyPassword: (revision, id) => navigator.userActivation.isActive
     ? ipcRenderer.invoke('onekey:reveal', revision, id)
     : Promise.reject(new Error('Password reveal requires a user gesture')),
-  filerChoose: () => ipcRenderer.invoke('filer:choose'),
-  filerNavigate: (action, name) => ipcRenderer.invoke('filer:navigate', action, name),
-  filerMutate: (action, name, newName) => ipcRenderer.invoke('filer:mutate', action, name, newName),
-  sftpConnect: (id, pathHint) => ipcRenderer.invoke('sftp:connect', id, pathHint),
-  sftpDisconnect: () => ipcRenderer.invoke('sftp:disconnect'),
-  sftpNav: (action, name, id) => ipcRenderer.invoke('sftp:nav', action, name, id),
-  sftpUpload: (id) => ipcRenderer.invoke('sftp:upload', id),
-  sftpDownload: (name, id) => ipcRenderer.invoke('sftp:download', name, id),
-  sftpMutate: (action, name, newName, id) => ipcRenderer.invoke('sftp:mutate', action, name, newName, id),
   // Clipboard reads additionally require an active user gesture where the
   // UA API exists — a background script path never reaches the IPC. When
   // no gesture is present we resolve empty so the caller opens its blank
@@ -153,6 +145,9 @@ contextBridge.exposeInMainWorld('harbor', {
   cancelSftpTransfer: (token) => ipcRenderer.invoke('sftp:cancel-transfer', token),
   // Automatic ZMODEM (rz/sz) state events + consent actions. Token- and
   // session-scoped; no path or file API crosses the bridge.
+  // Accepted agent command published to the owning session's Outline
+  // recorder after the wire write was accepted — text only, no paths.
+  onAgentSent: (id, cb) => subscribe('agent:sent', id, cb),
   onAutoZ: (cb) => {
     if (typeof cb !== 'function') throw new Error('callback required');
     const receive = (_event, payload) => cb(payload);

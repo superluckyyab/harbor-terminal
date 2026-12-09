@@ -430,40 +430,13 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
   .status-right .st:nth-child(-n+3) { display: none; }
 }
 
-/* local filer + tunnels */
-.filer-crumbs { padding: 2px 8px; font-size: var(--ui-font-size); border-bottom: 1px solid var(--border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.filer-entry a { cursor: default; color: var(--text); text-decoration: none; }
-.filer-entry a:hover { color: var(--text); }
-.filer-file { color: var(--muted); }
+/* tunnels */
 .tunnel-note { padding: 6px 12px; font-size: 11px; line-height: 1.5; border-bottom: 1px solid var(--border); }
 .tunnel-note code { font-size: 10px; }
 .tunnel-list-box { border-top: 1px solid var(--border); padding: 6px 12px; max-height: 160px; overflow-y: auto; }
 .pane-subhead { font-size: 10px; letter-spacing: 1px; margin-bottom: 4px; }
 .tunnel-label { flex: 1; font-size: 11px; }
 #tunnel-list li { display: flex; gap: 6px; align-items: center; padding: 2px 0; }
-.linklike { background: none; border: none; padding: 0; font: inherit; color: var(--text); cursor: default; text-align: left; }
-.linklike:hover, .linklike:focus-visible { color: var(--text); outline: 1px solid var(--border); }
-.pt-btn.seg.active { color: var(--accent-text); background: var(--accent); border-color: var(--accent); }
-.filer-remote-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; font-size: 11px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
-.filer-remote-actions { display: flex; flex-wrap: wrap; gap: 4px; }
-.filer-entry { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.filer-dl { padding: 0 6px; font-size: var(--ui-font-size); }
-
-.filer-actions { display:flex; gap:4px; padding:3px 8px; border-bottom:1px solid var(--border); flex-wrap:wrap; }
-.filer-form { display:flex; gap:4px; padding:3px 8px; border-bottom:1px solid var(--border); }
-.filer-form input { flex:1; min-width:0; background: var(--input-bg); border:1px solid var(--input-border); color: var(--input-text); font:inherit; padding:1px 5px; }
-.filer-entry { display:flex; gap:8px; align-items:baseline; padding:0 2px; }
-.filer-entry.selected { background: var(--sel-bg); }
-.filer-entry.selected .filer-file { color: var(--sel-text); }
-
-/* Keep Remote Filer controls and file rows inside their pane when the
-   Transfer dock reduces the workbench height. Use one scroll surface. */
-#filer-box:has(#filer-remote-bar:not([hidden])) {
-  flex: 2 1 0; overflow: auto; scrollbar-width: thin;
-  scrollbar-color: var(--border) var(--chrome);
-}
-#filer-box:has(#filer-remote-bar:not([hidden])) > :not([hidden]):not(#filer-body) { flex-shrink: 0; }
-#filer-box:has(#filer-remote-bar:not([hidden])) > #filer-body { flex: 1 0 auto; overflow: visible; }
 
 /* tab accent color indicator (finite palette, theme-aware) */
 .tab-item[data-tabcolor] .tab {
@@ -518,8 +491,8 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 /* compact monospace chrome: menus, dock heads, filters, tabs, status */
 .menubar, .pane-head, .dock-list, .tab-bar, .ctx-row,
 .search-bar, .bottom-head, .dock-tab, .mb-tool, .pt-btn,
-.dock-empty, .filer-remote-bar, .filer-actions, .filer-form,
-#explorer-filter, #session-filter, #filer-filter, #outline-filter {
+.dock-empty,
+#explorer-filter, #session-filter, #outline-filter {
   font-family: Menlo, Consolas, monospace;
   font-size: var(--ui-font-size);
 }
@@ -533,17 +506,15 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 .pt-btn { padding: 0 5px; }
 
 /* thin underline dock filters (no boxed chrome; dialogs keep readable boxes) */
-#explorer-filter, #session-filter, #filer-filter, #outline-filter {
+#explorer-filter, #session-filter, #outline-filter {
   border: none; border-bottom: 1px solid var(--border);
   background: transparent; height: 24px; margin: 0 6px; padding: 0 4px;
   flex-shrink: 0;
 }
 #explorer-filter::placeholder, #session-filter::placeholder,
-#filer-filter::placeholder, #outline-filter::placeholder {
+#outline-filter::placeholder {
   color: var(--muted); opacity: 1;
 }
-.filer-toolbar { display: flex; align-items: center; gap: 2px; padding: 0 6px; flex-wrap: wrap; }
-.filer-toolbar .filter { flex: 1; margin: 0; min-width: 40px; }
 
 /* details/ellipsis disclosure */
 .pt-menu { position: relative; }
@@ -597,7 +568,7 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 }
 @media (max-height: 480px) {
   .workbench .pane-head { height: 20px; flex-basis: 20px; }
-  #explorer-filter, #session-filter, #filer-filter, #outline-filter { height: 20px; }
+  #explorer-filter, #session-filter, #outline-filter { height: 20px; }
   .workbench .dock-list, .workbench .dock-list li { padding-block: 0; }
   .workbench .dock-body { padding: 0 6px; }
   #dock-left .dock-tabs { height: 22px; flex-basis: 22px; }
@@ -697,6 +668,16 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 .connect-error {
   padding: 4px 10px; color: var(--danger); font-size: var(--ui-font-size);
   border-top: 1px solid var(--ns-border);
+}
+.connect-dlg .modal-actions:has(.agent-inspect-option:not([hidden])) {
+  flex-wrap: wrap; flex: 0 0 auto; min-height: 42px; padding-bottom: 8px;
+  align-items: center; }
+.agent-inspect-option { display: flex; align-items: center; gap: 6px;
+  margin-inline-end: auto; font-size: var(--ui-font-size); min-width: 0; }
+.agent-inspect-option input { accent-color: var(--accent); flex: none; }
+.agent-inspect-option:has(input:disabled) { color: var(--muted); }
+@media (max-width: 560px) {
+  .connect-dlg .agent-inspect-option { flex: 1 0 100%; }
 }
 .connect-dlg .modal-actions, .accdlg .modal-actions {
   flex: 0 0 42px; display: flex; justify-content: flex-end; align-items: flex-start;
@@ -1141,12 +1122,12 @@ body.dock-dragging:has(.grip-bottom.dragging, .grip-left-split.dragging) { curso
 /* ---------- Agent review dock ---------- */
 .agent-body { padding: 8px 10px; overflow-y: auto; overflow-x: hidden;
   display: flex; flex-direction: column; gap: 8px; font-size: var(--ui-font-size); }
-.agent-body .agent-setup { justify-content: flex-start; }
+.agent-body .agent-setup { flex-direction: column; align-items: flex-start; justify-content: flex-start; }
 .agent-body > .quiet { overflow-wrap: anywhere; }
 #agent-toggle[aria-checked="true"] { border-color: var(--accent); color: var(--accent); }
 .agent-list { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
 .agent-subhead { color: var(--muted); font-size: 10px; letter-spacing: .5px; text-transform: uppercase; }
-.agent-prop, .agent-hist { border: 1px solid var(--border); padding: 6px; display: flex; flex-direction: column; gap: 5px; }
+.agent-prop { border: 1px solid var(--border); padding: 6px; display: flex; flex-direction: column; gap: 5px; }
 .agent-meta { color: var(--muted); overflow-wrap: anywhere; }
 .agent-cmd { margin: 0; padding: 4px 6px; background: var(--bg); border: 1px solid var(--border);
   font: var(--ui-font-size)/1.4 ui-monospace, Menlo, monospace; white-space: pre-wrap;
@@ -1157,4 +1138,5 @@ body.dock-dragging:has(.grip-bottom.dragging, .grip-left-split.dragging) { curso
 .agent-msg:empty { display: none; }
 .agent-msg.bad { color: var(--err, #e88); }
 .outline-target { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.outline-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .outline-nojump { opacity: .55; }

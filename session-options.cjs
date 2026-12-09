@@ -272,9 +272,8 @@ function resolveSsh(options, platform = process.platform) {
     args.push('-J', `${remote.jump.user ? `${remote.jump.user}@` : ''}${jHostPart}:${remote.jump.port}`);
   }
   args.push('--', host);
-  // Normalized remote info for the remote filer IPC; only present on
-  // validated ssh/sftp descriptors so the filer can never pick its own
-  // host. `jump` lets the SFTP subsystem follow the same ProxyJump. The
+  // Normalized remote info for file transfers on validated ssh/sftp
+  // sessions. `jump` lets the SFTP subsystem follow the same ProxyJump. The
   // identity path (when supplied) rides along so shared argv — SFTP
   // subsystem, SCP — carries the same `-i` for this SSH tab.
   return {
@@ -304,7 +303,7 @@ function resolveSftp(options, platform = process.platform) {
     args: ['-P', String(port), '--', target],
     label: `sftp ${target}`,
     hint: 'SFTP shell: use ls, cd, get, put, etc. (interactive sftp client).',
-    // The remote filer spawns the sftp *subsystem* through `ssh -s`, so its
+    // A drop opens the sftp *subsystem* through `ssh -s`, so its
     // normalized remote info always carries the ssh executable, not sftp.
     remote: { host, user, port, executable: resolveOpenSshExecutable('ssh', platform) },
   };
