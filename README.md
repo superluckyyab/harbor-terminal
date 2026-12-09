@@ -303,7 +303,8 @@ warnings (right-click → Open, or `xattr -dr com.apple.quarantine`).
 
 1. **preflight** (Ubuntu): validates the package version and rejects a
    preview tag whose `v<version>` does not match the checked-out version. A
-   stable release also requires the `main` ref and a numeric `x.y.z` version.
+   manual release requires `main` and a version with a prerelease suffix
+   unless a stable release with a numeric `x.y.z` version is requested.
 2. **package** (Windows x64, macOS ARM64): runs `npm ci`, tests, bundling,
    and `electron-builder --publish never`; extracts each ZIP and checks that
    the packaged app opens New Session, OneKeys, and Screen Lock, runs a
@@ -311,19 +312,20 @@ warnings (right-click → Open, or `xattr -dr com.apple.quarantine`).
    before uploading the ZIP.
 3. **release** (Ubuntu): downloads both ZIPs, verifies their integrity, and
    generates `SHA256SUMS.txt`. A tag build publishes its draft prerelease. A
-   manual stable release refuses an existing tag and creates a Release with
-   both ZIPs and the manifest. Neither mode clobbers existing releases or
+   manual release refuses an existing tag and includes both ZIPs and the
+   manifest. Neither mode clobbers existing releases or
    assets.
 
-`publish_release` defaults to `true`. Use `publish_release=false` to validate
-both platforms on a development branch and upload Actions artifacts without
-creating a tag or GitHub Release.
+The manual workflow defaults to `publish_release=true` and
+`stable_release=false`: it publishes a GitHub **Pre-release**, not **Latest**.
+Use `publish_release=false` to validate both platforms and upload Actions
+artifacts without creating a tag or GitHub Release.
 
-To publish a preview, commit the prerelease version in `package.json` and
-`package-lock.json`, then push its tag (for example, `git tag v0.6.0-dev.6`
-and `git push origin v0.6.0-dev.6`). The workflow stages each platform ZIP
-in a draft Release, so previews do not use Actions artifact storage. Only
-a successful two-platform build publishes the prerelease.
+For a new preview, commit a new prerelease version in `package.json` and
+`package-lock.json`. Run the workflow on `main` with the defaults, or push
+a matching `v<version>` tag for an `x.y.z-dev.N` version. Tag builds stage
+each ZIP in a draft Release instead of using Actions artifact storage.
+Both platforms must pass before the prerelease is published.
 
 If Actions artifact storage is unavailable, create a draft prerelease named
 `v<version>` that targets the exact commit on the development branch. Dispatch
@@ -331,8 +333,9 @@ with `publish_release=false` and `upload_preview=true`. Each platform attaches
 its ZIP only after smoke testing. The workflow neither overwrites assets nor
 publishes the draft; verify both ZIPs before publishing the prerelease.
 
-To ship a release: bump `version` in `package.json` (and lockfile) to a new
-numeric `x.y.z`, push to `main`, then dispatch the workflow. If a release
+To ship a stable release: bump `version` in `package.json` (and lockfile) to
+a new numeric `x.y.z`, push to `main`, then dispatch with
+`publish_release=true` and `stable_release=true`. If a release
 is left in draft state (e.g. runner cancellation between upload and
 publish), finish or discard it manually — the workflow never deletes or
 overwrites existing releases. No PATs or extra secrets are needed; only

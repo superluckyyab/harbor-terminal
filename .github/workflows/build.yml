@@ -7,9 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: Publish the verified ZIPs to GitHub Releases
+        description: Publish the verified ZIPs to GitHub Releases (off for validation only)
         type: boolean
         default: true
+      stable_release:
+        description: Publish as a stable release instead of a prerelease
+        type: boolean
+        default: false
       upload_preview:
         description: Upload verified ZIPs to an existing draft prerelease for this commit
         type: boolean
@@ -40,6 +44,7 @@ jobs:
         id: version
         env:
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          STABLE_RELEASE: ${{ inputs.stable_release }}
           UPLOAD_PREVIEW: ${{ inputs.upload_preview }}
         run: |
           set -euo pipefail
@@ -61,13 +66,22 @@ jobs:
               exit 1
             fi
           fi
+          if [ "$STABLE_RELEASE" = true ] && [ "$PUBLISH_RELEASE" != true ]; then
+            echo 'stable_release=true requires publish_release=true.' >&2
+            exit 1
+          fi
           if [ "$PUBLISH_RELEASE" = true ]; then
             if [ "$GITHUB_REF" != "refs/heads/main" ]; then
               echo "Refusing release from ref $GITHUB_REF (expected refs/heads/main)." >&2
               exit 1
             fi
-            if ! grep -Eq '^([0-9]+\.){2}[0-9]+$' <<< "$VERSION"; then
-              echo "Invalid version for release: $VERSION" >&2
+            if [ "$STABLE_RELEASE" = true ]; then
+              if [[ "$VERSION" = *-* ]]; then
+                echo "Stable releases require a numeric x.y.z version (found $VERSION)." >&2
+                exit 1
+              fi
+            elif [[ "$VERSION" != *-* ]]; then
+              echo "Prereleases require a version suffix such as -dev.1 (found $VERSION)." >&2
               exit 1
             fi
           fi
@@ -274,6 +288,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.preflight.outputs.version }}
+          STABLE_RELEASE: ${{ inputs.stable_release }}
         run: |
           set -euo pipefail
           tag="v$VERSION"
@@ -282,13 +297,18 @@ jobs:
             echo "Tag $tag already exists; bump package version to publish a new release." >&2
             exit 1
           fi
+          release_flags=(--prerelease --latest=false)
+          if [ "$STABLE_RELEASE" = true ]; then
+            release_flags=()
+          fi
           gh release create "$tag" \
             "Harbor-Terminal-$VERSION-windows-x64.zip" \
             "Harbor-Terminal-$VERSION-macos-arm64.zip" \
             SHA256SUMS.txt \
             --target "$GITHUB_SHA" \
             --title "Harbor Terminal $VERSION" \
-            --generate-notes
+            --generate-notes \
+            "${release_flags[@]}"
       - name: Publish tagged prerelease
         if: github.event_name == 'push'
         working-directory: staging
@@ -312,4 +332,4 @@ jobs:
             exit 1
           fi
           gh release upload "$tag" SHA256SUMS.txt
-          gh release edit "$tag" --verify-tag --draft=false --latest=false
+          gh release edit "$tag" --verify-tag --draft=false --prerelease --latest=false
