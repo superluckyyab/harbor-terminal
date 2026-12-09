@@ -6,6 +6,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { smokeTransfers } from './smoke-transfers.mjs';
 import { smokeWorkbench } from './smoke-workbench.mjs';
+import { CDP_REPLY_TIMEOUT, waitForPackagedWorkbench } from './smoke-startup.mjs';
 
 if (process.argv.length !== 3 || !process.argv[2]) {
   throw new Error('Usage: node smoke-package.mjs <path-to-packaged-executable>');
@@ -62,10 +63,13 @@ let nextCall = 0;
 
 function cdp(method, params = {}) {
   const id = ++nextCall;
+  // Built at invocation so the rejection carries the true calling stack.
+  const timeoutError = new Error(`No CDP reply: ${method}`);
+  timeoutError.code = CDP_REPLY_TIMEOUT;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pending.delete(id);
-      reject(new Error(`No CDP reply: ${method}`));
+      reject(timeoutError);
     }, 5000);
     pending.set(id, (message) => {
       clearTimeout(timer);
@@ -76,8 +80,8 @@ function cdp(method, params = {}) {
   });
 }
 
-async function evaluate(expression) {
-  const reply = await cdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+async function evaluate(expression, { awaitPromise = true } = {}) {
+  const reply = await cdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise });
   if (reply.exceptionDetails) {
     throw new Error(reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text);
   }
@@ -141,12 +145,16 @@ try {
     if (ws.readyState === WebSocket.CLOSED) throw new Error('CDP connection closed');
     return ws.readyState === WebSocket.OPEN;
   }, 5000);
+  console.log('CDP connected to packaged workbench');
   await cdp('Runtime.enable');
   await cdp('Page.enable');
-  await waitFor('interactive packaged workbench', () => evaluate(`
-    Boolean(document.querySelector('.menu-label') &&
-      document.querySelector('#bottom-area .pane.active .xterm-rows')?.textContent.trim())
-  `));
+  await waitForPackagedWorkbench({
+    evaluate,
+    waitFor,
+    platform: process.platform,
+    onProbeTimeout: () => console.log(
+      `Startup probe hit a CDP reply timeout on ${process.platform}; still waiting for the interactive workbench`),
+  });
   await capture('workbench');
   // Visual evidence of the rendered dialogs — only when a capture dir is
   // set, so the smoke does not wiggle UI needlessly otherwise.

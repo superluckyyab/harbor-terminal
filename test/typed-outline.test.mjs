@@ -219,3 +219,49 @@ test('overlong OSC ending BEL never swallows the echo', () => {
   assert.deepEqual(h.commands, [['echo __osc__', 1]]);
   assert.deepEqual(h.discarded, []);
 });
+
+// Captured zsh narrow-prompt echo (macOS CI): the wrapped repaint arrives
+// as ` SP CR ESC[K <glyph> CR <glyph>` inside the real echo.
+const ZSH_WRAP_ECHO = 'e\becho __ou \r\x1b[Kt\rtline_one__\x1b[?2004l\r\r\n__outline_one__\r\n';
+
+test('zsh narrow-prompt redraw echo proves the command at every split', () => {
+  for (let i = 0; i <= ZSH_WRAP_ECHO.length; i += 1) {
+    const h = harness();
+    h.rec.input('echo __outline_one__\r');
+    h.rec.output(ZSH_WRAP_ECHO.slice(0, i));
+    h.rec.output(ZSH_WRAP_ECHO.slice(i));
+    assert.deepEqual(h.commands, [['echo __outline_one__', 1]], `split at ${i}`);
+    assert.deepEqual(h.discarded, []);
+  }
+});
+
+test('zsh redraw prefix before Enter and remainder after still proves', () => {
+  const cut = ZSH_WRAP_ECHO.indexOf('\x1b[K') + 2; // inside the repaint sequence
+  const h = harness();
+  h.rec.input('echo __outline_one__'); // editing, not yet submitted
+  h.rec.output(ZSH_WRAP_ECHO.slice(0, cut)); // echo prefix while still editing
+  h.rec.input('\r');
+  assert.deepEqual(h.commands, [], 'no proof before the remainder arrives');
+  h.rec.output(ZSH_WRAP_ECHO.slice(cut));
+  assert.deepEqual(h.commands, [['echo __outline_one__', 1]]);
+  assert.deepEqual(h.discarded, []);
+});
+
+test('redraw pattern with mismatched repeated glyph is not collapsed', () => {
+  const h = harness();
+  h.rec.input('echo __outline_one__\r');
+  // Same shape but the second glyph differs — not the repaint, no collapse.
+  h.rec.output(ZSH_WRAP_ECHO.replace('t\rtline', 't\rXline'));
+  assert.deepEqual(h.commands, []);
+  h.fireAll();
+  assert.deepEqual(h.discarded, [1]);
+});
+
+test('redraw-shaped output never fabricates proof for no-echo input', () => {
+  const h = harness();
+  h.rec.input('hunter2\r');
+  h.rec.output(ZSH_WRAP_ECHO);
+  assert.deepEqual(h.commands, []);
+  h.fireAll();
+  assert.deepEqual(h.discarded, [1]);
+});

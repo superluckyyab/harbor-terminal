@@ -79,6 +79,29 @@ export function stripEchoText(value) {
   return createEchoStripper().push(value);
 }
 
+// Narrow-prompt redraw normalization. Some shells (zsh with a tight
+// prompt) repaint a wrapped character as ` SP CR ESC[K <glyph> CR <glyph>`
+// inside the real echo; the proof needs the single printable glyph, not
+// the repaint artifacts. This is a private streaming pre-pass for the
+// echo matcher — not a general ANSI emulator: complete matches collapse
+// to the glyph, and a raw tail that may still grow into the pattern is
+// carried to the next chunk (never re-fed already-normalized text).
+const WRAP_RE = / \r\x1b\[K([^\x00-\x1f\x7f-\x9f])\r\1/gu;
+const WRAP_PREFIX = ' \r\x1b[K';
+const WRAP_PARTIAL_SCAN = 10; // UTF-16 units: 5 prefix + astral glyph + CR + astral glyph
+
+function isWrapPartial(suffix) {
+  if (!suffix) return false;
+  if (suffix.length < WRAP_PREFIX.length) return WRAP_PREFIX.startsWith(suffix);
+  if (!suffix.startsWith(WRAP_PREFIX)) return false;
+  const rest = suffix.slice(WRAP_PREFIX.length);
+  if (!rest) return true;
+  const glyph = String.fromCodePoint(rest.codePointAt(0));
+  if (/[\x00-\x1f\x7f-\x9f]/.test(glyph)) return false;
+  const expected = `${glyph}\r${glyph}`;
+  return expected.startsWith(rest) && rest.length < expected.length;
+}
+
 function printableChunk(text) {
   return String(text).replace(/[\x00-\x1f\x7f-\x9f]/g, '');
 }
@@ -111,10 +134,34 @@ export function createTypedCommandRecorder({
   let pasteMode = false;
   let pasteBuf = '';
   const stripper = createEchoStripper();
+  let wrapTail = '';
   const pendings = []; // [{ text, echo, marker, timer }]
   let disposed = false;
 
   const capEcho = (s) => s.length > ECHO_BOUND ? s.slice(-ECHO_BOUND) : s;
+
+  function normalizeWrapEcho(chunk) {
+    const combined = wrapTail + String(chunk ?? '');
+    wrapTail = '';
+    let lastEnd = 0;
+    WRAP_RE.lastIndex = 0;
+    for (let m = WRAP_RE.exec(combined); m !== null; m = WRAP_RE.exec(combined)) {
+      lastEnd = m.index + m[0].length;
+    }
+    // Only the final few units after the last complete match can still be
+    // the start of the pattern — scan that window for a carried suffix.
+    const region = combined.slice(lastEnd);
+    const scanFrom = Math.max(0, region.length - WRAP_PARTIAL_SCAN);
+    let carryLen = 0;
+    for (let i = scanFrom; i < region.length; i += 1) {
+      if (region[i] !== ' ') continue;
+      if (isWrapPartial(region.slice(i))) { carryLen = region.length - i; break; }
+    }
+    const carryStart = combined.length - carryLen;
+    const emitted = combined.slice(0, carryStart).replace(WRAP_RE, '$1');
+    wrapTail = combined.slice(carryStart);
+    return emitted;
+  }
 
   function finishPending(p) {
     const i = pendings.indexOf(p);
@@ -263,7 +310,7 @@ export function createTypedCommandRecorder({
 
   function output(data) {
     if (disposed) return;
-    const clean = stripper.push(data); // incremental: split escapes still stripped
+    const clean = stripper.push(normalizeWrapEcho(data)); // incremental: split escapes still stripped
     if (!clean) return;
     if (editing) echoCurrent = capEcho(echoCurrent + clean);
     for (const p of [...pendings]) {
@@ -281,6 +328,8 @@ export function createTypedCommandRecorder({
     echoCurrent = '';
     pasteMode = false;
     pasteBuf = '';
+    wrapTail = '';
+    stripper.reset();
     for (const p of pendings.splice(0)) {
       if (p.timer !== null) {
         try { clearTimeoutFn(p.timer); } catch { /* injected timer */ }
