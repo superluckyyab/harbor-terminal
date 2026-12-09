@@ -237,7 +237,7 @@ ipcMain.handle('session:create', async (event, id, request, agentInspect) => {
         || (process.platform === 'win32' ? '\\\\.\\pipe\\openssh-ssh-agent' : undefined),
       verifyHost: (peer, key, sig) => verifySshHost(
         sshHostsDir(), peer, key,
-        (fingerprint) => confirmSshHost(event, id, peer, fingerprint, sig),
+        (fingerprint, kind, previous) => confirmSshHost(event, id, peer, fingerprint, sig, kind, previous),
         () => sshAccess() && !sig.aborted),
       ask: (challenge, sig) => askSsh(event, id, challenge, sig),
       oneKeyAnswers: typeof request.oneKeyId === 'string'
@@ -621,19 +621,24 @@ ipcMain.handle('ssh:reply', (event, id, token, answers) => {
 
 // First-contact host-key confirmation: native modal scoped to the same
 // live session/frame/epoch; a lock or replaced session never pins.
-async function confirmSshHost(event, id, peer, fingerprint, signal) {
+async function confirmSshHost(event, id, peer, fingerprint, signal, kind = 'new', previous = null) {
   const live = () => isOwnFrame(event) && sessions.get(id) !== undefined && !signal.aborted;
   if (!live()) return false;
   const win = BrowserWindow.fromWebContents(event.sender);
   const endpointText = `${peer.user ? `${peer.user}@` : ''}${peer.host.includes(':') ? `[${peer.host}]` : peer.host}:${peer.port}`;
+  const changed = kind === 'changed';
   const res = await dialog.showMessageBox(win, {
     type: 'warning',
-    buttons: ['Cancel', 'Trust and Connect'],
+    buttons: ['Cancel', changed ? 'Trust New Key' : 'Trust and Connect'],
     defaultId: 0,
     cancelId: 0,
-    title: 'SSH Host Key',
-    message: `Verify the SSH host key for ${endpointText}`,
-    detail: `Compare this fingerprint with your server administrator before trusting it.\n\n${fingerprint}`,
+    title: changed ? 'SSH Host Key Changed' : 'SSH Host Key',
+    message: changed
+      ? `WARNING: the SSH host key for ${endpointText} CHANGED`
+      : `Verify the SSH host key for ${endpointText}`,
+    detail: changed
+      ? `The key differs from the one pinned for this server. This is expected after reinstalling or replacing the server, but it can also mean someone is intercepting the connection.\n\nNew fingerprint:\n${fingerprint}\n\nPreviously pinned:\n${previous || '(unreadable record)'}\n\nContinue only if you expected this change.`
+      : `Compare this fingerprint with your server administrator before trusting it.\n\n${fingerprint}`,
     noLink: true,
     signal,
   });
