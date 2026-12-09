@@ -319,7 +319,9 @@ warnings (right-click → Open, or `xattr -dr com.apple.quarantine`).
 The manual workflow defaults to `publish_release=true` and
 `stable_release=false`: it publishes a GitHub **Pre-release**, not **Latest**.
 Use `publish_release=false` to validate both platforms and upload Actions
-artifacts without creating a tag or GitHub Release.
+artifacts without creating a tag or GitHub Release. Also set
+`upload_artifacts=false` to run the same checks without retaining ZIPs in
+Actions storage.
 
 For a new preview, commit a new prerelease version in `package.json` and
 `package-lock.json`. Run the workflow on `main` with the defaults, or push

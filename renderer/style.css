@@ -581,6 +581,13 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
   flex-basis: clamp(var(--dock-bottom-min), var(--dock-bottom-px, 28.8vh),
     max(var(--dock-bottom-min), min(55%, calc(100% - var(--workbench-reserve)))));
   min-height: var(--dock-bottom-min); position: relative; }
+/* Very short viewports (e.g. 640x360 with the macOS title bar): shrink the
+   bottom dock floor and reserve so each sidebar section keeps usable list
+   height. The visible ZMODEM bar keeps the full 112/180 standard. */
+@media (max-height: 390px) {
+  .workbench-stack:not(:has(#zmodem-auto:not([hidden]))) {
+    --dock-bottom-min: 80px; --workbench-reserve: 133px; }
+}
 
 /* centered empty dock states */
 .dock-empty { display: flex; align-items: safe center; justify-content: safe center; text-align: center; white-space: nowrap; }

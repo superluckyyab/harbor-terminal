@@ -8,13 +8,15 @@ export const DOCK_TAB_KEY = 'harbor.dock-tabs.v1';
 export const DEFAULT_FONT_SIZE = 15;
 
 // A stored dock-size payload: object only, integer pixels, per-edge bounds.
+// Bottom accepts >=80 so a short-viewport adjustment survives; at full
+// height dockBounds still clamps drags/resizes to the 112px runtime floor.
 export function cleanDockSizes(raw) {
   const out = {};
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return out;
   for (const name of ['left', 'lower', 'bottom']) {
     const v = raw[name];
     if (typeof v !== 'number' || !Number.isInteger(v) || v > 1920) continue;
-    if (v >= (name === 'lower' ? 1 : name === 'bottom' ? 90 : 96)) out[name] = v;
+    if (v >= (name === 'lower' ? 1 : name === 'bottom' ? 80 : 96)) out[name] = v;
   }
   return out;
 }
@@ -30,15 +32,17 @@ export function cleanDockTabs(raw) {
 }
 
 // [min, max] rendered bounds for a dock edge at the current window size.
-export function dockBounds(name, { width, height, compact, modem, sideHeight }) {
+export function dockBounds(name, { width, height, compact, modem, sideHeight, short }) {
   if (name === 'lower') {
     const available = Math.max(0, Math.floor(sideHeight) - 5);
     const min = Math.min(76, Math.floor(available / 2));
     return [min, Math.min(1920, available - min)];
   }
   if (name === 'bottom') {
-    return [112, Math.max(112, Math.min(1920, Math.floor(height * 0.55),
-      Math.floor(height - (modem ? 180 : 124))))];
+    const min = short && !modem ? 80 : 112;
+    const reserve = modem ? 180 : short ? 133 : 124;
+    return [min, Math.max(min, Math.min(1920, Math.floor(height * 0.55),
+      Math.floor(height - reserve)))];
   }
   const min = compact ? 96 : 110;
   return [min, Math.max(min, Math.min(1920, Math.floor(width / 2 - 112)))];
@@ -87,12 +91,13 @@ export function installDockResizers({ $, blocked }) {
     try { localStorage.setItem(DOCK_SIZE_KEY, JSON.stringify(stored)); } catch { /* private mode */ }
   };
   const compact = () => matchMedia('(max-width: 700px)').matches;
+  const short = () => matchMedia('(max-height: 390px)').matches;
   const modemVisible = () => !$('zmodem-auto')?.hidden;
   const bounds = (name) => dockBounds(name, {
     width: $('workbench').getBoundingClientRect().width,
     height: stack.getBoundingClientRect().height,
     sideHeight: docks.left.dock.getBoundingClientRect().height,
-    compact: compact(), modem: modemVisible(),
+    compact: compact(), modem: modemVisible(), short: short(),
   });
   const currentPx = (name) => {
     const r = docks[name].dock.getBoundingClientRect();

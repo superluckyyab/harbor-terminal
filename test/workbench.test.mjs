@@ -39,8 +39,11 @@ test('cleanDockSizes: object only, integer px, per-edge bounds, unknown dropped'
   assert.deepEqual(cleanDockSizes(null), {});
   assert.deepEqual(cleanDockSizes('x'), {});
   assert.deepEqual(cleanDockSizes({ left: 200, lower: 120, right: 96, bottom: 90, evil: 500 }), { left: 200, lower: 120, bottom: 90 });
-  assert.deepEqual(cleanDockSizes({ left: 95.5, right: 95, bottom: 89, other: 1 }), {});
+  assert.deepEqual(cleanDockSizes({ left: 95.5, right: 95, bottom: 79, other: 1 }), {});
   assert.deepEqual(cleanDockSizes({ left: 2000 }), {});
+  // Short-viewport floor: 80 is a legitimate stored bottom size.
+  assert.deepEqual(cleanDockSizes({ bottom: 80 }), { bottom: 80 });
+  assert.deepEqual(cleanDockSizes({ bottom: 79 }), {});
 });
 
 test('cleanDockTabs: pair allowlist with safe defaults', () => {
@@ -60,6 +63,10 @@ test('dockBounds: side/bottom clamps vs compact + modal bars', () => {
   assert.deepEqual(dockBounds('bottom', { width: 1024, height: 566, compact: false, modem: false }), [112, 311]);
   // At 300px, the 180px ZMODEM reserve limits the dock to 120px (below the 165px percentage cap).
   assert.deepEqual(dockBounds('bottom', { width: 640, height: 300, compact: true, modem: true }), [112, 120]);
+  // Short viewport (<=390px stack): bottom floor drops to 80 and the reserve
+  // to 133 unless the ZMODEM bar is visible (then 112/180 stand).
+  assert.deepEqual(dockBounds('bottom', { width: 640, height: 227, compact: true, modem: false, short: true }), [80, 94]);
+  assert.deepEqual(dockBounds('bottom', { width: 640, height: 227, compact: true, modem: true, short: true }), [112, 112]);
 });
 
 test('normalizeFontSize: clamp, integers, empty/bad → fallback (never 6)', () => {

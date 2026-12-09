@@ -14,6 +14,10 @@ on:
         description: Publish as a stable release instead of a prerelease
         type: boolean
         default: false
+      upload_artifacts:
+        description: Keep ZIPs in Actions storage on validation-only runs
+        type: boolean
+        default: true
       upload_preview:
         description: Upload verified ZIPs to an existing draft prerelease for this commit
         type: boolean
@@ -208,7 +212,7 @@ jobs:
           "$hash  $(Split-Path -Leaf $archive)"
       # actions/upload-artifact v7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: needs.preflight.outputs.upload_preview != 'true'
+        if: needs.preflight.outputs.upload_preview != 'true' && (inputs.publish_release || inputs.upload_artifacts)
         with:
           name: harbor-terminal-${{ matrix.platform }}
           path: dist/Harbor-Terminal-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.zip
