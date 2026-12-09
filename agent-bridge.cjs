@@ -16,7 +16,9 @@ const crypto = require('node:crypto');
 const MAX_CLIENTS = 16;
 const MAX_REQUEST = 16 * 1024;
 const MAX_REPLY = 32 * 1024;
+const MAX_RUN_REPLY = 256 * 1024; // matches the standalone client
 const DEADLINE_MS = 3000; // absolute per-connection deadline, not idle
+const RUN_DEADLINE_MS = 34_000; // includes response delivery beyond the 30 s SSH budget
 
 const utf8Fatal = () => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -79,7 +81,8 @@ async function publishDiscovery(dir, connectionFile) {
   return regFile;
 }
 
-// Start the bridge. `onRequest(validatedReq)` returns the reply object.
+// Start the bridge. `onRequest(validatedReq, disconnectSignal)` returns
+// the reply object or a promise for it (async ops such as `run`).
 // Resolves { endpoint, connectionFile, dir, stop, stopSync } after the
 // connection descriptor has been published (exclusive create, mode 0600).
 async function startAgentBridge({ onRequest, tmpDir = os.tmpdir(), discoveryDir = null }) {
@@ -99,19 +102,25 @@ async function startAgentBridge({ onRequest, tmpDir = os.tmpdir(), discoveryDir 
     const chunks = [];
     let size = 0;
     let done = false;
-    const deadline = setTimeout(() => { try { sock.destroy(); } catch { /* noop */ } }, DEADLINE_MS);
+    let dispatched = false;
+    let maxReply = MAX_REPLY;
+    const disconnect = new AbortController();
+    const expire = () => sock.destroy();
+    let deadline = setTimeout(expire, DEADLINE_MS);
     deadline.unref?.();
     const finish = (reply) => {
-      if (done) return;
+      if (done || sock.destroyed) return;
       done = true; // decided — a second frame can never dispatch afterwards
-      let out = JSON.stringify(reply);
-      if (Buffer.byteLength(out) > MAX_REPLY) out = JSON.stringify({ ok: false, error: 'reply too large' });
+      let out;
+      try { out = JSON.stringify(reply); } catch { /* generic internal error below */ }
+      if (typeof out !== 'string') out = JSON.stringify({ ok: false, error: 'internal error' });
+      if (Buffer.byteLength(out) + 1 > maxReply) out = JSON.stringify({ ok: false, error: 'reply too large' });
       try {
         sock.write(`${out}\n`, () => { try { sock.end(); } catch { /* noop */ } });
       } catch { try { sock.destroy(); } catch { /* noop */ } }
     };
     sock.on('data', (chunk) => {
-      if (done) return;
+      if (done || dispatched) return;
       size += chunk.length;
       // Byte bound applies even when the newline rides an oversize chunk.
       if (size > MAX_REQUEST) { finish({ ok: false, error: 'request too large' }); return; }
@@ -137,16 +146,24 @@ async function startAgentBridge({ onRequest, tmpDir = os.tmpdir(), discoveryDir 
         finish({ ok: false, error: 'unauthorized' });
         return;
       }
-      let reply;
-      try {
-        reply = onRequest(req);
-      } catch (err) {
-        reply = { ok: false, error: String(err && err.message ? err.message : err).slice(0, 160) };
+      dispatched = true;
+      chunks.length = 0;
+      // Only an authenticated `run` earns the longer deadline — the reply
+      // carries bounded remote output, so its frame may be much wider.
+      if (req.op === 'run') {
+        maxReply = MAX_RUN_REPLY;
+        clearTimeout(deadline);
+        deadline = setTimeout(expire, RUN_DEADLINE_MS);
+        deadline.unref?.();
       }
-      finish(reply && typeof reply === 'object' ? reply : { ok: false, error: 'internal error' });
+      Promise.resolve().then(() => {
+        if (!sock.destroyed) return onRequest(req, disconnect.signal);
+      }).then((reply) => {
+        finish(reply && typeof reply === 'object' ? reply : { ok: false, error: 'internal error' });
+      }, () => finish({ ok: false, error: 'agent request failed' }));
     });
     sock.on('error', () => {});
-    sock.on('close', () => { clients.delete(sock); clearTimeout(deadline); });
+    sock.on('close', () => { clients.delete(sock); clearTimeout(deadline); disconnect.abort(); });
   });
   server.on('error', () => {});
 

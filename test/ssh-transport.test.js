@@ -13,7 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { PassThrough } = require('node:stream');
 const { Server } = require('ssh2');
-const { createSshTransport, asChildChannel } = require('../ssh-transport.cjs');
+const { createSshTransport, asChildChannel, runSshCommand } = require('../ssh-transport.cjs');
 const { resolveSsh } = require('../session-options.cjs');
 
 const HOST_KEY = crypto.generateKeyPairSync('rsa', {
@@ -24,7 +24,7 @@ const HOST_KEY = crypto.generateKeyPairSync('rsa', {
 
 // One isolated server per test; records auth methods, shell bytes, and
 // window changes for assertions.
-function startServer(t, { password = 'testpass', onShell } = {}) {
+function startServer(t, { password = 'testpass', onShell, onExec } = {}) {
   const seen = { methods: [], windowChange: null, pty: null, echoed: [] };
   const conns = new Set();
   const server = new Server({ hostKeys: [HOST_KEY] }, (client) => {
@@ -49,6 +49,7 @@ function startServer(t, { password = 'testpass', onShell } = {}) {
         });
         session.on('sftp', (a) => a()); // real ssh2 SFTP server subsystem
         session.on('exec', (a, _r, info) => {
+          if (onExec) { onExec(a, _r, info); return; }
           const ch = a();
           ch.stderr.write(`exec:${info.command}\n`);
           ch.exit(0); ch.close();
@@ -330,4 +331,91 @@ test('rejected host key never calls the credential getter', async (t) => {
   assert.equal(okCalls, 0);
   assert.equal(calls.ask.length, 0);
   tr.kill();
+});
+
+test('runSshCommand: bounded per-stream capture, exit status, timeout and open slots', { timeout: 10000 }, async (t) => {
+  const big = Buffer.alloc(16 * 1024 + 3, 'x');
+  const errLead = Buffer.from([0x68, 0xc3]); // 'h' + first byte of 'é'
+  const errTail = Buffer.from([0xa9, 0x21]); // 'é' tail + '!'
+  const seenExec = [];
+  let finishOpening; // accept the pending 'pending-open' exec on demand
+  let pendingClosed; // resolves when the stale channel's close reaches the fixture
+  let waitingClosed; // resolves when the timed-out channel's close arrives
+  const { port, seen } = await startServer(t, {
+    onExec: (accept, _reject, info) => {
+      seenExec.push(info.command);
+      if (info.command === 'pending-open') {
+        finishOpening = () => {
+          const ch = accept();
+          pendingClosed = new Promise((resolve) => ch.once('close', resolve));
+          ch.resume(); // 'close' only emits once the incoming EOF is consumed
+        };
+        return;
+      }
+      const ch = accept();
+      if (info.command === 'large') {
+        ch.write(big);
+        ch.stderr.write(errLead);
+        setImmediate(() => {
+          ch.stderr.write(errTail);
+          ch.exit(7);
+          ch.end();
+        });
+        return;
+      }
+      if (info.command === 'waiting') {
+        ch.write('partial\n'); // never exits — timeout must destroy only this channel
+        waitingClosed = new Promise((resolve) => ch.once('close', resolve));
+        ch.resume(); // consume the client EOF so 'close' can fire on destroy
+        return;
+      }
+      if (info.command === 'signal') {
+        ch.exit('TERM');
+        ch.end();
+        return;
+      }
+      ch.write('ok\n');
+      ch.exit(0);
+      ch.end();
+    },
+  });
+  const { calls, deps } = depsFor(t);
+  const tr = createSshTransport({ host: '127.0.0.1', user: 'u', port }, deps);
+  await tr.start();
+  t.after(() => tr.kill());
+  const ac = new AbortController();
+  const large = await runSshCommand(tr, 'large', { signal: ac.signal, timeoutMs: 5000 });
+  assert.equal(large.status, 'completed');
+  assert.equal(large.exitCode, 7);
+  assert.equal(large.truncated, true);
+  assert.equal(large.stdout.length, 16 * 1024);
+  assert.equal(large.stdout, 'x'.repeat(16 * 1024));
+  assert.equal(large.stderr, 'hé!'); // UTF-8 split across stream writes intact
+  const signaled = await runSshCommand(tr, 'signal', { signal: ac.signal, timeoutMs: 5000 });
+  assert.equal(signaled.status, 'completed');
+  assert.equal(signaled.exitCode, null);
+  assert.equal(signaled.signal, 'SIGTERM');
+  const timedOut = await runSshCommand(tr, 'waiting', { signal: ac.signal, timeoutMs: 500 });
+  assert.equal(timedOut.status, 'timed-out');
+  assert.equal(timedOut.exitCode, null);
+  await waitingClosed; // close confirmation has latency; never assume it
+  // The close reply releasing the exec slot lands on the next client tick.
+  await new Promise((r) => setTimeout(r, 50));
+  // A still-opening exec request cannot be canceled mid-open: the slot must
+  // stay held until the stale channel fails or closes, so later runs never
+  // queue opens onto the same request.
+  const timedOpen = await runSshCommand(tr, 'pending-open', { signal: ac.signal, timeoutMs: 750 });
+  assert.equal(timedOpen.status, 'timed-out');
+  await assert.rejects(
+    tr.openExec('must-not-dispatch', { signal: ac.signal }), /not closed/);
+  finishOpening(); // late accept — stale channel is closed, not dispatched
+  await pendingClosed;
+  await new Promise((r) => setTimeout(r, 50));
+  const probe = await runSshCommand(tr, 'probe', { signal: ac.signal, timeoutMs: 5000 });
+  assert.equal(probe.status, 'completed');
+  assert.equal(probe.exitCode, 0);
+  assert.equal(probe.stdout, 'ok\n');
+  assert.equal(seenExec.includes('must-not-dispatch'), false, 'no queued dispatch');
+  assert.equal(calls.ask.length, 1, 'exec channels reuse the one authentication');
+  assert.deepEqual(seen.methods, ['none', 'password']);
 });

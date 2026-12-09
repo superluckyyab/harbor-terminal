@@ -1,6 +1,6 @@
 ---
 name: harbor-terminal
-description: Find open Harbor Terminal sessions, inspect user-authorized SSH connections, execute commands directly on authorized terminals, and propose commands for review on other sessions.
+description: Find open Harbor Terminal sessions, inspect user-authorized SSH connections, run SSH commands that return stdout/stderr/exit status on authorized connections, execute commands directly on authorized terminals, and propose commands for review on other sessions.
 ---
 
 # Harbor Terminal
@@ -19,7 +19,7 @@ If no bridge is available, ask the user to enable Local CLI and confirm that the
 
 ## Authorize and inspect an SSH connection
 
-When opening a built-in SSH connection, the user can select **Allow Local CLI to control this terminal** in Harbor's New Session dialog before choosing **Connect**. This one connection-scoped grant covers connection/upload status and direct terminal command execution. After matching the exact terminal with `list`, use `inspect` if that session reports `canInspect: true`:
+When opening a built-in SSH connection, the user can select **Allow Local CLI to control this terminal and receive command output** in Harbor's New Session dialog before choosing **Connect**. This one connection-scoped grant covers connection/upload status, direct terminal command execution, and separate SSH commands that return their output (`canRun: true`). After matching the exact terminal with `list`, use `inspect` if that session reports `canInspect: true`:
 
 ```text
 node "<skill directory>/harbor-agent.cjs" inspect SESSION_ID
@@ -27,7 +27,7 @@ node "<skill directory>/harbor-agent.cjs" inspect SESSION_ID
 
 The JSON fields are `ok`, `sessionId`, `connection` (`connecting` or `connected`), and `upload`. `upload` is `null` when there is no active terminal drag-and-drop upload, or an object with `phase` (`waiting` or `running`), `bytes`, and `totalBytes` (`null` if unknown). Use these fields to monitor a workflow without prompting the user on each check. A missing upload does not tell you whether a previous upload succeeded. This operation does not start a transfer, send terminal input, or read screen contents, command output, credentials, or file paths.
 
-The grant belongs to that connection only. Closing or reconnecting the session, locking Harbor, or turning off Local CLI revokes both inspection and execution. It does not carry over to duplicates or restored sessions. If denied, do not retry on a different terminal or try to bypass the grant; ask the user to reconnect with terminal control authorized.
+The grant belongs to that connection only. Closing or reconnecting the session, locking Harbor, or turning off Local CLI revokes inspection, execution, and command output. It does not carry over to duplicates or restored sessions. If denied, do not retry on a different terminal or try to bypass the grant; ask the user to reconnect with terminal control authorized.
 
 ## Execute commands on an authorized SSH terminal
 
@@ -43,7 +43,15 @@ Pass the intended line as one literal argument, or use `--stdin` with that line 
 
 The immediate JSON result contains `status`. `sent` means Harbor accepted the write to the selected terminal, not that the remote command ran successfully. `not-sent` means the transport rejected the write; `delivery-unknown` means its outcome is uncertain. Do not automatically repeat an uncertain command.
 
-The CLI cannot read terminal output or keyboard input. The user can watch the terminal directly; ask the user to share relevant output if it is needed before another command.
+## Get real command output (run / MCP)
+
+`exec` is delivery-only. For actual output prefer MCP `list_sessions` + `run_ssh_command` (`mcp` subcommand of this script), or the fallback:
+
+```text
+node "<skill directory>/harbor-agent.cjs" run SESSION_ID --command "pwd"
+```
+
+Only `canRun: true` sessions accept `run`. Prefer matching the exact `title`/`kind`/`endpoint` via MCP `list_sessions` when MCP is configured; never pick another terminal automatically. It uses a fresh non-interactive shell on a separate exec channel — not the interactive terminal's cwd or environment — and returns `{ ok, sessionId, status, stdout, stderr, exitCode, signal, truncated }`. `status` is `completed`, `timed-out`, or `incomplete`; a nonzero `exitCode` is a normal result. `timeoutMs` (100–30000, default 30000) is an MCP-only argument; the `run` CLI always uses the 30 s default. Use `cd /path && command` when a working directory is needed. Never auto-retry an unknown outcome — a timed-out command may still be running remotely. Interactive terminal output and scrollback are never read; `run` output may be retained by the MCP client, so keep secrets out of commands and output.
 
 ## Propose one command for review on other sessions
 

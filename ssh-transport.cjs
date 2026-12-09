@@ -125,6 +125,7 @@ function createSshTransport(remote, { term, home, localUser, agent, verifyHost, 
   let exited = false;
   let cols = 80, rows = 24;
   let mainClient = null;
+  let agentExecActive = false; // one open-request slot for result-bearing exec
 
   function closeOnError(err) {
     if (closed) return;
@@ -417,16 +418,131 @@ function createSshTransport(remote, { term, home, localUser, agent, verifyHost, 
         mainClient.subsys('sftp', done);
       }, { signal: sig, dispose: (ch) => ch.destroy() });
     },
-    openExec(command) {
+    openExec(command, { signal: requestSignal } = {}) {
       if (!mainClient || !stream || stream.destroyed || closed) {
         return Promise.reject(new Error('SSH session not connected'));
       }
-      const sig = AbortSignal.any([signal, AbortSignal.timeout(OPEN_MS)]);
+      if (requestSignal && agentExecActive) {
+        return Promise.reject(new Error('Previous SSH exec channel is not closed'));
+      }
+      const sig = AbortSignal.any([signal, requestSignal ?? AbortSignal.timeout(OPEN_MS)]);
       return guarded((done) => {
-        mainClient.exec(command, done);
-      }, { signal: sig, dispose: (ch) => ch.destroy() });
+        if (!requestSignal) { mainClient.exec(command, done); return; }
+        // ssh2 cannot cancel an exec request awaiting the peer's reply.
+        // Keep this slot until it fails or the channel actually closes.
+        agentExecActive = true;
+        const release = () => { agentExecActive = false; };
+        try {
+          mainClient.exec(command, (err, channel) => {
+            if (err) release();
+            else channel.once('close', release);
+            done(err, channel);
+          });
+        } catch (err) {
+          release();
+          throw err;
+        }
+      }, { signal: sig, dispose: (ch) => {
+        if (requestSignal) {
+          ch.resume();
+          ch.stderr?.resume();
+        }
+        ch.destroy();
+      } });
     },
   };
 }
 
-module.exports = { createSshTransport, asChildChannel, endpoint };
+const AGENT_OUTPUT_BYTES = 16 * 1024; // per stream, before UTF-8 decoding
+const ignoreExecError = () => {};
+
+// Run one non-interactive command on a separate ssh2 exec channel of an
+// already-authorized live connection and capture its result. Output is
+// collected per stream (no stdout/stderr join) into fixed buffers — excess
+// bytes are drained for the exit status and marked `truncated`. The result
+// resolves only once the channel close delivered the exit code/signal AND
+// the stderr stream ended; a close without either is 'incomplete'. Stdin
+// is unsupported so EOF is sent immediately. On abort/timeout only this
+// exec channel is destroyed — SSH gives no guarantee the remote child
+// process was killed, and its outcome may be unknown.
+async function runSshCommand(transport, command, { signal, timeoutMs }) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const runSignal = AbortSignal.any([signal, timeout]);
+  const result = (status, fields = {}) => ({
+    status, stdout: '', stderr: '', exitCode: null, signal: null, truncated: false, ...fields,
+  });
+  let channel;
+  try {
+    channel = await transport.openExec(command, { signal: runSignal });
+  } catch (err) {
+    signal.throwIfAborted();
+    if (timeout.aborted) return result('timed-out');
+    throw err;
+  }
+  return new Promise((resolve, reject) => {
+    const stdout = Buffer.alloc(AGENT_OUTPUT_BYTES);
+    const stderr = Buffer.alloc(AGENT_OUTPUT_BYTES);
+    let outBytes = 0, errBytes = 0, truncated = false;
+    let closed = false, stderrEnded = !channel.stderr || channel.stderr.readableEnded;
+    let exitCode = null, exitSignal = null, settled = false;
+    const collect = (buffer, offset, chunk) => {
+      const count = Math.min(chunk.length, buffer.length - offset);
+      if (count < chunk.length) truncated = true;
+      if (count) chunk.copy(buffer, offset, 0, count);
+      return offset + count;
+    };
+    const onOut = (chunk) => { outBytes = collect(stdout, outBytes, chunk); };
+    const onErr = (chunk) => { errBytes = collect(stderr, errBytes, chunk); };
+    const finish = (status, err) => {
+      if (settled) return;
+      settled = true;
+      runSignal.removeEventListener('abort', onAbort);
+      channel.off('data', onOut);
+      channel.off('close', onClose);
+      channel.stderr?.off('data', onErr);
+      channel.stderr?.off('end', onStderrEnd);
+      channel.off('error', onError);
+      channel.stderr?.off('error', onError);
+      // Swap to no-op guards: a late channel error must not crash the app
+      // while ssh2 finishes closing this channel.
+      channel.on('error', ignoreExecError);
+      channel.stderr?.on('error', ignoreExecError);
+      if (!closed) {
+        channel.resume();
+        channel.stderr?.resume();
+        try { channel.destroy(); } catch { /* already gone */ }
+      }
+      if (err) { reject(err); return; }
+      resolve(result(status, {
+        stdout: stdout.toString('utf8', 0, outBytes), stderr: stderr.toString('utf8', 0, errBytes),
+        exitCode, signal: exitSignal, truncated,
+      }));
+    };
+    const finishIfDrained = () => {
+      if (closed && stderrEnded) finish(exitCode !== null || exitSignal !== null ? 'completed' : 'incomplete');
+    };
+    function onClose(code, sig) {
+      closed = true;
+      exitCode = Number.isSafeInteger(code) && code >= 0 ? code : null;
+      exitSignal = typeof sig === 'string' && /^SIG[A-Z0-9]{1,24}$/.test(sig) ? sig : null;
+      finishIfDrained();
+    }
+    function onStderrEnd() { stderrEnded = true; finishIfDrained(); }
+    const onError = (err) => finish(null, err);
+    const onAbort = () => {
+      if (signal.aborted) finish(null, signal.reason);
+      else finish('timed-out');
+    };
+    channel.once('error', onError);
+    channel.stderr?.once('error', onError);
+    channel.once('close', onClose);
+    channel.stderr?.once('end', onStderrEnd);
+    channel.on('data', onOut);
+    channel.stderr?.on('data', onErr);
+    runSignal.addEventListener('abort', onAbort, { once: true });
+    if (runSignal.aborted) { onAbort(); return; }
+    try { channel.end(); } catch (err) { onError(err); }
+  });
+}
+
+module.exports = { createSshTransport, asChildChannel, endpoint, runSshCommand };

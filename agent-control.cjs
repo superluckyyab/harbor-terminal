@@ -10,6 +10,8 @@
 const crypto = require('node:crypto');
 
 const PROPOSE_MAX_BYTES = 4096;          // exact command, UTF-8
+const RUN_LIMIT = 4;                     // concurrent SSH command channels
+const RUN_MAX_MS = 30_000;               // per-run ceiling incl. collection
 const PENDING_MAX = 24;
 const EXPIRY_MS = 10 * 60 * 1000;
 const FINISHED_MAX = 64;
@@ -60,6 +62,7 @@ function createAgentControl({
   entries,           // () -> iterable of [id, entry]
   locked = () => false,
   writeLine,         // (entry, `${command}\r`, sessionId) -> true | false | throws
+  runCommand,        // (entry, command, { signal, timeoutMs }) -> captured SSH result
   canInspect = () => false, // main-owned grant: exact live builtin-SSH entry
   getUpload = () => null,   // main-owned live upload display snapshot
   now = () => Date.now(),
@@ -69,6 +72,7 @@ function createAgentControl({
   const pending = new Map();   // id -> proposal {…, entry, status, timer}
   const finished = [];         // bounded ring of terminal statuses
   const synced = new Map();    // sessionId -> {title, ready} from renderer
+  const running = new Map();   // sessionId -> AbortController for its run
   let syncSig = '[]';
 
   const iso = () => new Date(now()).toISOString();
@@ -117,6 +121,7 @@ function createAgentControl({
       canPropose,
       canInspect: granted,
       canExec: granted && canPropose,
+      canRun: granted && canPropose && typeof runCommand === 'function',
     };
   };
 
@@ -145,10 +150,16 @@ function createAgentControl({
 
   return {
     // ---- external request surface (bridge dispatch target) ----
-    handle(req) {
+    handle(req, signal) {
       if (!req || typeof req !== 'object') return { ok: false, error: 'bad request' };
       if (req.op === 'list') return { ok: true, sessions: this.list() };
       if (req.op === 'exec') return this.exec(req.sessionId, req.command);
+      if (req.op === 'run') {
+        if (Object.keys(req).some((k) => !['v', 'token', 'op', 'sessionId', 'command', 'timeoutMs'].includes(k))) {
+          return { ok: false, error: 'unsupported operation' };
+        }
+        return this.run(req.sessionId, req.command, req.timeoutMs, signal);
+      }
       if (req.op === 'propose') return this.propose(req.sessionId, req.command);
       if (req.op === 'status') return this.status(req.id);
       if (req.op === 'inspect') {
@@ -191,6 +202,46 @@ function createAgentControl({
         status = 'delivery-unknown';
       }
       return { ok: true, sessionId, status };
+    },
+
+    // Captured SSH command result on a separate exec channel of the exact
+    // authorized entry — one printable line, no stdin, bounded streams,
+    // at most RUN_LIMIT concurrent channels total. Authorization is
+    // re-verified after the async wait: a revoked/closed/replaced session
+    // never returns remote output.
+    async run(sessionId, command, timeoutMs = RUN_MAX_MS, clientSignal) {
+      if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(sessionId)) {
+        return { ok: false, error: 'invalid session id' };
+      }
+      if (!validCommand(command)) {
+        return { ok: false, error: 'command must be one printable line (≤4 KiB UTF-8)' };
+      }
+      if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > RUN_MAX_MS) {
+        return { ok: false, error: 'timeoutMs must be an integer from 100 to 30000' };
+      }
+      const entry = getEntry(sessionId);
+      if (!entry || !rowFor(sessionId, entry).canRun) {
+        return { ok: false, error: 'session cannot run SSH commands with output' };
+      }
+      if (running.has(sessionId) || running.size >= RUN_LIMIT) {
+        return { ok: false, error: 'another SSH command is running; wait for its result' };
+      }
+      const controller = new AbortController();
+      const signal = clientSignal ? AbortSignal.any([clientSignal, controller.signal]) : controller.signal;
+      const stillAuthorized = () => !signal.aborted && getEntry(sessionId) === entry && inspectable(entry);
+      const revoked = { ok: false, error: 'SSH command access was revoked or canceled; remote outcome may be unknown' };
+      if (!stillAuthorized()) return revoked;
+      running.set(sessionId, controller);
+      try {
+        const result = await runCommand(entry, command, { signal, timeoutMs });
+        return stillAuthorized() ? { ok: true, sessionId, ...result } : revoked;
+      } catch {
+        return stillAuthorized()
+          ? { ok: false, error: 'SSH exec returned no result; the remote command outcome may be unknown' }
+          : revoked;
+      } finally {
+        running.delete(sessionId);
+      }
     },
 
     propose(sessionId, command) {
@@ -304,14 +355,17 @@ function createAgentControl({
     },
 
     dropSession(sessionId) {
+      running.get(sessionId)?.abort(); // cancel its exec channel, if any
       for (const [pid, p] of [...pending]) {
         if (p.session.id === sessionId) finish(p, 'target-closed');
       }
     },
 
-    // Bridge revoked (disable/lock/destroy/quit): pending die and the
-    // in-memory finished statuses go with them — nothing is persisted.
+    // Bridge revoked (disable/lock/destroy/quit): pending die, in-flight
+    // runs are canceled, and the in-memory finished statuses go with them
+    // — nothing is persisted.
     clearPending() {
+      for (const controller of running.values()) controller.abort();
       for (const [pid, p] of [...pending]) finish(p, 'expired');
       finished.length = 0;
     },
@@ -321,6 +375,7 @@ function createAgentControl({
     },
 
     destroy() {
+      for (const controller of running.values()) controller.abort();
       for (const p of pending.values()) clearTimeout(p.timer);
       pending.clear();
     },

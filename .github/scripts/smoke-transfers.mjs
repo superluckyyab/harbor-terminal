@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { withMcpClient } from './smoke-mcp.cjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { withSmokeViewport } from './smoke-viewport.mjs';
 import { promisify } from 'node:util';
@@ -266,6 +267,32 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     assert.equal(await evaluate(`!document.querySelector('dialog[open]') && ${byId('agent-pending')}.hidden`),
       true, 'inspection and direct execution must not prompt or queue a proposal');
 
+    // MCP stdio server from the exported script: real protocol exchange,
+    // run returns the exec channel's own captured output.
+    await withMcpClient(exportedCli, [], { env: agentEnv }, async (call) => {
+      const listed = await call('tools/list', {});
+      assert.ok(listed.result.tools.some((tool) => tool.name === 'run_ssh_command'),
+        'tools/list advertises run_ssh_command');
+      const sessionsCall = await call('tools/call', { name: 'list_sessions', arguments: {} });
+      const listedSessions = JSON.parse(sessionsCall.result.content[0].text);
+      assert.equal(listedSessions.sessions.find((s) => s.id === id)?.canRun, true);
+      const ran = await call('tools/call', {
+        name: 'run_ssh_command',
+        arguments: { sessionId: id, command: 'agent-result-probe' },
+      });
+      assert.equal(ran.result.isError, false);
+      const expected = { ok: true, sessionId: id, status: 'completed',
+        stdout: 'fixture stdout\n', stderr: 'fixture stderr\n',
+        exitCode: 7, signal: null, truncated: false };
+      assert.deepEqual(ran.result.structuredContent, expected);
+      assert.deepEqual(JSON.parse(ran.result.content[0].text), expected);
+      assert.equal(fixture.authentications, 1, 'run reuses the authenticated connection');
+      assert.equal(await evaluate(
+        `document.querySelector(${JSON.stringify(pane)})?.textContent.includes('fixture stdout')`),
+        false, 'exec channel output never reaches the interactive pane');
+      assert.deepEqual(await agentCli('run', id, '--command', 'agent-result-probe'), expected);
+    });
+
     // A page-created file/DropEvent must never trigger an upload.
     await evaluate(`(() => {
       const d = new DataTransfer();
@@ -339,6 +366,17 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await waitFor('Local CLI restarted', cliEnabled(true));
     assert.equal((await sessionFromCli(id)).canInspect, false, 'restarting the bridge must not restore the SSH grant');
     assert.equal((await sessionFromCli(id)).canExec, false);
+    assert.equal((await sessionFromCli(id)).canRun, false);
+    await withMcpClient(exportedCli, [], { env: agentEnv }, async (call) => {
+      const denied = await call('tools/call', {
+        name: 'run_ssh_command',
+        arguments: { sessionId: id, command: 'agent-result-probe' },
+      });
+      assert.equal(denied.result.isError, true);
+      assert.equal(denied.result.structuredContent.ok, false);
+      assert.equal(denied.result.structuredContent.stdout, undefined,
+        'a denied run never carries remote output');
+    });
     await assert.rejects(agentCli('inspect', id), (err) => {
       assert.equal(err.code, 1);
       assert.deepEqual(JSON.parse(err.stdout), { ok: false, error: 'session is not authorized for inspection' });

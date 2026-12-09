@@ -14,7 +14,7 @@ const modemLib = require('./modem.cjs');
 const { createScreenLock } = require('./screen-lock.cjs');
 const { createOneKeyStore } = require('./onekey-store.cjs');
 const { makeSearchUrl } = require('./online-search.cjs');
-const { createSshTransport, asChildChannel } = require('./ssh-transport.cjs');
+const { createSshTransport, asChildChannel, runSshCommand } = require('./ssh-transport.cjs');
 const { verifySshHost } = require('./ssh-hosts.cjs');
 const tf = require('./transfer-file.cjs');
 const { createSshZmodem } = require('./ssh-zmodem.cjs');
@@ -1823,13 +1823,15 @@ ipcMain.handle('modem:cancel', (event, id) => {
   return true;
 });
 
-// ---- local agent CLI bridge + scoped control (default off) ----
+// ---- local agent CLI/MCP bridge + scoped control (default off) ----
 // A same-machine Harness hands proposals to Harbor over a private IPC socket;
 // a trusted in-app Approve releases those lines. A built-in SSH entry with the
 // exact creation-time grant also accepts direct exec writes without review.
-// The bridge token never leaves this process — renderers get sanitized
-// state only. Disabled, locked, destroyed window, or quit all stop the
-// bridge and clear pending proposals with no auto-restore.
+// The token lives in this process and the private connection descriptor
+// only — never in the renderer. `run` results come from a separate exec
+// channel, never the interactive PTY output. Disabled, locked, destroyed
+// window, or quit all stop the bridge and clear pending proposals/runs
+// with no auto-restore.
 
 let _agentCtl = null;
 function agentCtl() {
@@ -1859,6 +1861,9 @@ function agentCtl() {
         if (ok === true) agentNotifySent(entry, sessionId, text);
         return ok;
       },
+      // `run` uses a separate authenticated exec channel on the same live
+      // connection — its output never appears in the interactive PTY.
+      runCommand: (entry, command, options) => runSshCommand(entry.pty, command, options),
       onChanged: agentNotifyChanged,
     });
   }
@@ -1955,13 +1960,13 @@ function agentSnapshot() {
 // Every external request must arrive on the exact registered bridge, for
 // the live owned window, while unlocked — a stale attempt or torn-down
 // bridge can never reach the handler.
-function agentBridgeRequest(ticket, req) {
+function agentBridgeRequest(ticket, req, signal) {
   if (!agentBridge || agentBridgeTicket !== ticket
     || !mainWindow || mainWindow.isDestroyed()
     || (screenLock && screenLock.state().locked)) {
     return { ok: false, error: 'bridge revoked' };
   }
-  return agentCtl().handle(req);
+  return agentCtl().handle(req, signal);
 }
 
 async function agentEnable() {
@@ -1973,7 +1978,7 @@ async function agentEnable() {
     try {
       bridge = await startAgentBridge({
         discoveryDir: defaultAgentDiscoveryDir(),
-        onRequest: (req) => agentBridgeRequest(ticket, req),
+        onRequest: (req, signal) => agentBridgeRequest(ticket, req, signal),
       });
     } catch (err) {
       if (agentEnabling && agentEnabling.ticket === ticket) {

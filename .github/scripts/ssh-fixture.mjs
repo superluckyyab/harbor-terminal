@@ -115,6 +115,14 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
       const session = accept();
       session.on('pty', (a) => a());
       session.on('window-change', (a) => a?.());
+      session.on('exec', (a, reject, { command }) => {
+        if (command !== 'agent-result-probe') { reject(); return; }
+        const channel = a();
+        channel.write('fixture stdout\n');
+        channel.stderr.write('fixture stderr\n');
+        channel.exit(7);
+        channel.end();
+      });
       session.on('shell', (a) => {
         const shell = a();
         let input = '';

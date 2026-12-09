@@ -15,6 +15,7 @@ const { promisify } = require('node:util');
 const { createAgentControl, validCommand } = require('../agent-control.cjs');
 const { startAgentBridge } = require('../agent-bridge.cjs');
 const { readConnectionFile } = require('../harbor-agent.cjs');
+const { withMcpClient } = require('../.github/scripts/smoke-mcp.cjs');
 const { appendAudit, readAudit } = require('../agent-audit.cjs');
 
 const execFileP = promisify(execFile);
@@ -36,7 +37,7 @@ const liveEntry = (over = {}) => ({
 
 // Wired control with fakes; exposes the writes for assertions.
 function harness({ entries = {}, writes = [], locked = false, expiryMs,
-    canInspect = () => false, getUpload = () => null } = {}) {
+    canInspect = () => false, getUpload = () => null, runCommand } = {}) {
   const map = new Map(Object.entries(entries));
   const ctl = createAgentControl({
     getEntry: (id) => map.get(id),
@@ -44,6 +45,7 @@ function harness({ entries = {}, writes = [], locked = false, expiryMs,
     entries: () => [...map.entries()],
     locked: () => locked,
     writeLine: (entry, text) => { writes.push([entry, text]); return true; },
+    runCommand,
     expiryMs,
     now: () => 1700000000000,
   });
@@ -79,7 +81,7 @@ test('list: only primitive safe fields, no request/credential paths', () => {
   const rows = ctl.list();
   assert.equal(rows.length, 6);
   for (const r of rows) {
-    assert.deepEqual(Object.keys(r).sort(), ['canExec', 'canInspect', 'canPropose', 'endpoint', 'id', 'kind', 'title']);
+    assert.deepEqual(Object.keys(r).sort(), ['canExec', 'canInspect', 'canPropose', 'canRun', 'endpoint', 'id', 'kind', 'title']);
   }
   const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
   assert.equal(byId[sid(1)].canPropose, true);
@@ -810,5 +812,140 @@ test('exec: lock and bridge epoch revoke execution; failures report delivery sta
   assert.equal(ctl.exec(sid(1), 'pwd').status, 'not-sent');
   mode = () => { throw new Error('closed'); };
   assert.equal(ctl.exec(sid(1), 'pwd').status, 'delivery-unknown');
+  ctl.destroy();
+});
+
+test('run: authorized builtin SSH returns captured output; ineligible targets denied', async () => {
+  const entry = sshEntry();
+  const observed = [];
+  const result = { status: 'completed', stdout: 'out\n', stderr: 'err\n', exitCode: 7, signal: null, truncated: false };
+  const { ctl, map, writes } = harness({
+    entries: { [sid(7)]: entry },
+    canInspect: (e) => e === entry,
+    runCommand: (e, cmd, { timeoutMs }) => { observed.push([e, cmd, timeoutMs]); return Promise.resolve(result); },
+  });
+  ready(ctl, [sid(7)]);
+  assert.equal(ctl.list()[0].canRun, true);
+  const reply = await ctl.handle({ op: 'run', sessionId: sid(7), command: '  pwd  ', timeoutMs: 1234 });
+  assert.deepEqual(reply, { ok: true, sessionId: sid(7), ...result });
+  assert.deepEqual(observed, [[entry, '  pwd  ', 1234]]);
+  assert.equal(writes.length, 0, 'run never writes to the interactive terminal');
+  assert.equal(ctl.pendingList().length, 0, 'run creates no proposal');
+  for (const req of [
+    { op: 'run', sessionId: sid(7), command: 'a\nb' },            // multiline
+    { op: 'run', sessionId: sid(7), command: 'pwd', timeoutMs: 99 },// below 100ms
+    { op: 'run', sessionId: sid(7), command: 'pwd', extra: 1 },     // unsupported key
+    { op: 'run', sessionId: 'nope!', command: 'pwd' },              // bad id
+  ]) {
+    assert.equal((await ctl.handle(req)).ok, false, JSON.stringify(req));
+  }
+  assert.equal(observed.length, 1, 'denied requests never reach the channel');
+  map.set(sid(2), liveEntry()); // ungranted local session
+  ready(ctl, [sid(2)]);
+  assert.equal((await ctl.handle({ op: 'run', sessionId: sid(2), command: 'pwd' })).ok, false);
+  map.set(sid(7), sshEntry());  // same id, different entry object
+  assert.equal((await ctl.run(sid(7), 'pwd', 5000)).ok, false,
+    'a same-id replacement never inherits the run grant');
+  ctl.destroy();
+});
+
+test('run: duplicate denied, revocation mid-flight never leaks output, client disconnect aborts', async (t) => {
+  const entry = sshEntry();
+  const seen = []; // in-flight { resolve, signal } per runCommand call
+  const result = { status: 'completed', stdout: 'PRIVATE-OUT\n', stderr: '', exitCode: 0, signal: null, truncated: false };
+  const { ctl, map } = harness({
+    entries: { [sid(8)]: entry },
+    canInspect: (e) => e === entry,
+    runCommand: (_e, _cmd, { signal }) => new Promise((resolve) => seen.push({ resolve, signal })),
+  });
+  ready(ctl, [sid(8)]);
+  const until = async (fn, ms = 3000) => {
+    const end = Date.now() + ms;
+    while (!fn()) { assert.ok(Date.now() < end, 'timed out'); await new Promise((r) => setTimeout(r, 10)); }
+  };
+  const first = ctl.run(sid(8), 'pwd', 5000);
+  assert.equal((await ctl.run(sid(8), 'id', 5000)).ok, false, 'one command per session at a time');
+  ctl.clearPending();
+  assert.equal(seen[0].signal.aborted, true, 'revocation cancels the exec channel');
+  seen[0].resolve(result);
+  const refused = await first;
+  assert.equal(refused.ok, false);
+  assert.equal(refused.stdout, undefined, 'revoked run never returns remote output');
+  map.set(sid(8), sshEntry());
+  assert.equal((await ctl.run(sid(8), 'pwd', 5000)).ok, false);
+  map.set(sid(8), entry); // restore the granted entry for the socket leg
+  const dir = await mkTmp();
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const bridge = await startAgentBridge({
+    tmpDir: dir,
+    onRequest: (req, signal) => ctl.handle(req, signal),
+  });
+  t.after(() => bridge.stop().catch(() => {}));
+  const { token, endpoint } = await readConnectionFile(bridge.connectionFile);
+  const sock = net.createConnection(endpoint);
+  t.after(() => sock.destroy());
+  let reply = null;
+  sock.on('data', (d) => { reply = d; });
+  await new Promise((res, rej) => { sock.once('connect', res); sock.once('error', rej); });
+  sock.write(`${JSON.stringify({ v: 1, token, op: 'run', sessionId: sid(8), command: 'sleep 9' })}\n`);
+  await until(() => seen.length === 2);
+  sock.destroy();
+  await until(() => seen[1].signal.aborted === true);
+  assert.equal(seen.length, 2, 'exactly one dispatch per connection');
+  seen[1].resolve(result); // settle the held run; its output goes nowhere
+  assert.equal(reply, null, 'no reply after client disconnect');
+  await new Promise((r) => setImmediate(r)); // let the aborted run release the slot
+  const dropped = ctl.run(sid(8), 'drop me', 5000);
+  await until(() => seen.length === 3);
+  ctl.dropSession(sid(8));
+  assert.equal(seen[2].signal.aborted, true, 'dropping the session aborts the run');
+  seen[2].resolve(result);
+  assert.equal((await dropped).ok, false);
+  ctl.destroy();
+});
+
+test('mcp: stdio marshal, five tools, run returns structured output, denials carry none', async (t) => {
+  const entry = sshEntry();
+  const denied = sshEntry(); // ungranted builtin SSH — never authorized
+  const result = { status: 'completed', stdout: 'yes\n', stderr: 'warning\n',
+    exitCode: 7, signal: null, truncated: false };
+  const { ctl } = harness({
+    entries: { [sid(9)]: entry, [sid(10)]: denied },
+    canInspect: (e) => e === entry,
+    runCommand: () => Promise.resolve(result),
+  });
+  ready(ctl, [sid(9), sid(10)]);
+  const dir = await mkTmp();
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const bridge = await startAgentBridge({
+    tmpDir: dir,
+    onRequest: (req, signal) => ctl.handle(req, signal),
+  });
+  t.after(() => bridge.stop().catch(() => {}));
+  await withMcpClient(CLI, ['--connection', bridge.connectionFile], {}, async (call) => {
+    const listed = await call('tools/list', {});
+    assert.deepEqual(listed.result.tools.map((tool) => tool.name),
+      ['list_sessions', 'inspect_session', 'run_ssh_command', 'propose_command', 'proposal_status']);
+    const ran = await call('tools/call', {
+      name: 'run_ssh_command',
+      arguments: { sessionId: sid(9), command: 'probe', timeoutMs: 5000 },
+    });
+    assert.equal(ran.result.isError, false);
+    const expected = { ok: true, sessionId: sid(9), ...result };
+    assert.deepEqual(ran.result.structuredContent, expected);
+    assert.deepEqual(JSON.parse(ran.result.content[0].text), expected);
+    const malformed = await call('tools/call', {
+      name: 'run_ssh_command',
+      arguments: { sessionId: sid(9), command: 'probe', bogus: 1 },
+    });
+    assert.equal(malformed.error.code, -32602, 'extra keys stay a protocol error');
+    const refused = await call('tools/call', {
+      name: 'run_ssh_command',
+      arguments: { sessionId: sid(10), command: 'probe' },
+    });
+    assert.equal(refused.result.isError, true);
+    assert.equal(refused.result.structuredContent.stdout, undefined,
+      'a denied run never carries remote output');
+  });
   ctl.destroy();
 });

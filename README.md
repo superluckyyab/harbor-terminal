@@ -43,13 +43,16 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   job per window from a compact dialog that pins the exact target and
   payload (1–100 rounds, second-resolution waits, 24h cap) — cancelable
   with the same Cancel, never persisted
-- Agent dock (left sidebar, lower group): optional local CLI bridge for a
-  same-machine agent (e.g. DeepSeek Harness). A built-in SSH connection can
-  be authorized once at Connect for unattended status queries and direct
-  terminal command execution; other terminals can still use per-command
-  proposals reviewed in Harbor. No separate Agent send history or audit file
-  is written: echoed commands can appear in that terminal's Outline.
-  Off by default, never shares terminal output with the CLI; see
+- Agent dock (left sidebar, lower group): optional local MCP/CLI bridge
+  for a same-machine agent (e.g. DeepSeek Harness). A built-in SSH
+  connection can be authorized once at Connect for unattended status
+  queries, direct terminal input, and — via MCP or CLI `run` — separate
+  SSH commands that return stdout, stderr and exit status without sharing
+  its interactive terminal output; other terminals can still use
+  per-command proposals reviewed in Harbor. No separate Agent send
+  history or audit file is written: echoed commands can appear in that
+  terminal's Outline. Off by default, never reads the interactive
+  terminal back; see
   [docs/agent-cli.md](docs/agent-cli.md)
 - Focus Mode and per-dock View toggles
 - Disconnect banner with manual Enter/button reconnect per session
