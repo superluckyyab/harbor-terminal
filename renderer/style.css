@@ -712,11 +712,6 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
   padding: 4px 10px; color: var(--danger); font-size: var(--ui-font-size);
   border-top: 1px solid var(--ns-border);
 }
-.connect-dlg .modal-actions:has(  flex-wrap: wrap; flex: 0 0 auto; min-height: 42px; padding-bottom: 8px;
-  align-items: center; }
-  margin-inline-end: auto; font-size: var(--ui-font-size); min-width: 0; }
-@media (max-width: 560px) {
-  .connect-dlg }
 .connect-dlg .modal-actions, .accdlg .modal-actions {
   flex: 0 0 42px; display: flex; justify-content: flex-end; align-items: flex-start;
   gap: 6px; padding: 8px 9px 0; border-top: 1px solid var(--ns-border);
