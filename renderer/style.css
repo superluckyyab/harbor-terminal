@@ -219,6 +219,20 @@ body {
 .reconnect-banner button { flex: 0 0 auto; }
 .reconnect-banner .close { border: none; background: none; color: var(--muted); cursor: default; }
 .reconnect-banner .close:hover { color: var(--danger); }
+.agent-sent-banner {
+  flex: 0 0 22px; height: 22px; min-width: 0;
+  display: flex; align-items: center; gap: 8px;
+  padding: 0 8px; overflow: hidden;
+  border-bottom: 1px solid var(--border);
+  background: var(--chrome); color: var(--text);
+  font: var(--ui-font-size) Menlo, Consolas, monospace;
+}
+.agent-sent-banner[hidden] { display: none; }
+.agent-sent-label { flex: 0 0 auto; color: var(--muted); }
+.agent-sent-command {
+  flex: 1 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
 /* ---------- bottom dock ---------- */
 .dock-bottom {

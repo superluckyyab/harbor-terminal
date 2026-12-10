@@ -15,6 +15,7 @@ import { initScreenLockUI } from './screen-lock-ui.mjs';
 import { initSshAuth } from './ssh-auth-ui.mjs';
 import { attachShellOutline } from './shell-outline.mjs';
 import { createTypedCommandRecorder } from './typed-outline.mjs';
+import { createAgentSentView } from './agent-sent-view.mjs';
 import { installDockResizers, fontShortcut, normalizeFontSize, DEFAULT_FONT_SIZE, TERMINAL_FONT_KEY, cleanDockTabs, DOCK_TAB_KEY } from './workbench.mjs';
 import { createTransferDock } from './transfer-dock.mjs';
 import { MOUSE_PREFS_KEY, MOUSE_PREFS, parseMousePrefs } from './terminal-mouse.mjs';
@@ -1593,6 +1594,8 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   trigBanner.className = 'trig-banner';
   trigBanner.hidden = true;
   pane.appendChild(trigBanner);
+  const agentSentView = request.type === 'tunnel' ? null : createAgentSentView(document);
+  if (agentSentView) pane.appendChild(agentSentView.element);
   pane.appendChild(termHost);
 
   const li = document.createElement('li');
@@ -1636,7 +1639,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     kind: request.type, zone,
     disposed: false, exited: false, sessionReady: false,
     cleanupFns: [], bookmarks: [], typedEntries: [], resizeObserver: null,
-    shellOutline: null, typedOutline: null,
+    shellOutline: null, typedOutline: null, agentSentView,
   };
   if (['local', 'ssh', 'tmux'].includes(record.kind)) {
     try {
@@ -1680,17 +1683,21 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
         onDiscard: (marker) => { try { marker?.dispose(); } catch { /* gone */ } },
       });
       record.cleanupFns.push(() => { if (record.typedOutline) record.typedOutline.dispose(); });
-      try {
-        record.cleanupFns.push(window.harbor.onAgentSent(id, (text) => {
-          // Agent commands reach the Outline only through the same
-          // echo-proof path as typed input — guards mirror onData exactly.
-          if (record.disposed || record.exited || !record.sessionReady
-              || record.localMode || record.readOnly) return;
-          if (!record.typedOutline || term.buffer.active.type !== 'normal') return;
-          record.typedOutline.approvedCommand(text);
-        }));
-      } catch { /* preload without agent events */ }
     } catch { record.typedOutline = null; }
+  }
+  if (record.kind !== 'tunnel') {
+    try {
+      record.cleanupFns.push(window.harbor.onAgentSent(id, (text) => {
+        if (!record.disposed && !record.exited && record.sessionReady
+            && !document.body.classList.contains('screen-is-locked')) {
+          record.agentSentView.show(text);
+        }
+        if (record.disposed || record.exited || !record.sessionReady
+            || record.localMode || record.readOnly) return;
+        if (!record.typedOutline || term.buffer.active.type !== 'normal') return;
+        record.typedOutline.approvedCommand(text);
+      }));
+    } catch { /* preload without agent events */ }
   }
   record.displayTitle = uiOpts.displayTitle || null;
   if (uiOpts.color && TAB_COLORS.includes(uiOpts.color)) {
@@ -4788,6 +4795,7 @@ const screenLockUI = initScreenLockUI({
     senderHistory.length = 0;
     historyGen += 1;
     for (const rec of [...centerTabs.values(), ...bottomTabs.values()]) {
+      rec.agentSentView?.clear();
       if (rec.accountArm) rec.accountArm.stop();
       cancelSendTrigger(rec, { silent: true });
       if (rec.syncChannel) { rec.syncChannel = null; updateSyncBadge(rec); }

@@ -405,6 +405,11 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     `Boolean(document.querySelector('#agent-pending .agent-cmd'))`), 15000);
   assert.equal(await evaluate(`document.querySelector('#agent-pending .agent-cmd').textContent`),
     agentCmd, 'pending card shows the exact command verbatim');
+  const chosenPaneSelector = `.pane[data-session-id=${JSON.stringify(chosenId)}]`;
+  const targetAgentBanner = `${chosenPaneSelector} .agent-sent-banner`;
+  const targetAgentCommand = `${targetAgentBanner} .agent-sent-command`;
+  assert.equal(await evaluate(`document.querySelector(${JSON.stringify(targetAgentBanner)})?.hidden`),
+    true, 'pending proposal does not show an Agent sent banner');
   // Approve stays disabled until the user shows the pinned terminal.
   assert.equal(await evaluate(`document.querySelector('#agent-pending .agent-approve').disabled`),
     true, 'approve is disabled before Show terminal');
@@ -428,8 +433,20 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     `!document.querySelector('#agent-pending .agent-cmd')`), 15000);
   const agentRowText = (scope) => `[...document.querySelectorAll(${JSON.stringify(scope)})]
       .map(row => row.textContent.trim()).includes('agent_ok')`;
-  await waitFor('agent marker on the pinned session', () => evaluate(agentRowText(
-    `.pane[data-session-id=${JSON.stringify(chosenId)}] .xterm-rows > div`)), 20000);
+  const targetAgentOutput = agentRowText(`${chosenPaneSelector} .xterm-rows > div`);
+  await waitFor('sent banner and output on the pinned session', () => evaluate(`(() => {
+    const banner = document.querySelector(${JSON.stringify(targetAgentBanner)});
+    return Boolean(banner && !banner.hidden && banner.getClientRects().length
+      && banner.querySelector('.agent-sent-command')?.textContent === ${JSON.stringify(agentCmd)}
+      && (${targetAgentOutput}));
+  })()`), 20000);
+  assert.equal(await evaluate(`[...document.querySelectorAll(${JSON.stringify(
+    `#terminal-area .pane:not([data-session-id=${JSON.stringify(chosenId)}]) .agent-sent-banner`
+  )})].some(banner => !banner.hidden && banner.getClientRects().length)`), false,
+  'sent banner must not appear in another center pane');
+  assert.equal(await evaluate(`[...document.querySelectorAll('#bottom-area .agent-sent-banner')]
+    .some(banner => !banner.hidden && banner.getClientRects().length)`), false,
+  'sent banner must not appear in the bottom pane');
   assert.equal(await evaluate(agentRowText(
     `#terminal-area .pane:not([data-session-id=${JSON.stringify(chosenId)}]) .xterm-rows > div`)), false,
     'approved line must not land on the other center pane');
@@ -464,6 +481,8 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     `!document.querySelector('#agent-pending .agent-cmd')`), 15000);
   const st2 = await agentCli('status', prop2.id);
   assert.equal(st2.status, 'rejected');
+  assert.equal(await evaluate(`document.querySelector(${JSON.stringify(targetAgentCommand)})?.textContent`),
+    agentCmd, 'rejected proposal does not replace the prior sent banner');
   await sleep(300);
   assert.equal(await evaluate(
     `[...document.querySelectorAll('.xterm-rows > div')]
