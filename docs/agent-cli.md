@@ -28,6 +28,32 @@ more than one — is running it fails closed and asks for an explicit
 descriptor. Pass it only for an existing private descriptor you already
 trust; do not share its contents.
 
+## Diagnose local bridge discovery
+
+Use the standalone CLI with a genuine Node.js executable. The Harbor GUI
+executable may not load a script argument at all; if the script is launched
+under Electron as Node, its guard directs you to use Node. If needed, use
+**Download Skill…** again to refresh the CLI and skill files. Do not change
+permissions or bypass credential-storage checks to troubleshoot discovery.
+
+```sh
+node "<skill dir>/harbor-agent.cjs" --diagnose list
+```
+
+`--diagnose list` is auto-discovery only. It prints the same single JSON
+`list` result to stdout when a bridge responds; sanitized registration
+names, discovery stages, stable error codes, and a summary go to stderr.
+Diagnostics never include descriptor paths, endpoints, tokens, or exception
+text. On Windows, Harbor and Node should use the same user and OS and avoid
+mismatched elevation; that is a diagnostic hint, not proof of the cause.
+
+The bridge accepts one JSON request frame per connection. A frame may be
+split across multiple socket reads; the CLI reassembles it. A second frame
+or trailing bytes are deliberately rejected rather than dispatched.
+Registrations are removed during normal bridge shutdown when Local CLI is
+disabled or Harbor closes. A crash can leave stale entries; diagnosis only
+reports them and never deletes registrations.
+
 ## Authorize and inspect an SSH connection
 
 With **Local CLI** on, open **New Session** with the built-in SSH client.
@@ -92,7 +118,10 @@ node "<skill dir>/harbor-agent.cjs" status PROPOSAL_ID
 `list` also includes `canPropose` for each live session. Use the exact ID;
 reconnecting or reopening creates a new one. `propose` only queues a
 printable one-line command (up to 4 KiB in UTF-8); it never executes it.
-Use `--stdin` with the same trailing-line-ending behavior as `exec`.
+The standalone CLI rejects blank, multiline, control-containing, malformed
+Unicode, and over-limit proposals before bridge discovery. If PowerShell
+splits command text into extra arguments, use `--stdin`; the CLI removes
+exactly one trailing LF or CRLF and preserves other content.
 `status` reports proposal or delivery state, not remote execution success.
 
 When a proposal arrives, Harbor shows it in **Agent** with its pinned

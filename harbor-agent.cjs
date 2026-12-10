@@ -25,6 +25,8 @@ const MAX_STDIN = 16 * 1024;
 const MAX_REPLY = 32 * 1024;
 const MAX_DESC = 4096;
 const TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const PROPOSE_MAX_BYTES = 4096;
+const BAD_PROPOSAL_CHAR = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 
 const MAX_REG_FILES = 64;
 const MAX_REG_PROBES = 16;
@@ -32,6 +34,7 @@ const REG_NAME = /^[0-9a-f]{16}\.json$/;
 
 const USAGE = `Usage:
   node harbor-agent.cjs [--connection FILE] list
+  node harbor-agent.cjs --diagnose list
   node harbor-agent.cjs [--connection FILE] exec SESSION_ID (--command LINE | --stdin)
   node harbor-agent.cjs [--connection FILE] propose SESSION_ID (--command LINE | --stdin)
   node harbor-agent.cjs [--connection FILE] status PROPOSAL_ID
@@ -40,7 +43,14 @@ Prints JSON to stdout. exec immediately sends a command to a built-in SSH
 terminal authorized for Local CLI control at Connect. propose queues a command
 for review in Harbor. inspect reads connection/upload status for authorized
 sessions. Without --connection, exactly one running bridge is auto-discovered
-from ~/.harbor-terminal/agent-v1.`;
+from ~/.harbor-terminal/agent-v1. Use a genuine Node.js executable, not the
+Harbor GUI's embedded runtime. Download Skill in Harbor to refresh this CLI.
+If PowerShell splits a proposed command into extra arguments, pass it with
+--stdin instead.`;
+
+function runningUnderElectron(versions = process.versions, release = process.release) {
+  return Boolean(versions?.electron || release?.name === 'electron');
+}
 
 function defaultAgentDiscoveryDir() {
   return path.join(os.homedir(), '.harbor-terminal', 'agent-v1');
@@ -84,7 +94,7 @@ async function readConnectionFile(filePath, strictOwner = false) {
     throw new Error('--connection requires an absolute file path');
   }
   const bad = () => { throw new Error('invalid connection descriptor'); };
-  const text = await readBoundedFile(filePath, MAX_DESC, strictOwner).catch(() => bad());
+  const text = await readBoundedFile(filePath, MAX_DESC, strictOwner);
   let desc;
   try { desc = JSON.parse(text); } catch { bad(); }
   if (!desc || desc.v !== 1 || typeof desc.endpoint !== 'string'
@@ -101,8 +111,8 @@ async function readConnectionFile(filePath, strictOwner = false) {
       || path.dirname(ep) !== path.resolve(path.dirname(filePath))) {
       throw new Error('connection endpoint is not a sibling agent socket');
     }
-    const st = await fsp.stat(ep).catch(() => null);
-    if (!st || !st.isSocket()) throw new Error('connection endpoint is not a live socket');
+    const st = await fsp.stat(ep);
+    if (!st.isSocket()) throw new Error('connection endpoint is not a live socket');
     desc.endpoint = ep;
   }
   return { endpoint: desc.endpoint, token: desc.token };
@@ -143,26 +153,27 @@ function request(endpoint, token, req) {
       try { sock.destroy(); } catch { /* noop */ }
       fn(v);
     };
-    const deadline = setTimeout(() => done(reject, new Error('bridge timeout')), 5000);
+    const deadline = setTimeout(() => done(reject, Object.assign(new Error('bridge timeout'), { code: 'ETIMEDOUT' })), 5000);
     deadline.unref?.();
     sock.on('connect', () => sock.write(`${JSON.stringify({ v: 1, token, ...req })}\n`));
     sock.on('data', (d) => {
       if (settled) return;
       size += d.length;
-      if (size > MAX_REPLY) { done(reject, new Error('reply too large')); return; }
+      if (size > MAX_REPLY) { done(reject, Object.assign(new Error('reply too large'), { code: 'EPROTOCOL' })); return; }
       chunks.push(d);
       const buf = Buffer.concat(chunks);
       const nl = buf.indexOf(0x0a);
       if (nl < 0) return;
-      if (nl !== buf.length - 1) { done(reject, new Error('bad bridge reply')); return; }
+      if (nl !== buf.length - 1) { done(reject, Object.assign(new Error('bad bridge reply'), { code: 'EPROTOCOL' })); return; }
       let text;
       try {
         text = new TextDecoder('utf-8', { fatal: true }).decode(buf.subarray(0, nl));
-      } catch { done(reject, new Error('bad bridge reply')); return; }
-      try { done(resolve, JSON.parse(text)); } catch { done(reject, new Error('bad bridge reply')); }
+      } catch { done(reject, Object.assign(new Error('bad bridge reply'), { code: 'EPROTOCOL' })); return; }
+      try { done(resolve, JSON.parse(text)); } catch { done(reject, Object.assign(new Error('bad bridge reply'), { code: 'EPROTOCOL' })); }
     });
     sock.on('error', (e) => done(reject, e));
-    sock.on('close', () => done(reject, new Error('bridge closed without a reply')));
+    sock.on('close', () => done(reject,
+      Object.assign(new Error('bridge closed without a reply'), { code: 'EBRIDGE_CLOSED' })));
   });
 }
 
@@ -214,52 +225,114 @@ async function discoveredConnection(filePath) {
 // than choosing while another is uninspected — then read-only `list`
 // probes run in parallel under the normal deadline; exactly one
 // responder is usable.
-async function discoverResponding(dir) {
-  const parentSt = await fsp.lstat(path.dirname(dir)).catch(() => null);
-  const dirSt = await fsp.lstat(dir).catch(() => null);
-  // A missing registry/app dir means no bridge — never create it; an
-  // existing but unsafe one fails closed.
-  if (!dirSt || !parentSt) return [];
+function diagnosticCode(err, fallback) {
+  const code = err && err.code;
+  return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,31}$/.test(code) ? code : fallback;
+}
+
+function codedError(message, code) {
+  return Object.assign(new Error(message), { code });
+}
+
+function compareText(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+// Scan only the private registry, bounded and deterministic. Diagnostics
+// intentionally contain the validated registration basename and a stable
+// stage/code pair only — never paths, descriptor contents, tokens or errors.
+async function discoverResponding(dir, { onDiagnostic = () => {}, probe = request } = {}) {
+  const events = [];
+  const record = (name, stage, code) => events.push({ name, stage, code });
+  const rootStat = async (p) => {
+    try { return await fsp.lstat(p); }
+    catch (err) { if (err?.code === 'ENOENT') return null; throw err; }
+  };
+  const parentSt = await rootStat(path.dirname(dir));
+  const dirSt = await rootStat(dir);
+  if (!parentSt || !dirSt) return [];
   checkPrivateDir(parentSt, path.dirname(dir));
   checkPrivateDir(dirSt, dir);
   const names = [];
-  const dh = await fsp.opendir(dir).catch(() => null);
-  if (!dh) return [];
+  let dh;
+  try { dh = await fsp.opendir(dir); }
+  catch (err) { if (err?.code === 'ENOENT') return []; throw err; }
   for await (const ent of dh) {
     names.push(ent.name);
     if (names.length > MAX_REG_FILES) {
       throw new Error(`agent registry exceeds ${MAX_REG_FILES} entries`);
     }
   }
-  const conns = new Map(); // de-duped by the exact descriptor path
+  names.sort();
+  const conns = new Map(); // descriptor path -> { conn, name }
   for (const name of names) {
     if (!REG_NAME.test(name)) continue;
-    let conn;
-    let connectionFile;
+    let reg;
     try {
-      const reg = JSON.parse(
-        await readBoundedFile(path.join(dir, name), MAX_DESC, true));
+      reg = JSON.parse(await readBoundedFile(path.join(dir, name), MAX_DESC, true));
       if (!reg || reg.v !== 1 || typeof reg.connectionFile !== 'string'
-          || !path.isAbsolute(reg.connectionFile)) continue;
-      connectionFile = reg.connectionFile;
+          || !path.isAbsolute(reg.connectionFile)) {
+        throw codedError('invalid registration', 'EREGISTRATION');
+      }
+      record(name, 'registration', 'OK');
+    } catch (err) {
+      record(name, 'registration', diagnosticCode(err, 'EREGISTRATION'));
+      continue;
+    }
+    const connectionFile = reg.connectionFile;
+    let conn;
+    try {
       conn = await discoveredConnection(connectionFile);
-    } catch { continue; } // malformed/stale registration
+      record(name, 'descriptor', 'OK');
+    } catch (err) {
+      record(name, 'descriptor', diagnosticCode(err, 'EDESCRIPTOR'));
+      continue;
+    }
     if (conns.has(connectionFile)) continue;
     if (conns.size >= MAX_REG_PROBES) {
       throw new Error(`agent registry exceeds ${MAX_REG_PROBES} live registrations`);
     }
-    conns.set(connectionFile, conn);
+    conns.set(connectionFile, { conn, name });
   }
   const responding = [];
-  await Promise.all([...conns.values()].map(async (conn) => {
+  await Promise.all([...conns.values()].map(async ({ conn, name }) => {
     try {
-      const listReply = await request(conn.endpoint, conn.token, { op: 'list' });
-      if (listReply && listReply.ok === true) {
+      const listReply = await probe(conn.endpoint, conn.token, { op: 'list' });
+      if (listReply && listReply.ok === true && Array.isArray(listReply.sessions)) {
+        record(name, 'probe', 'OK');
         responding.push({ endpoint: conn.endpoint, token: conn.token, listReply });
+      } else {
+        record(name, 'probe', 'EPROTOCOL');
       }
-    } catch { /* dead endpoint */ }
+    } catch (err) {
+      record(name, 'probe', diagnosticCode(err, 'EPROBE'));
+    }
   }));
+  const stageOrder = { registration: 0, descriptor: 1, probe: 2 };
+  events.sort((a, b) => compareText(a.name, b.name)
+    || stageOrder[a.stage] - stageOrder[b.stage] || compareText(a.code, b.code));
+  for (const event of events) {
+    try { onDiagnostic({ ...event }); } catch { /* diagnostics cannot alter discovery */ }
+  }
   return responding;
+}
+
+function primaryDiagnosticCode(events) {
+  const failed = events.filter((e) => e.code !== 'OK');
+  const probes = failed.filter((e) => e.stage === 'probe').sort((a, b) => compareText(a.name, b.name));
+  const permission = probes.find((e) => e.code === 'EPERM' || e.code === 'EACCES');
+  if (permission) return permission.code;
+  if (probes.length) return probes[0].code;
+  failed.sort((a, b) => compareText(a.name, b.name)
+    || compareText(a.stage, b.stage) || compareText(a.code, b.code));
+  return failed[0]?.code || null;
+}
+
+function proposalIsValid(text) {
+  if (typeof text !== 'string' || !/\S/.test(text)
+      || Buffer.byteLength(text, 'utf8') > PROPOSE_MAX_BYTES
+      || BAD_PROPOSAL_CHAR.test(text)) return false;
+  return true;
 }
 
 // argv is the argument list after `node script`. --help/-h is only valid
@@ -269,6 +342,12 @@ async function discoverResponding(dir) {
 function parseArgs(argv) {
   if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) {
     return { help: true };
+  }
+  if (argv[0] === '--diagnose') {
+    if (argv.length === 2 && argv[1] === 'list') {
+      return { diagnose: true, req: { op: 'list' } };
+    }
+    throw new Error(USAGE);
   }
   let connectionFile = null;
   let args = argv;
@@ -282,10 +361,16 @@ function parseArgs(argv) {
   if ((op === 'exec' || op === 'propose') && args.length >= 3) {
     const sessionId = args[1];
     if (args[2] === '--command' && args.length === 4) {
+      if (op === 'propose' && !proposalIsValid(args[3])) {
+        throw new Error('command must be one printable, nonblank line (≤4 KiB UTF-8)');
+      }
       return { connectionFile, req: { op, sessionId, command: args[3] } };
     }
     if (args[2] === '--stdin' && args.length === 3) {
       return { connectionFile, stdin: true, req: { op, sessionId } };
+    }
+    if (op === 'propose' && args[2] === '--command' && args.length > 4) {
+      throw new Error('Pass the command with --stdin when shell quoting splits it.');
     }
     throw new Error(USAGE);
   }
@@ -299,22 +384,71 @@ function parseArgs(argv) {
 }
 
 async function main() {
+  if (runningUnderElectron()) {
+    fail('Run this CLI with a genuine Node.js executable, not from the Harbor GUI. Download Skill in Harbor to refresh it.');
+    return;
+  }
   let parsed;
   try { parsed = parseArgs(process.argv.slice(2)); }
   catch (err) { fail(err.message, 2); return; }
   if (parsed.help) { process.stdout.write(`${USAGE}\n`); return; }
   if (parsed.stdin) parsed.req.command = await readStdin();
+  // Keep standalone proposal validation in sync with agent-control.cjs:
+  // the server remains authoritative, but malformed input should fail
+  // before discovery opens any bridge connection.
+  if (parsed.req.op === 'propose' && !proposalIsValid(parsed.req.command)) {
+    fail('command must be one printable, nonblank line (≤4 KiB UTF-8)', 2);
+    return;
+  }
   let endpoint;
   let token;
   if (parsed.connectionFile) {
-    ({ endpoint, token } = await readConnectionFile(parsed.connectionFile));
+    try { ({ endpoint, token } = await readConnectionFile(parsed.connectionFile)); }
+    catch (err) { fail(`connection descriptor invalid (${diagnosticCode(err, 'EDESCRIPTOR')})`); return; }
   } else {
-    const responding = await discoverResponding(defaultAgentDiscoveryDir());
+    const events = [];
+    let responding;
+    const reportDiscoveryFailure = (summary, code = null) => {
+      const prefix = parsed.diagnose ? 'diagnostic summary: ' : '';
+      process.stderr.write(`${prefix}${summary}\n`);
+      if (code === 'EPERM' || code === 'EACCES') {
+        process.stderr.write('Hint: on Windows, Harbor and Node should use the same user and OS and avoid mismatched elevation; this is a diagnostic hint, not a proven cause.\n');
+      }
+      process.exitCode = 1;
+    };
+    try {
+      responding = await discoverResponding(defaultAgentDiscoveryDir(), {
+        onDiagnostic: (event) => events.push(event),
+      });
+    } catch (err) {
+      const code = diagnosticCode(err, 'EDISCOVERY');
+      reportDiscoveryFailure(
+        parsed.diagnose ? `discovery failed (${code})` : `Harbor agent discovery failed (${code})`,
+        code);
+      return;
+    }
+    const registrations = new Set(events
+      .filter((e) => e.stage === 'registration').map((e) => e.name)).size;
+    const primaryCode = primaryDiagnosticCode(events);
+    if (parsed.diagnose) {
+      for (const e of events) {
+        process.stderr.write(`diagnostic ${e.name} ${e.stage} ${e.code}\n`);
+      }
+    }
     if (responding.length === 0) {
-      fail('no running Harbor agent bridge — enable the Local CLI Agent in Harbor first');
+      const summary = registrations === 0
+        ? 'no Local CLI registrations found — enable the Local CLI Agent in Harbor first'
+        : `Local CLI registrations found, but no bridge responded (${primaryCode || 'ENORESPONSE'})`;
+      reportDiscoveryFailure(summary, primaryCode);
+      return;
     }
     if (responding.length > 1) {
-      fail(`${responding.length} Harbor agent bridges are running — pass --connection FILE to choose`);
+      const summary = `${responding.length} Harbor agent bridges are running — pass --connection FILE to choose`;
+      reportDiscoveryFailure(summary);
+      return;
+    }
+    if (parsed.diagnose) {
+      process.stderr.write(`diagnostic summary: one bridge responded; ${registrations} registration(s) checked\n`);
     }
     if (parsed.req.op === 'list') {
       // The probe already answered list — print it, no second request.
@@ -333,4 +467,5 @@ if (require.main === module) {
 }
 
 module.exports = { readConnectionFile, readBoundedFile, discoverResponding,
-  defaultAgentDiscoveryDir, parseArgs, USAGE, MAX_REPLY, MAX_STDIN, MAX_DESC };
+  defaultAgentDiscoveryDir, parseArgs, proposalIsValid, primaryDiagnosticCode,
+  diagnosticCode, runningUnderElectron, USAGE, MAX_REPLY, MAX_STDIN, MAX_DESC };

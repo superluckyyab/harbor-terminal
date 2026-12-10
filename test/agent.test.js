@@ -14,7 +14,10 @@ const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { createAgentControl, validCommand } = require('../agent-control.cjs');
 const { startAgentBridge } = require('../agent-bridge.cjs');
-const { readConnectionFile } = require('../harbor-agent.cjs');
+const {
+  readConnectionFile, discoverResponding, parseArgs, proposalIsValid,
+  primaryDiagnosticCode, diagnosticCode, runningUnderElectron,
+} = require('../harbor-agent.cjs');
 const { appendAudit, readAudit } = require('../agent-audit.cjs');
 
 const execFileP = promisify(execFile);
@@ -104,6 +107,15 @@ test('propose never writes; wrong/unsupported/disconnected targets rejected', ()
   assert.equal(ctl.propose(sid(1), '   ').ok, false);        // blank
   map.delete(sid(1));                                        // disconnect
   assert.equal(ctl.propose(sid(1), 'pwd').ok, false);
+  ctl.destroy();
+});
+
+test('proposal status preserves pinned session attribution', () => {
+  const { ctl, map } = harness();
+  map.set(sid(1), liveEntry());
+  ready(ctl, [sid(1)]);
+  const proposal = ctl.propose(sid(1), 'pwd');
+  assert.equal(ctl.status(proposal.id).sessionId, sid(1));
   ctl.destroy();
 });
 
@@ -508,7 +520,7 @@ test('CLI auto-discovery fails closed on zero or multiple bridges', async (t) =>
   const env = { ...process.env, HOME: home, USERPROFILE: home };
   // Nothing registered yet.
   await assert.rejects(execFileP(process.execPath, [CLI, 'list'], { env }),
-    (err) => { assert.match(String(err.stderr), /no running Harbor agent bridge/); return true; });
+    (err) => { assert.match(String(err.stderr), /no Local CLI registrations found/); return true; });
   // A stale registration pointing at a dead descriptor is skipped.
   await fsp.mkdir(registry, { recursive: true, mode: 0o700 });
   await fsp.writeFile(path.join(registry, 'deadbeefdeadbeef.json'),
@@ -516,7 +528,7 @@ test('CLI auto-discovery fails closed on zero or multiple bridges', async (t) =>
     { mode: 0o600 });
   await fsp.writeFile(path.join(registry, 'not-a-reg.json'), '{"v":9}', { mode: 0o600 });
   await assert.rejects(execFileP(process.execPath, [CLI, 'list'], { env }),
-    (err) => { assert.match(String(err.stderr), /no running Harbor agent bridge/); return true; });
+    (err) => { assert.match(String(err.stderr), /registrations found, but no bridge responded \(EDESCRIPTOR\)/); return true; });
   // One live bridge answers even with stale neighbors.
   const one = await startAgentBridge({
     tmpDir: dir, discoveryDir: registry,
@@ -533,6 +545,209 @@ test('CLI auto-discovery fails closed on zero or multiple bridges', async (t) =>
   t.after(() => two.stop().catch(() => {}));
   await assert.rejects(execFileP(process.execPath, [CLI, 'list'], { env }),
     (err) => { assert.match(String(err.stderr), /2 Harbor agent bridges are running/); return true; });
+});
+
+test('CLI --diagnose list keeps stdout JSON-only and stderr sanitized', async (t) => {
+  const dir = await mkTmp();
+  const home = path.join(dir, 'home');
+  await fsp.mkdir(home, { recursive: true, mode: 0o700 });
+  const registry = path.join(home, '.harbor-terminal', 'agent-v1');
+  const bridge = await startAgentBridge({
+    tmpDir: dir,
+    discoveryDir: registry,
+    onRequest: () => ({ ok: true, sessions: [] }),
+  });
+  t.after(() => bridge.stop().catch(() => {}));
+  const malformedName = '0000000000000001.json';
+  const staleName = '0000000000000002.json';
+  const staleDescriptor = path.join(dir, 'harbor-ag-abcdef', 'connection.json');
+  await fsp.writeFile(path.join(registry, malformedName), '{bad json', { mode: 0o600 });
+  await fsp.writeFile(path.join(registry, staleName),
+    JSON.stringify({ v: 1, connectionFile: staleDescriptor }), { mode: 0o600 });
+  const { token, endpoint } = await readConnectionFile(bridge.connectionFile);
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  const { stdout, stderr } = await execFileP(process.execPath, [CLI, '--diagnose', 'list'], { env });
+  assert.deepEqual(JSON.parse(stdout), { ok: true, sessions: [] });
+  assert.match(stderr, /0000000000000001\.json registration EREGISTRATION/);
+  assert.match(stderr, /0000000000000002\.json descriptor ENOENT/);
+  assert.match(stderr, /registration OK/);
+  assert.match(stderr, /descriptor OK/);
+  assert.match(stderr, /probe OK/);
+  assert.match(stderr, /one bridge responded; 3 registration\(s\) checked/);
+  for (const secret of [token, endpoint, home, staleDescriptor]) {
+    assert.equal(stderr.includes(secret), false, `diagnostic leaked ${secret}`);
+  }
+  assert.equal(stdout.includes('diagnostic'), false, 'stdout remains one JSON result');
+  await bridge.stop();
+});
+
+test('CLI --diagnose list reports an unsafe registry with failure exit and no stdout', async () => {
+  const dir = await mkTmp();
+  const home = path.join(dir, 'home');
+  const appDir = path.join(home, '.harbor-terminal');
+  await fsp.mkdir(appDir, { recursive: true, mode: 0o700 });
+  const registry = path.join(appDir, 'agent-v1');
+  await fsp.writeFile(registry, 'not a directory', { mode: 0o600 });
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  await assert.rejects(
+    execFileP(process.execPath, [CLI, '--diagnose', 'list'], { env }),
+    (err) => {
+      assert.equal(err.code, 1);
+      assert.equal(err.stdout, '');
+      assert.match(err.stderr, /diagnostic summary: discovery failed \(EDISCOVERY\)/);
+      assert.equal(err.stderr.includes(registry), false, 'unsafe path is not disclosed');
+      return true;
+    },
+  );
+});
+
+test('discoverResponding probe diagnostics are sanitized and primary code is stable', async (t) => {
+  const dir = await mkTmp();
+  const bridgeDir = path.join(dir, 'bridges');
+  const appDir = path.join(dir, 'private-app');
+  const registry = path.join(appDir, 'agent-v1');
+  await fsp.mkdir(bridgeDir, { recursive: true, mode: 0o700 });
+  await fsp.mkdir(registry, { recursive: true, mode: 0o700 });
+  const bridges = [];
+  for (let i = 0; i < 4; i += 1) {
+    bridges.push(await startAgentBridge({
+      tmpDir: bridgeDir,
+      onRequest: () => ({ ok: true, sessions: [] }),
+    }));
+  }
+  t.after(async () => { await Promise.all(bridges.map((b) => b.stop().catch(() => {}))); });
+  const names = [
+    '0000000000000001.json',
+    '0000000000000002.json',
+    '0000000000000003.json',
+    '0000000000000004.json',
+  ];
+  const descriptors = [];
+  for (let i = 0; i < bridges.length; i += 1) {
+    const desc = await readConnectionFile(bridges[i].connectionFile);
+    descriptors.push(desc);
+    await fsp.writeFile(path.join(registry, names[i]),
+      JSON.stringify({ v: 1, connectionFile: bridges[i].connectionFile }), { mode: 0o600 });
+  }
+  await fsp.writeFile(path.join(registry, '0000000000000000.json'), '{broken', { mode: 0o600 });
+  const failures = new Map([
+    [descriptors[0].endpoint, Object.assign(new Error('do not leak'), { code: 'EPERM' })],
+    [descriptors[1].endpoint, Object.assign(new Error('do not leak'), { code: 'EACCES' })],
+    [descriptors[2].endpoint, Object.assign(new Error('do not leak'), { code: 'ECONNREFUSED' })],
+    [descriptors[3].endpoint, Object.assign(new Error('do not leak'), { code: 'EBRIDGE_CLOSED' })],
+  ]);
+  const events = [];
+  const probe = async (endpoint) => { throw failures.get(endpoint); };
+  assert.deepEqual(await discoverResponding(registry, {
+    probe, onDiagnostic: (e) => events.push(e),
+  }), []);
+  assert.deepEqual(events.filter((e) => e.stage === 'probe'), [
+    { name: names[0], stage: 'probe', code: 'EPERM' },
+    { name: names[1], stage: 'probe', code: 'EACCES' },
+    { name: names[2], stage: 'probe', code: 'ECONNREFUSED' },
+    { name: names[3], stage: 'probe', code: 'EBRIDGE_CLOSED' },
+  ]);
+  assert.equal(primaryDiagnosticCode(events), 'EPERM',
+    'permission errors win; the first sorted registration breaks ties');
+  assert.deepEqual(events[0], {
+    name: '0000000000000000.json', stage: 'registration', code: 'EREGISTRATION',
+  }, 'invalid neighbor diagnostics sort before probes but do not become primary');
+  const serialized = JSON.stringify(events);
+  for (const secret of [...descriptors.map((d) => d.token), ...descriptors.map((d) => d.endpoint), dir]) {
+    assert.equal(serialized.includes(secret), false);
+  }
+
+  events.length = 0;
+  const reply = await discoverResponding(registry, {
+    probe: async (endpoint) => {
+      if (endpoint === descriptors[0].endpoint) return { ok: true, sessions: [] };
+      if (endpoint === descriptors[1].endpoint) return { ok: true, sessions: 'malformed' };
+      if (endpoint === descriptors[2].endpoint) throw Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' });
+      throw Object.assign(new Error('closed'), { code: 'EBRIDGE_CLOSED' });
+    },
+    onDiagnostic: (e) => events.push(e),
+  });
+  assert.equal(reply.length, 1);
+  assert.deepEqual(events.filter((e) => e.stage === 'probe'), [
+    { name: names[0], stage: 'probe', code: 'OK' },
+    { name: names[1], stage: 'probe', code: 'EPROTOCOL' },
+    { name: names[2], stage: 'probe', code: 'ETIMEDOUT' },
+    { name: names[3], stage: 'probe', code: 'EBRIDGE_CLOSED' },
+  ]);
+  assert.equal(primaryDiagnosticCode(events), 'EPROTOCOL',
+    'probe failures outrank invalid neighbors; sorted filename breaks probe ties');
+  await Promise.all(bridges.map((b) => b.stop()));
+});
+
+test('stopSync removes only its temporary registration and descriptor', async () => {
+  const dir = await mkTmp();
+  await fsp.mkdir(path.join(dir, 'home'), { recursive: true, mode: 0o700 });
+  const registry = path.join(dir, 'home', '.harbor-terminal', 'agent-v1');
+  const bridge = await startAgentBridge({
+    tmpDir: dir, discoveryDir: registry,
+    onRequest: () => ({ ok: true, sessions: [] }),
+  });
+  assert.equal(fs.existsSync(bridge.discoveryFile), true);
+  bridge.stopSync();
+  assert.equal(fs.existsSync(bridge.discoveryFile), false);
+  assert.equal(fs.existsSync(bridge.connectionFile), false);
+  assert.equal(fs.existsSync(bridge.dir), false);
+});
+
+test('proposal validation mirrors server limits before discovery and diagnoses host/argv use', async (t) => {
+  assert.equal(proposalIsValid('x'.repeat(4096)), true);
+  assert.equal(proposalIsValid('é'.repeat(2048)), true); // exactly 4 KiB UTF-8
+  assert.equal(proposalIsValid('🙂'), true);
+  assert.equal(parseArgs(['propose', sid(1), '--command', 'x'.repeat(4096)]).req.command.length, 4096);
+  for (const bad of ['', ' \t', 'a\nb', 'a\rb', 'a\x1bb', 'a\u0085b',
+    'a\u202eb', '\ud800', '\udc00', 'x'.repeat(4097)]) {
+    assert.equal(proposalIsValid(bad), false, JSON.stringify(bad));
+    assert.throws(() => parseArgs(['propose', sid(1), '--command', bad]));
+  }
+  assert.deepEqual(parseArgs(['--diagnose', 'list']), {
+    diagnose: true, req: { op: 'list' },
+  });
+  assert.throws(() => parseArgs(['--diagnose', 'list', 'extra']));
+  assert.throws(() => parseArgs(['--diagnose', '--connection', '/tmp/secret', 'list']));
+  assert.throws(() => parseArgs(['propose', sid(1), '--command', 'echo', 'hi']),
+    /Pass the command with --stdin when shell quoting splits it/);
+  assert.equal(runningUnderElectron({ electron: '1.0' }, { name: 'electron' }), true);
+  assert.equal(runningUnderElectron({}, { name: 'node' }), false);
+  assert.equal(diagnosticCode({ code: 'EACCES' }, 'EOTHER'), 'EACCES');
+  assert.equal(diagnosticCode({ code: 'eacces' }, 'EOTHER'), 'EOTHER');
+  assert.equal(diagnosticCode({ code: 'E'.repeat(40) }, 'EOTHER'), 'EOTHER');
+
+  const dir = await mkTmp();
+  const home = path.join(dir, 'empty-home');
+  await fsp.mkdir(home, { recursive: true, mode: 0o700 });
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  await assert.rejects(execFileP(process.execPath,
+    [CLI, 'propose', sid(1), '--command', 'bad\nline'], { env }),
+  (err) => {
+    assert.match(String(err.stderr), /printable, nonblank line/);
+    assert.doesNotMatch(String(err.stderr), /registrations found|no Local CLI registrations/);
+    return true;
+  });
+  const cliStdinInvalid = await new Promise((resolve, reject) => {
+    const child = execFile(process.execPath,
+      [CLI, 'propose', sid(1), '--stdin'], { env }, (err, stdout, stderr) => {
+        if (!err) reject(new Error('expected malformed stdin proposal to fail'));
+        else resolve({ stdout, stderr });
+      });
+    child.stdin.end('bad\rline');
+  });
+  assert.match(cliStdinInvalid.stderr, /printable, nonblank line/);
+  assert.doesNotMatch(cliStdinInvalid.stderr, /registrations found|no Local CLI registrations/);
+  const cliStdinUtf8 = await new Promise((resolve, reject) => {
+    const child = execFile(process.execPath,
+      [CLI, 'propose', sid(1), '--stdin'], { env }, (err, stdout, stderr) => {
+        if (!err) reject(new Error('expected malformed UTF-8 proposal to fail'));
+        else resolve({ stdout, stderr });
+      });
+    child.stdin.end(Buffer.from([0xff, 0xfe]));
+  });
+  assert.match(cliStdinUtf8.stderr, /stdin is not valid UTF-8/);
+  assert.doesNotMatch(cliStdinUtf8.stderr, /registrations found|no Local CLI registrations/);
 });
 
 test('auto-discovery rejects unsafe registry and forged descriptor paths', { skip: process.platform === 'win32' }, async () => {
