@@ -270,7 +270,9 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       (await sessionFromCli(id))?.takeover === false);
     assert.equal(await evaluate(`!document.querySelector('${strip}').classList.contains('active')`), true,
       'stopping clears the red dot');
-    assert.equal((await agentCli('exec', id, '--command', 'blocked')).ok, false,
+    const blockedExec = await agentCli('exec', id, '--command', 'blocked')
+      .catch((err) => JSON.parse(err.stdout || '{}'));
+    assert.equal(blockedExec.ok, false,
       'stopped takeover rejects further exec writes');
     await click(stripBtn);
     await waitFor('takeover back on after Start', async () =>
