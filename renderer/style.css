@@ -712,16 +712,11 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
   padding: 4px 10px; color: var(--danger); font-size: var(--ui-font-size);
   border-top: 1px solid var(--ns-border);
 }
-.connect-dlg .modal-actions:has(.agent-inspect-option:not([hidden])) {
-  flex-wrap: wrap; flex: 0 0 auto; min-height: 42px; padding-bottom: 8px;
+.connect-dlg .modal-actions:has(  flex-wrap: wrap; flex: 0 0 auto; min-height: 42px; padding-bottom: 8px;
   align-items: center; }
-.agent-inspect-option { display: flex; align-items: center; gap: 6px;
   margin-inline-end: auto; font-size: var(--ui-font-size); min-width: 0; }
-.agent-inspect-option input { accent-color: var(--accent); flex: none; }
-.agent-inspect-option:has(input:disabled) { color: var(--muted); }
 @media (max-width: 560px) {
-  .connect-dlg .agent-inspect-option { flex: 1 0 100%; }
-}
+  .connect-dlg }
 .connect-dlg .modal-actions, .accdlg .modal-actions {
   flex: 0 0 42px; display: flex; justify-content: flex-end; align-items: flex-start;
   gap: 6px; padding: 8px 9px 0; border-top: 1px solid var(--ns-border);

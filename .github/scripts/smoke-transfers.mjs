@@ -210,8 +210,8 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       .then(({ stdout }) => JSON.parse(stdout));
     const cliEnabled = (enabled) => () => evaluate(
       `${byId('agent-toggle')}.getAttribute('aria-checked') === ${JSON.stringify(String(enabled))}`);
-    const consent = byId('agent-inspect-consent');
-    const consentRow = byId('agent-inspect-option');
+    const strip = '.takeover-strip';
+    const stripBtn = '.takeover-strip .takeover-btn';
     const openConnection = () => evaluate(`(() => {
       ${byId('btn-new-tab')}.click();
       ${byId('host')}.value = '127.0.0.1';
@@ -219,33 +219,21 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       ${byId('user')}.value = ${JSON.stringify(FIXTURE_USER)};
     })()`);
     await openConnection();
-    assert.equal(await evaluate(`!${consentRow}.hidden && ${consent}.disabled && !${consent}.checked`),
-      true, 'authorization requires the Local CLI switch to be on');
+    assert.equal(await evaluate(`!${byId('agent-inspect-option')}`),
+      true, 'terminal control moved to the pane takeover strip');
     await evaluate(`${byId('btn-modal-cancel')}.click()`);
     await click('#agent-toggle');
     await waitFor('Local CLI enabled for SSH inspection', cliEnabled(true));
     await openConnection();
-    assert.equal(await evaluate(`!${consentRow}.hidden && !${consent}.disabled && !${consent}.checked`),
-      true, 'new built-in SSH sessions show unchecked terminal-control authorization');
-    assert.equal(await evaluate(`${consentRow}.textContent.includes('Allow Local CLI to control this terminal')`),
-      true, 'the connection grant explicitly discloses terminal control');
-    await click('#agent-inspect-consent');
-    await evaluate(`${byId('host')}.dispatchEvent(new Event('input', { bubbles: true }))`);
-    assert.equal(await evaluate(`${consent}.checked`), false, 'editing an endpoint clears the grant');
-    await click('#agent-inspect-consent');
-    await evaluate(`${byId('btn-modal-cancel')}.click()`);
-    await openConnection();
-    assert.equal(await evaluate(`${consent}.checked`), false, 'canceling and reopening clears the grant');
     await withSmokeViewport({ cdp, evaluate, waitFor }, { width: 480, height: 360 }, async () => {
-      await point('#agent-inspect-consent');
+      await point('#btn-modal-cancel');
       await point('#btn-open');
       await capture('ssh-inspect-compact');
     });
-    // DOM size alone is not hit-test readiness on Windows — wait until both
-    // controls are physically clickable again before dispatching real clicks.
+    // DOM size alone is not hit-test readiness on Windows — wait until the
+    // control is physically clickable again before dispatching real clicks.
     await waitFor('hit-testable SSH connect controls after viewport restore',
-      async () => Boolean(await hitPoint('#agent-inspect-consent') && await hitPoint('#btn-open')), 5000);
-    await click('#agent-inspect-consent');
+      async () => Boolean(await hitPoint('#btn-open')), 5000);
     await click('#btn-open');
     await waitFor('masked SSH password prompt', () => evaluate("Boolean(document.querySelector('#ssh-auth[open] input[type=password]'))"));
     await evaluate(`document.querySelector('#ssh-auth input[type=password]').value = ${JSON.stringify(FIXTURE_PASSWORD)}`);
@@ -254,7 +242,17 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     const write = (s) => evaluate(`window.harbor.write(${JSON.stringify(id)}, ${JSON.stringify(s)})`);
     assert.equal(fixture.authentications, 1);
     const sessionFromCli = async (sid) => (await agentCli('list')).sessions.find((s) => s.id === sid);
-    assert.equal((await sessionFromCli(id)).canInspect, true);
+    // Takeover strip: off by default, Start grants, Stop revokes.
+    assert.equal(await evaluate(`Boolean(document.querySelector('${strip}'))`), true,
+      'built-in SSH pane shows the takeover strip');
+    assert.equal(await evaluate(`!document.querySelector('${strip}').classList.contains('active')`), true,
+      'takeover is off until the user presses Start');
+    assert.equal((await sessionFromCli(id)).takeover, false);
+    await click(stripBtn);
+    await waitFor('takeover active after Start', async () =>
+      (await sessionFromCli(id))?.takeover === true);
+    assert.equal(await evaluate(`document.querySelector('${strip}').classList.contains('active')`), true,
+      'red dot marks the dsh-controlled pane');
     await waitFor('CLI reports direct SSH terminal control', async () =>
       (await sessionFromCli(id)).canExec === true);
     const snapshot = { ok: true, sessionId: id, connection: 'connected', upload: null };
@@ -265,6 +263,18 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       `document.querySelector(${JSON.stringify(pane)})?.textContent.includes('__fixture_shell_resumed__')`));
     assert.equal(await evaluate(`!document.querySelector('dialog[open]') && ${byId('agent-pending')}.hidden`),
       true, 'inspection and direct execution must not prompt or queue a proposal');
+
+    // Stop pauses dsh control without closing the session; Start resumes it.
+    await click(stripBtn);
+    await waitFor('takeover off after Stop', async () =>
+      (await sessionFromCli(id))?.takeover === false);
+    assert.equal(await evaluate(`!document.querySelector('${strip}').classList.contains('active')`), true,
+      'stopping clears the red dot');
+    assert.equal((await agentCli('exec', id, '--command', 'blocked')).ok, false,
+      'stopped takeover rejects further exec writes');
+    await click(stripBtn);
+    await waitFor('takeover back on after Start', async () =>
+      (await sessionFromCli(id))?.takeover === true);
 
     // A page-created file/DropEvent must never trigger an upload.
     await evaluate(`(() => {
