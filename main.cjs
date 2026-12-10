@@ -24,6 +24,7 @@ const { uploadZmodemExec } = require('./zmodem-exec.cjs');
 const { planSftpDrop, uploadSftpDrop } = require('./sftp-drop.cjs');
 const { startAgentBridge, defaultAgentDiscoveryDir } = require('./agent-bridge.cjs');
 const { createAgentControl } = require('./agent-control.cjs');
+const { captureExecResult } = require('./agent-result.cjs');
 const os = require('node:os');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -198,7 +199,7 @@ function createWindow() {
 
 // ---- typed IPC surface (invoke handlers; no arbitrary spawn/query) ----
 
-ipcMain.handle('session:create', async (event, id, request, agentInspect) => {
+ipcMain.handle('session:create', async (event, id, request) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   validateSessionId(id);
   if (sessions.size >= MAX_SESSIONS) {
@@ -292,15 +293,6 @@ ipcMain.handle('session:create', async (event, id, request, agentInspect) => {
     encoding: useCodec ? (descriptor.encoding || 'utf8') : null,
     canModem, kind: descriptor.kind, modem: null,
     builtinSsh: Boolean(descriptor.builtinSsh), sshStarting: Boolean(descriptor.builtinSsh) };
-  // One-time Local CLI status + terminal-control opt-in: granted only at
-  // creation, only for a validated built-in SSH descriptor while the bridge
-  // is live and this window is focused. Transient arg — never persisted.
-  if (agentInspect === true && descriptor.kind === 'ssh' && descriptor.builtinSsh === true
-      && agentBridge !== null
-      && (mainWindow.isFocused() || event.sender.isFocused())
-      && !(screenLock && screenLock.state().locked)) {
-    entry.agentInspectEpoch = agentEpoch;
-  }
   sessions.set(id, entry);
 
   const sendToOwner = (channel, ...args) => {
@@ -1854,6 +1846,11 @@ function agentCtl() {
         return st && st.entry === entry && st.direction === 'upload'
           && !st.abort.signal.aborted ? st.display : null;
       },
+      runResult: async (entry, command, signal) => {
+        const channel = await entry.pty.openExec(command, signal);
+        return captureExecResult(channel, signal);
+      },
+      onResult: agentNotifyResult,
       writeLine: (entry, text, sessionId) => {
         const ok = entryTextWrite(entry, text);
         if (ok === true) agentNotifySent(entry, sessionId, text);
@@ -1932,6 +1929,17 @@ function agentNotifySent(entry, sessionId, text) {
     if (!win || win.isDestroyed() || win.webContents.id !== entry.webContentsId) return;
     win.webContents.send('agent:sent', sessionId, text.slice(0, -1)); // omit the write's Enter suffix
   } catch { /* notification must never alter delivery */ }
+}
+
+function agentNotifyResult(entryId, payload, entry) {
+  try {
+    if (!payload?.clear && sessions.get(entryId) !== entry) return;
+    if (screenLock && screenLock.state().locked) return;
+    const win = mainWindow;
+    if (!win || win.isDestroyed() || win.webContents.isDestroyed()
+        || win.webContents.id !== entry.webContentsId) return;
+    win.webContents.send('agent:result', entryId, payload);
+  } catch { /* result publication is best-effort */ }
 }
 
 function agentNotifyChanged() {
@@ -2053,19 +2061,46 @@ ipcMain.on('agent:sync-sessions', (event, rows) => {
   if (agentCtl().syncSessions(rows)) agentNotifyChanged();
 });
 
-// The only path that can release a proposed line to a terminal. Typed
-// route: own main frame, unlocked epoch, and a focused window — the
-// external bridge cannot reach this handler at all.
+// Only this typed route can approve a send-only line or the fixed reviewed
+// pwd result. It requires the own unlocked frame and focused window; the
+// external bridge cannot reach this handler.
 ipcMain.handle('agent:review', (event, id, action) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   if (!mainWindow.isFocused() && !event.sender.isFocused()) {
     throw new Error('Window not focused');
   }
   if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(id)
-    || (action !== 'approve' && action !== 'reject')) {
+    || !['approve', 'approve-result', 'reject'].includes(action)) {
     return { ok: false, error: 'bad review request' };
   }
   return agentCtl().review(id, action);
+});
+
+// Per-pane takeover toggle: a trusted click on the yellow strip starts or
+// stops dsh control of this exact connection. Start grants the main-side
+// epoch; Stop deletes it. Lock, bridge disable, close, or reconnect revoke.
+ipcMain.handle('agent:takeover', (event, id, enable) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  if (!mainWindow.isFocused() && !event.sender.isFocused()) {
+    return { ok: false, error: 'window not focused' };
+  }
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(id) || typeof enable !== 'boolean') {
+    return { ok: false, error: 'bad takeover request' };
+  }
+  const entry = sessions.get(id);
+  if (!entry || entry.webContentsId !== event.sender.id
+      || entry.kind !== 'ssh' || entry.builtinSsh !== true) {
+    return { ok: false, error: 'no such built-in SSH session' };
+  }
+  if (enable) {
+    if (agentBridge === null) return { ok: false, error: 'enable Local CLI in the Agent panel first' };
+    entry.agentInspectEpoch = agentEpoch;
+  } else {
+    delete entry.agentInspectEpoch;
+    _agentCtl?.revokeGrants(id);
+  }
+  agentNotifyChanged();
+  return { ok: true, sessionId: id, takeover: enable && entry.agentInspectEpoch === agentEpoch };
 });
 
 ipcMain.handle('session:close', (event, id) => {

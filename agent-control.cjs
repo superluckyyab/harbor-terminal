@@ -8,6 +8,7 @@
 // without Electron, a PTY, or a real socket.
 
 const crypto = require('node:crypto');
+const { MAX_CAPTURE_BYTES } = require('./agent-result.cjs');
 
 const PROPOSE_MAX_BYTES = 4096;          // exact command, UTF-8
 const PENDING_MAX = 24;
@@ -15,6 +16,10 @@ const EXPIRY_MS = 10 * 60 * 1000;
 const FINISHED_MAX = 64;
 const TITLE_MAX = 64;
 const SYNC_MAX_ROWS = 32;
+const RESULT_MAX_RUNNING = 4;
+const RESULT_TIMEOUT_MS = 30_000;
+const RESULT_TTL_MS = 5 * 60 * 1000;
+const RESULT_RECEIPT_RE = /^[A-Za-z0-9_-]{32}$/;
 
 // Printable one-line commands only: no C0/C1 controls, no format/bidi
 // characters, no line/paragraph separators, no unpaired surrogates.
@@ -25,6 +30,31 @@ function validCommand(text) {
     && /\S/.test(text) // nonblank; interior whitespace is preserved verbatim
     && Buffer.byteLength(text, 'utf8') <= PROPOSE_MAX_BYTES
     && !BAD_LINE.test(text);
+}
+
+function boundedResult(value) {
+  if (!value || typeof value !== 'object') return null;
+  let left = MAX_CAPTURE_BYTES;
+  let truncated = value.truncated === true;
+  const text = (field) => {
+    const bytes = Buffer.from(typeof value[field] === 'string' ? value[field] : '', 'utf8');
+    const kept = bytes.subarray(0, left);
+    left -= kept.length;
+    if (kept.length < bytes.length) truncated = true;
+    return new TextDecoder('utf-8').decode(kept);
+  };
+  const stdout = text('stdout');
+  const stderr = text('stderr');
+  const exitCode = Number.isSafeInteger(value.exitCode) ? value.exitCode : null;
+  const signal = typeof value.signal === 'string' && /^[A-Z0-9]{1,16}$/.test(value.signal)
+    ? value.signal : null;
+  return { stdout, stderr, exitCode, signal, truncated };
+}
+
+function receiptMatches(expected, actual) {
+  if (typeof expected !== 'string' || typeof actual !== 'string'
+      || !RESULT_RECEIPT_RE.test(expected) || !RESULT_RECEIPT_RE.test(actual)) return false;
+  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(actual));
 }
 
 function sanitizeTitle(title) {
@@ -62,12 +92,18 @@ function createAgentControl({
   writeLine,         // (entry, `${command}\r`, sessionId) -> true | false | throws
   canInspect = () => false, // main-owned grant: exact live builtin-SSH entry
   getUpload = () => null,   // main-owned live upload display snapshot
+  runResult = null,         // (exact entry, abort signal) -> bounded result
+  onResult = () => {},
   now = () => Date.now(),
   expiryMs = EXPIRY_MS,
+  resultTimeoutMs = RESULT_TIMEOUT_MS,
+  resultTtlMs = RESULT_TTL_MS,
   onChanged = () => {},
 }) {
   const pending = new Map();   // id -> proposal {…, entry, status, timer}
   const finished = [];         // bounded ring of terminal statuses
+  const running = new Map();   // result proposals only; max RESULT_MAX_RUNNING
+  const active = new Map();    // unresolved runner promises, including timed-out ones
   const synced = new Map();    // sessionId -> {title, ready} from renderer
   let syncSig = '[]';
 
@@ -77,15 +113,56 @@ function createAgentControl({
   const publicRow = (p) => ({
     id: p.id, session: { ...p.session }, command: p.command,
     proposedAt: p.proposedAt, expiresAt: p.expiresAt, status: p.status,
+    resultOnly: p.resultOnly === true,
   });
 
+  const clearResultMaterial = (r) => {
+    clearTimeout(r.resultTimer);
+    r.resultTimer = null;
+    r.receipt = null;
+    r.result = null;
+    if (r.resultOnly) r.entry = null;
+  };
+  const publishResultClear = (r) => {
+    if (!r?.resultOnly || !r.entry) return;
+    try { onResult(r.sessionId, { id: r.id, clear: true }, r.entry); } catch { /* gone */ }
+  };
+  const rememberFinished = (r) => {
+    finished.push(r);
+    if (finished.length > FINISHED_MAX) {
+      const removed = finished.splice(0, finished.length - FINISHED_MAX);
+      for (const old of removed) {
+        publishResultClear(old);
+        clearResultMaterial(old);
+      }
+    }
+    onChanged();
+  };
+  const finishResultProposal = (p, status) => {
+    clearTimeout(p.timer);
+    pending.delete(p.id);
+    const record = {
+      id: p.id, sessionId: p.session.id, status,
+      entry: p.entry, receipt: p.receipt, result: null,
+      resultOnly: true,
+      resultExpiresAt: now() + resultTtlMs,
+    };
+    p.receipt = null;
+    record.resultTimer = setTimeout(() => {
+      publishResultClear(record);
+      clearResultMaterial(record);
+    }, resultTtlMs);
+    record.resultTimer.unref?.();
+    rememberFinished(record);
+    return { ok: true, id: p.id, sessionId: p.session.id, status };
+  };
+
   const finish = (p, status) => {
+    if (p.resultOnly) return finishResultProposal(p, status);
     clearTimeout(p.timer);
     pending.delete(p.id);
     p.status = status;
-    finished.push({ id: p.id, sessionId: p.session.id, status });
-    if (finished.length > FINISHED_MAX) finished.splice(0, finished.length - FINISHED_MAX);
-    onChanged();
+    rememberFinished({ id: p.id, sessionId: p.session.id, status });
     return { ok: true, id: p.id, sessionId: p.session.id, status };
   };
 
@@ -107,6 +184,8 @@ function createAgentControl({
       || remoteEndpoint(entry.remote)
       || id;
     const canPropose = entryCanPropose(entry, { ready, locked: locked() });
+    const canProposeResult = canPropose && entry?.kind === 'ssh'
+      && entry.builtinSsh === true && typeof runResult === 'function';
     const granted = inspectable(entry);
     return {
       id,
@@ -115,8 +194,12 @@ function createAgentControl({
       endpoint: entry.remote ? remoteEndpoint(entry.remote) : '',
       ready,
       canPropose,
+      canProposeResult,
       canInspect: granted,
       canExec: granted && canPropose,
+      takeover: granted,
+      canRun: granted && entry?.kind === 'ssh' && entry.builtinSsh === true
+        && typeof runResult === 'function',
     };
   };
 
@@ -143,6 +226,101 @@ function createAgentControl({
       && canInspect(entry) === true;
   }
 
+  function publishResult(run, status, result = null) {
+    if (running.get(run.id) !== run) return;
+    running.delete(run.id);
+    clearTimeout(run.runTimer);
+    const current = getEntry(run.session.id) === run.entry && !locked();
+    if (!current) {
+      run.controller.abort();
+      publishResultClear({ resultOnly: true, id: run.id, sessionId: run.session.id, entry: run.entry });
+      run.receipt = null;
+      rememberFinished({ id: run.id, sessionId: run.session.id, status: 'target-closed' });
+      return;
+    }
+    const safe = status === 'completed' ? result : null;
+    const finalStatus = status === 'completed' && safe ? 'completed' : 'outcome-unknown';
+    const record = {
+      id: run.id, sessionId: run.session.id, status: finalStatus,
+      entry: run.entry, receipt: run.receipt, result: finalStatus === 'completed' ? safe : null,
+      resultOnly: true,
+      resultExpiresAt: now() + resultTtlMs,
+    };
+    run.receipt = null;
+    record.resultTimer = setTimeout(() => {
+      publishResultClear(record);
+      clearResultMaterial(record);
+    }, resultTtlMs);
+    record.resultTimer.unref?.();
+    rememberFinished(record);
+    try {
+      onResult(run.session.id, {
+        id: run.id, command: run.command, status: finalStatus,
+        result: record.result,
+      }, run.entry);
+    } catch { /* renderer publication cannot affect the bounded result */ }
+  }
+
+  function startResult(p) {
+    if (active.size >= RESULT_MAX_RUNNING
+        || [...active.values()].some((r) => r.session.id === p.session.id)) {
+      return { ok: false, error: 'result capacity is busy' };
+    }
+    clearTimeout(p.timer);
+    pending.delete(p.id);
+    const controller = new AbortController();
+    const run = { ...p, status: 'running', controller, runTimer: null };
+    p.receipt = null;
+    running.set(run.id, run);
+    active.set(run.id, run);
+    try { onResult(run.session.id, { id: run.id, command: run.command, status: 'running', result: null }, run.entry); }
+    catch { /* renderer publication cannot affect the reviewed run */ }
+    onChanged();
+    run.runTimer = setTimeout(() => {
+      if (running.get(run.id) !== run) return;
+      controller.abort();
+      publishResult(run, 'outcome-unknown');
+    }, resultTimeoutMs);
+    run.runTimer.unref?.();
+    Promise.resolve().then(() => {
+      if (controller.signal.aborted) throw new Error('aborted');
+      return runResult(run.entry, run.command, controller.signal);
+    }).then((result) => {
+      let safe = null;
+      try { safe = boundedResult(result); } catch { /* malformed runner output */ }
+      publishResult(run, safe
+        && (Number.isSafeInteger(safe.exitCode) || safe.signal) ? 'completed' : 'outcome-unknown', safe);
+    }, () => publishResult(run, 'outcome-unknown')).finally(() => {
+      if (active.get(run.id) === run) active.delete(run.id);
+    });
+    return { ok: true, id: run.id, sessionId: run.session.id, status: 'running' };
+  }
+
+  function queueProposal(sessionId, command, entry, row, resultOnly, receipt = null) {
+    if (pending.size >= PENDING_MAX) return { ok: false, error: 'too many pending proposals' };
+    const p = {
+      id: crypto.randomUUID(),
+      session: { id: row.id, title: row.title, kind: row.kind, endpoint: row.endpoint },
+      command,
+      proposedAt: iso(),
+      expiresAt: new Date(now() + expiryMs).toISOString(),
+      status: 'pending',
+      entry, // exact identity — re-verified at review, never re-resolved
+      resultOnly,
+      receipt,
+    };
+    p.timer = setTimeout(() => {
+      if (pending.get(p.id) === p) finish(p, 'expired');
+    }, expiryMs);
+    p.timer.unref?.();
+    pending.set(p.id, p);
+    onChanged();
+    const reply = { ok: true, id: p.id, sessionId: p.session.id, status: 'pending', expiresAt: p.expiresAt };
+    return resultOnly
+      ? { ok: true, id: p.id, sessionId: p.session.id, status: 'pending', receipt: p.receipt }
+      : reply;
+  }
+
   return {
     // ---- external request surface (bridge dispatch target) ----
     handle(req) {
@@ -150,6 +328,18 @@ function createAgentControl({
       if (req.op === 'list') return { ok: true, sessions: this.list() };
       if (req.op === 'exec') return this.exec(req.sessionId, req.command);
       if (req.op === 'propose') return this.propose(req.sessionId, req.command);
+      if (req.op === 'propose-result') {
+        if (Object.keys(req).some((k) => !['v', 'token', 'op', 'sessionId', 'command'].includes(k))) {
+          return { ok: false, error: 'unsupported operation' };
+        }
+        return this.proposeResult(req.sessionId, req.command);
+      }
+      if (req.op === 'result') {
+        if (Object.keys(req).some((k) => !['v', 'token', 'op', 'id', 'receipt'].includes(k))) {
+          return { ok: false, error: 'unsupported operation' };
+        }
+        return this.result(req.id, req.receipt);
+      }
       if (req.op === 'status') return this.status(req.id);
       if (req.op === 'inspect') {
         // Metadata only: the request carries no command/path/extra keys.
@@ -204,23 +394,37 @@ function createAgentControl({
       if (!entry) return { ok: false, error: 'no such live session' };
       const row = rowFor(sessionId, entry);
       if (!row.canPropose) return { ok: false, error: 'session cannot accept proposals' };
-      if (pending.size >= PENDING_MAX) return { ok: false, error: 'too many pending proposals' };
-      const p = {
-        id: crypto.randomUUID(),
-        session: { id: row.id, title: row.title, kind: row.kind, endpoint: row.endpoint },
-        command,
-        proposedAt: iso(),
-        expiresAt: new Date(now() + expiryMs).toISOString(),
-        status: 'pending',
-        entry, // exact identity — re-verified at review, never re-resolved
-      };
-      p.timer = setTimeout(() => {
-        if (pending.get(p.id) === p) finish(p, 'expired');
-      }, expiryMs);
-      p.timer.unref?.();
-      pending.set(p.id, p);
-      onChanged();
-      return { ok: true, id: p.id, sessionId: p.session.id, status: 'pending', expiresAt: p.expiresAt };
+      return queueProposal(sessionId, command, entry, row, false);
+    },
+
+    proposeResult(sessionId, command) {
+      if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(sessionId)) {
+        return { ok: false, error: 'invalid session id' };
+      }
+      const entry = getEntry(sessionId);
+      if (!entry) return { ok: false, error: 'no such live session' };
+      const row = rowFor(sessionId, entry);
+      // Takeover active (user pressed Start on this pane): any single-line
+      // command runs immediately, without per-command review.
+      if (inspectable(entry) && row.canRun) {
+        if (!validCommand(command)) {
+          return { ok: false, error: 'command must be one printable line (<=4 KiB UTF-8)' };
+        }
+        const receipt = crypto.randomBytes(24).toString('base64url');
+        const queued = queueProposal(sessionId, command, entry, row, true, receipt);
+        if (!queued.ok) return queued;
+        const p = livePending(queued.id);
+        if (!p) return { ok: false, error: 'proposal expired' };
+        const started = startResult(p);
+        if (!started.ok) return started;
+        return { ok: true, id: queued.id, sessionId, status: started.status, receipt };
+      }
+      // No takeover: only the fixed read-only pwd diagnostic, and only
+      // after explicit per-command review inside Harbor.
+      if (command !== 'pwd') return { ok: false, error: 'only pwd can be proposed for a result without takeover' };
+      if (!row.canProposeResult) return { ok: false, error: 'session cannot accept result proposals' };
+      return queueProposal(sessionId, 'pwd', entry, row, true,
+        crypto.randomBytes(24).toString('base64url'));
     },
 
     // Scoped read-only status: connection phase plus the live native
@@ -247,20 +451,63 @@ function createAgentControl({
       if (p) {
         return { ok: true, id: p.id, sessionId: p.session.id, status: 'pending', expiresAt: p.expiresAt };
       }
+      const run = running.get(id);
+      if (run) return { ok: true, id: run.id, sessionId: run.session.id, status: 'running' };
       const f = finished.find((r) => r.id === id);
       if (f) return { ok: true, id: f.id, sessionId: f.sessionId, status: f.status };
       return { ok: false, error: 'unknown proposal' };
+    },
+
+    result(id, receipt) {
+      const unavailable = { ok: false, error: 'result unavailable' };
+      if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(id)) return unavailable;
+      const p = livePending(id);
+      if (p?.resultOnly) {
+        if (!receiptMatches(p.receipt, receipt)
+            || getEntry(p.session.id) !== p.entry || locked()) return unavailable;
+        return { ok: true, id, sessionId: p.session.id, status: 'pending' };
+      }
+      const run = running.get(id);
+      if (run) {
+        if (!receiptMatches(run.receipt, receipt)
+            || getEntry(run.session.id) !== run.entry || locked()) return unavailable;
+        return { ok: true, id, sessionId: run.session.id, status: 'running' };
+      }
+      const f = finished.find((r) => r.id === id && r.receipt);
+      if (!f) return unavailable;
+      if (now() >= f.resultExpiresAt) {
+        publishResultClear(f);
+        clearResultMaterial(f);
+        return unavailable;
+      }
+      if (!receiptMatches(f.receipt, receipt)) return unavailable;
+      if (getEntry(f.sessionId) !== f.entry || locked()) {
+        publishResultClear(f);
+        clearResultMaterial(f);
+        return unavailable;
+      }
+      const reply = { ok: true, id, sessionId: f.sessionId, status: f.status };
+      if (f.status === 'completed' && f.result) reply.result = f.result;
+      return reply;
     },
 
     // ---- renderer review route (typed IPC only, never via bridge) ----
     review(id, action) {
       const p = livePending(id);
       if (!p) {
+        if (running.has(id)) return { ok: false, error: 'already running' };
         const dup = finished.find((r) => r.id === id);
         return { ok: false, error: dup ? `already ${dup.status}` : 'unknown proposal' };
       }
       if (p.dispatching) return { ok: false, error: 'review already in progress' };
       if (action === 'reject') return finish(p, 'rejected');
+      if (p.resultOnly) {
+        if (action !== 'approve-result') return { ok: false, error: 'wrong approval action' };
+        const entry = getEntry(p.session.id);
+        if (entry !== p.entry) return finish(p, 'target-closed');
+        if (!rowFor(p.session.id, entry).canProposeResult) return finish(p, 'not-run');
+        return startResult(p);
+      }
       if (action !== 'approve') return { ok: false, error: 'unknown action' };
       // Re-verify the exact entry object and full eligibility at click
       // time — a closed/replaced/busy target can never receive the line.
@@ -307,12 +554,62 @@ function createAgentControl({
       for (const [pid, p] of [...pending]) {
         if (p.session.id === sessionId) finish(p, 'target-closed');
       }
+      for (const run of [...running.values()]) {
+        if (run.session.id !== sessionId) continue;
+        running.delete(run.id);
+        clearTimeout(run.runTimer);
+        run.controller.abort();
+        run.receipt = null;
+        publishResultClear({ resultOnly: true, id: run.id, sessionId, entry: run.entry });
+        rememberFinished({ id: run.id, sessionId, status: 'target-closed' });
+      }
+      for (const record of finished) {
+        if (record.sessionId === sessionId) {
+          publishResultClear(record);
+          clearResultMaterial(record);
+        }
+      }
+    },
+
+    // Takeover stopped for a live session: abort in-flight result runs and
+    // wipe receipt/result material so nothing more can be fetched. Send-only
+    // proposal state is unaffected — their gates are re-checked per call.
+    revokeGrants(sessionId) {
+      for (const run of [...running.values()]) {
+        if (run.session.id !== sessionId) continue;
+        running.delete(run.id);
+        clearTimeout(run.runTimer);
+        run.controller.abort();
+        run.receipt = null;
+        publishResultClear({ resultOnly: true, id: run.id, sessionId, entry: run.entry });
+        rememberFinished({ id: run.id, sessionId, status: 'canceled' });
+      }
+      for (const record of finished) {
+        if (record.sessionId === sessionId) {
+          publishResultClear(record);
+          clearResultMaterial(record);
+        }
+      }
+      for (const p of pending.values()) {
+        if (p.session.id === sessionId && p.resultOnly) p.receipt = null;
+      }
     },
 
     // Bridge revoked (disable/lock/destroy/quit): pending die and the
     // in-memory finished statuses go with them — nothing is persisted.
     clearPending() {
       for (const [pid, p] of [...pending]) finish(p, 'expired');
+      for (const run of running.values()) {
+        clearTimeout(run.runTimer);
+        run.controller.abort();
+        run.receipt = null;
+        try { onResult(run.session.id, { id: run.id, clear: true }, run.entry); } catch { /* gone */ }
+      }
+      running.clear();
+      for (const record of finished) {
+        publishResultClear(record);
+        clearResultMaterial(record);
+      }
       finished.length = 0;
     },
 
@@ -321,8 +618,22 @@ function createAgentControl({
     },
 
     destroy() {
-      for (const p of pending.values()) clearTimeout(p.timer);
+      for (const p of pending.values()) {
+        clearTimeout(p.timer);
+        p.receipt = null;
+      }
       pending.clear();
+      for (const run of running.values()) {
+        clearTimeout(run.runTimer);
+        run.controller.abort();
+        run.receipt = null;
+        try { onResult(run.session.id, { id: run.id, clear: true }, run.entry); } catch { /* gone */ }
+      }
+      running.clear();
+      for (const record of finished) {
+        publishResultClear(record);
+        clearResultMaterial(record);
+      }
     },
   };
 }
@@ -330,4 +641,5 @@ function createAgentControl({
 module.exports = {
   createAgentControl, validCommand, sanitizeTitle, remoteEndpoint, entryCanPropose,
   PROPOSE_MAX_BYTES, PENDING_MAX, EXPIRY_MS, FINISHED_MAX, TITLE_MAX,
+  RESULT_MAX_RUNNING, RESULT_TIMEOUT_MS, RESULT_TTL_MS,
 };

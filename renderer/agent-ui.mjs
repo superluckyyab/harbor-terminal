@@ -8,9 +8,8 @@ const shortId = (id) => (typeof id === 'string' ? id.slice(0, 8) : '');
 // Human-friendly status text; internal status values stay machine-stable.
 const statusText = (s) => (s === 'delivery-unknown' ? 'Delivery unconfirmed' : s);
 
-// A record is review-eligible only while it is the same live writable
-// terminal it was proposed for — no retargeting, no busy/conflicting
-// input stream, no modal or lock, and never an alternate-screen program.
+// A send proposal needs the same live writable terminal, with no busy or
+// conflicting input stream, modal, lock, or alternate-screen program.
 function recordEligible(t, hooks) {
   return t && !t.disposed && !t.exited && t.sessionReady
     && !t.localMode && !t.readOnly
@@ -19,6 +18,12 @@ function recordEligible(t, hooks) {
     && !hooks.senderJobFor(t.id) && !hooks.modemBusy(t)
     && !hooks.anyDialogOpen() && !hooks.isLocked()
     && t.term?.buffer?.active?.type === 'normal';
+}
+
+function resultRecordEligible(t, hooks) {
+  return t && !t.disposed && !t.exited && t.sessionReady
+    && t.kind === 'ssh' && t.request?.sshClient === 'builtin'
+    && !hooks.anyDialogOpen() && !hooks.isLocked();
 }
 
 export function initAgentDock({ $, api, hooks }) {
@@ -69,19 +74,28 @@ export function initAgentDock({ $, api, hooks }) {
       row.className = 'agent-prop';
       const meta = document.createElement('div');
       meta.className = 'agent-meta';
-      meta.textContent = `${p.session.title} — ${p.session.kind}${p.session.endpoint ? ` ${p.session.endpoint}` : ''} · #${shortId(p.session.id)} · ${fmtTime(p.proposedAt)}`;
+      meta.textContent = `${p.session.title} — ${p.session.kind}${p.session.endpoint ? ` ${p.session.endpoint}` : ''} · ${p.resultOnly ? p.session.id : `#${shortId(p.session.id)}`} · ${fmtTime(p.proposedAt)}`;
       meta.title = p.session.id;
       const pre = document.createElement('pre');
       pre.className = 'agent-cmd';
       pre.dir = 'ltr';
       pre.textContent = p.command;
+      if (p.resultOnly) {
+        const disclosure = document.createElement('div');
+        disclosure.className = 'agent-result-disclosure';
+        disclosure.textContent = 'This runs only the fixed read-only pwd diagnostic in a separate SSH channel after approval. It will not be typed into the terminal; pwd reports that shell’s working directory (often the login home), not the interactive pane’s cd state. Its bounded output is shown in the pinned pane and returned to the CLI.';
+        row.append(meta, pre, disclosure);
+      } else {
+        row.append(meta, pre);
+      }
       const actions = document.createElement('div');
       actions.className = 'agent-actions';
       const approve = document.createElement('button');
       approve.type = 'button';
-      approve.className = 'btn btn-primary agent-approve';
+      approve.className = p.resultOnly
+        ? 'btn btn-primary agent-approve-result' : 'btn btn-primary agent-approve';
       approve.dataset.id = p.id;
-      approve.textContent = 'Approve & send';
+      approve.textContent = p.resultOnly ? 'Run & share result with CLI' : 'Approve & send';
       approve.disabled = p.session.id !== selectedId;
       const reject = document.createElement('button');
       reject.type = 'button';
@@ -93,9 +107,10 @@ export function initAgentDock({ $, api, hooks }) {
       pick.type = 'button';
       pick.className = 'btn agent-select';
       pick.dataset.sid = p.session.id;
+      pick.dataset.id = p.id;
       pick.textContent = 'Show terminal';
       actions.prepend(pick);
-      row.append(meta, pre, actions);
+      row.append(actions);
       pendingEl.appendChild(row);
     }
   }
@@ -149,29 +164,35 @@ export function initAgentDock({ $, api, hooks }) {
         return;
       }
       selectedId = pick.dataset.sid;
-      hooks.setStatus('Check the pinned terminal is at an idle shell prompt before approving.');
+      const selectedProposal = state?.proposals.find((p) => p.id === pick.dataset.id);
+      hooks.setStatus(selectedProposal?.resultOnly
+        ? 'The fixed pwd check runs in a separate SSH shell; it does not use the interactive prompt.'
+        : 'Check the pinned terminal is at an idle shell prompt before approving.');
       say('');
       render();
       return;
     }
-    const btn = e.target.closest?.('.agent-approve, .agent-reject');
+    const btn = e.target.closest?.('.agent-approve, .agent-approve-result, .agent-reject');
     if (!btn || !e.isTrusted || btn.disabled) return;
     const p = state?.proposals.find((x) => x.id === btn.dataset.id);
     if (!p) return;
-    const action = btn.classList.contains('agent-approve') ? 'approve' : 'reject';
-    if (action === 'approve') {
-      // The approve gesture only ever releases a line to the terminal the
-      // user has explicitly selected — a proposal for another tab can
-      // never be implicitly approved.
+    const action = btn.classList.contains('agent-approve')
+      ? 'approve' : (btn.classList.contains('agent-approve-result') ? 'approve-result' : 'reject');
+    if (action !== 'reject') {
+      // Approval is scoped to the explicitly selected pinned session; a
+      // proposal for another tab can never be implicitly approved.
       if (p.session.id !== selectedId) {
         say('Show this proposal’s pinned terminal first.', true);
         return;
       }
       const rec = hooks.findRecord(p.session.id);
-      if (!recordEligible(rec, hooks)) {
-        // Transient busy/modal state is a message, not a stale-disabled
-        // button — the user can retry once the target is idle again.
-        say('Target is busy or unavailable — check it is at an idle prompt and retry.', true);
+      const eligible = p.resultOnly ? resultRecordEligible(rec, hooks) : recordEligible(rec, hooks);
+      if (!eligible) {
+        // Transient unavailability is a message, not a stale-disabled
+        // button; send proposals can be retried once the target is idle.
+        say(p.resultOnly
+          ? 'The pinned SSH session is unavailable or Harbor is locked.'
+          : 'Target is busy or unavailable — check it is at an idle prompt and retry.', true);
         render();
         return;
       }
@@ -181,10 +202,9 @@ export function initAgentDock({ $, api, hooks }) {
       if (r && r.ok === true) {
         const bits = [statusText(r.status)];
         if (r.reason) bits.push(`(${r.reason})`);
-        hooks.setStatus(`${action === 'approve' ? 'Reviewed' : 'Rejected'}: ${bits.join(' ')}`,
-          r.status !== 'sent' && r.status !== 'rejected');
-        // Success clears the transient panel guidance (e.g. the idle-prompt
-        // reminder left by Show terminal); failures stay in the panel.
+        hooks.setStatus(`${action === 'reject' ? 'Rejected' : 'Reviewed'}: ${bits.join(' ')}`,
+          r.status !== 'sent' && r.status !== 'rejected' && r.status !== 'running');
+        // Success clears transient panel guidance; failures stay in the panel.
         say('');
       } else {
         say((r && r.error) || 'Review failed.', true);

@@ -7,6 +7,9 @@
 //   node harbor-agent.cjs [--connection FILE] exec SESSION_ID --stdin
 //   node harbor-agent.cjs [--connection FILE] propose SESSION_ID --command LINE
 //   node harbor-agent.cjs [--connection FILE] propose SESSION_ID --stdin
+//   node harbor-agent.cjs [--connection FILE] propose-result SESSION_ID --command LINE
+//   node harbor-agent.cjs [--connection FILE] run SESSION_ID --command LINE
+//   node harbor-agent.cjs [--connection FILE] result PROPOSAL_ID --receipt TOKEN
 //   node harbor-agent.cjs [--connection FILE] status PROPOSAL_ID
 //   node harbor-agent.cjs [--connection FILE] inspect SESSION_ID
 // Without --connection, the app-private discovery registry under
@@ -37,12 +40,19 @@ const USAGE = `Usage:
   node harbor-agent.cjs --diagnose list
   node harbor-agent.cjs [--connection FILE] exec SESSION_ID (--command LINE | --stdin)
   node harbor-agent.cjs [--connection FILE] propose SESSION_ID (--command LINE | --stdin)
+  node harbor-agent.cjs [--connection FILE] propose-result SESSION_ID (--command LINE | --stdin)
+  node harbor-agent.cjs [--connection FILE] run SESSION_ID (--command LINE | --stdin)
+  node harbor-agent.cjs [--connection FILE] result PROPOSAL_ID --receipt TOKEN
   node harbor-agent.cjs [--connection FILE] status PROPOSAL_ID
   node harbor-agent.cjs [--connection FILE] inspect SESSION_ID
 Prints JSON to stdout. exec immediately sends a command to a built-in SSH
-terminal authorized for Local CLI control at Connect. propose queues a command
-for review in Harbor. inspect reads connection/upload status for authorized
-sessions. Without --connection, exactly one running bridge is auto-discovered
+terminal authorized for Local CLI control. propose queues a command
+for review in Harbor. run starts a command on a takeover-enabled pane (the
+user pressed Start in Harbor) and waits for its bounded result; without
+takeover it queues for user approval like propose-result. result retrieves
+a bounded result with the receipt returned only by the initial response.
+inspect reads connection/upload status for authorized sessions.
+Without --connection, exactly one running bridge is auto-discovered
 from ~/.harbor-terminal/agent-v1. Use a genuine Node.js executable, not the
 Harbor GUI's embedded runtime. Download Skill in Harbor to refresh this CLI.
 If PowerShell splits a proposed command into extra arguments, pass it with
@@ -374,6 +384,26 @@ function parseArgs(argv) {
     }
     throw new Error(USAGE);
   }
+  if ((op === 'propose-result' || op === 'run') && args.length >= 3) {
+    const sessionId = args[1];
+    if (args[2] === '--command' && args.length === 4) {
+      if (!proposalIsValid(args[3])) {
+        throw new Error('command must be one printable, nonblank line (<=4 KiB UTF-8)');
+      }
+      return { connectionFile, req: { op: 'propose-result', sessionId, command: args[3] }, wait: op === 'run' };
+    }
+    if (args[2] === '--stdin' && args.length === 3) {
+      return { connectionFile, stdin: true, req: { op: 'propose-result', sessionId }, wait: op === 'run' };
+    }
+    throw new Error(USAGE);
+  }
+  if (op === 'result') {
+    if (args.length !== 4 || !/^[A-Za-z0-9_-]{8,64}$/.test(args[1])
+        || args[2] !== '--receipt' || !/^[A-Za-z0-9_-]{32}$/.test(args[3])) {
+      throw new Error('invalid result request');
+    }
+    return { connectionFile, req: { op, id: args[1], receipt: args[3] } };
+  }
   if (op === 'inspect' && args.length === 2) {
     return { connectionFile, req: { op: 'inspect', sessionId: args[1] } };
   }
@@ -393,6 +423,10 @@ async function main() {
   catch (err) { fail(err.message, 2); return; }
   if (parsed.help) { process.stdout.write(`${USAGE}\n`); return; }
   if (parsed.stdin) parsed.req.command = await readStdin();
+  if (parsed.req.op === 'propose-result' && !proposalIsValid(parsed.req.command)) {
+    fail('command must be one printable, nonblank line (<=4 KiB UTF-8)', 2);
+    return;
+  }
   // Keep standalone proposal validation in sync with agent-control.cjs:
   // the server remains authoritative, but malformed input should fail
   // before discovery opens any bridge connection.
@@ -457,9 +491,24 @@ async function main() {
     }
     ({ endpoint, token } = responding[0]);
   }
-  const reply = await request(endpoint, token, parsed.req);
+  let reply = await request(endpoint, token, parsed.req);
+  if (parsed.wait && reply && reply.ok === true && reply.receipt) {
+    const deadline = Date.now() + 40000;
+    while (reply.status === 'pending' || reply.status === 'running') {
+      if (Date.now() >= deadline) break;
+      await new Promise((r) => setTimeout(r, 500));
+      const next = await request(endpoint, token,
+        { op: 'result', id: reply.id, receipt: reply.receipt });
+      if (!next || next.ok !== true) break;
+      reply = { ...next, receipt: undefined };
+    }
+  }
+  if (parsed.wait && reply && typeof reply === 'object') delete reply.receipt;
   process.stdout.write(`${JSON.stringify(reply)}\n`);
-  if (!reply || reply.ok !== true) process.exitCode = 1;
+  if (!reply || reply.ok !== true
+      || (parsed.wait && (reply.status === 'pending' || reply.status === 'running'))) {
+    process.exitCode = 1;
+  }
 }
 
 if (require.main === module) {

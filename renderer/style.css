@@ -233,6 +233,35 @@ body {
   flex: 1 1 auto; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.takeover-strip {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 6px;
+  padding: 1px 8px; background: #6b5a00; border-bottom: 1px solid var(--border);
+  color: #ffe9a8; font-size: 11px; min-height: 18px;
+}
+.takeover-strip.active { background: #7a5c00; }
+.takeover-dot { width: 8px; height: 8px; border-radius: 50%; background: #8a8577; flex: 0 0 auto; }
+.takeover-strip.active .takeover-dot { background: #ff4d4d; box-shadow: 0 0 4px #ff4d4d; }
+.takeover-label { font-weight: 600; letter-spacing: .3px; }
+.takeover-spacer { flex: 1; }
+.takeover-btn {
+  border: 1px solid #c8ad4e; background: rgba(0,0,0,.25); color: #ffe9a8;
+  font: inherit; padding: 0 10px; line-height: 14px; cursor: default;
+}
+.takeover-btn:disabled { opacity: .5; }
+.takeover-btn:hover:not(:disabled) { background: rgba(0,0,0,.45); }
+.takeover-strip.active .takeover-btn { border-color: #e05b5b; color: #ffc9c9; }
+
+.agent-result-view {
+  flex: 0 0 auto; max-height: 150px; min-width: 0; overflow: hidden;
+  border-bottom: 1px solid var(--border); background: var(--chrome);
+  color: var(--text); font: var(--ui-font-size) Menlo, Consolas, monospace;
+}
+.agent-result-view[hidden] { display: none; }
+.agent-result-view > summary { padding: 3px 8px; color: var(--muted); cursor: default; }
+.agent-result-body { max-height: 118px; overflow: auto; padding: 0 8px 6px; }
+.agent-result-body pre {
+  margin: 2px 0 6px; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext;
+}
 
 /* ---------- bottom dock ---------- */
 .dock-bottom {
@@ -1146,6 +1175,7 @@ body.dock-dragging:has(.grip-bottom.dragging, .grip-left-split.dragging) { curso
 .agent-cmd { margin: 0; padding: 4px 6px; background: var(--bg); border: 1px solid var(--border);
   font: var(--ui-font-size)/1.4 ui-monospace, Menlo, monospace; white-space: pre-wrap;
   overflow-wrap: anywhere; user-select: text; max-height: 120px; overflow-y: auto; }
+.agent-result-disclosure { color: var(--muted); font-size: 11px; }
 .agent-actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
 .agent-body > * { flex-shrink: 0; }
 .agent-msg:not(:empty) { min-height: 1em; overflow-wrap: anywhere; }

@@ -16,6 +16,7 @@ import { initSshAuth } from './ssh-auth-ui.mjs';
 import { attachShellOutline } from './shell-outline.mjs';
 import { createTypedCommandRecorder } from './typed-outline.mjs';
 import { createAgentSentView } from './agent-sent-view.mjs';
+import { createAgentResultView } from './agent-result-view.mjs';
 import { installDockResizers, fontShortcut, normalizeFontSize, DEFAULT_FONT_SIZE, TERMINAL_FONT_KEY, cleanDockTabs, DOCK_TAB_KEY } from './workbench.mjs';
 import { createTransferDock } from './transfer-dock.mjs';
 import { MOUSE_PREFS_KEY, MOUSE_PREFS, parseMousePrefs } from './terminal-mouse.mjs';
@@ -36,7 +37,6 @@ const protocolEl = $('protocol');
 const hostInput = $('host');
 const userInput = $('user');
 const portInput = $('port');
-const agentInspectConsent = $('agent-inspect-consent');
 const deviceEl = $('device');
 const baudEl = $('baud');
 const plaintextWarning = $('plaintext-warning');
@@ -427,7 +427,6 @@ function applyProfile(prof, name = '') {
   // config/known_hosts usage don't change under it.
   $('ssh-client').value = prof.sshClient === 'openssh' || (name && !prof.sshClient)
     ? 'openssh' : 'builtin';
-  clearInspectConsent(); // profile/client just changed — never inherit a tick
   // In-schema but unsupported here: keep it visible+selected as a flagged
   // option; buildRequest refuses it inline until the user picks another.
   const platform2 = window.harbor.isMac ? 'darwin' : 'win32';
@@ -500,7 +499,6 @@ function applyProtocolVisibility() {
       (f === 'sshclient' && proto !== 'ssh');
   }
   $('ssh-client-note').hidden = proto !== 'ssh';
-  syncInspectOption();
   // Encoding options: PTY kinds only expose legacy encodings where the
   // platform can deliver raw bytes (ConPTY is UTF-8 only); tcp/telnet/
   // serial byte transports always offer the full list. Rebuilt per
@@ -564,11 +562,8 @@ for (const el2 of [hostInput, portInput, deviceEl, userInput,
                    $('jump-host'), $('jump-port'), $('jump-user'), $('tmux-name')]) {
   el2.addEventListener('input', syncAutoBinding);
   el2.addEventListener('change', syncAutoBinding);
-  el2.addEventListener('input', clearInspectConsent);
-  el2.addEventListener('change', clearInspectConsent);
 }
 $('ssh-client').addEventListener('change', syncAutoBinding);
-$('ssh-client').addEventListener('change', clearInspectConsent);
 // Switching the SSH client changes which encodings the transport can
 // transcode; flag a now-unsupported saved choice instead of silently
 // switching it (buildRequest refuses it inline).
@@ -590,7 +585,6 @@ $('f-onekey').addEventListener('change', () => {
   autoBoundId = null;
   manualOneKey = true;
   sshOneKeyTarget = $('f-onekey').value ? sshOneKeyEndpoint() : null;
-  clearInspectConsent();
 });
 
 // ---------- tunnels dialog ----------
@@ -690,7 +684,6 @@ function openModal(opener, profileSelection = null) {
 }
 
 function closeModal() {
-  clearInspectConsent();
   if (modalOverlay.open) modalOverlay.close();
   if (modalOpener && modalOpener.focus) {
     try { modalOpener.focus(); } catch { /* gone */ }
@@ -739,25 +732,6 @@ async function refreshDevices() {
   } catch (err) {
     setStatus(`Serial enumeration failed: ${err.message}`, true);
   }
-}
-
-// One-time Local CLI status + terminal-control opt-in: visible only for
-// built-in SSH while the Agent bridge is enabled; unchecked on any endpoint,
-// client, or key change.
-function clearInspectConsent() {
-  agentInspectConsent.checked = false;
-  syncInspectOption();
-}
-function syncInspectOption() {
-  const row = $('agent-inspect-option');
-  const box = agentInspectConsent;
-  if (!row || !box) return;
-  const proto = protocolEl.value;
-  const builtin = proto === 'ssh' && $('ssh-client').value === 'builtin';
-  const enabled = builtin && agentDock?.isEnabled?.() === true;
-  row.hidden = !builtin;
-  box.disabled = !enabled;
-  if (!enabled) box.checked = false;
 }
 
 function buildRequest() {
@@ -1595,7 +1569,37 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   trigBanner.hidden = true;
   pane.appendChild(trigBanner);
   const agentSentView = request.type === 'tunnel' ? null : createAgentSentView(document);
+  const agentResultView = request.type === 'ssh' && request.sshClient === 'builtin'
+    ? createAgentResultView(document) : null;
+  // Takeover strip: always visible on built-in SSH panes. Yellow bar, red
+  // dot while dsh controls this connection, Stop/Start on the right.
+  const takeoverStrip = request.type === 'ssh' && request.sshClient === 'builtin'
+    ? document.createElement('div') : null;
+  let takeoverBtn = null;
+  if (takeoverStrip) {
+    takeoverStrip.className = 'takeover-strip';
+    const dot = document.createElement('span');
+    dot.className = 'takeover-dot';
+    const label = document.createElement('span');
+    label.className = 'takeover-label';
+    const spacer = document.createElement('span');
+    spacer.className = 'takeover-spacer';
+    takeoverBtn = document.createElement('button');
+    takeoverBtn.type = 'button';
+    takeoverBtn.className = 'takeover-btn';
+    takeoverStrip.append(dot, label, spacer, takeoverBtn);
+    pane.prepend(takeoverStrip);
+  }
+  const updateTakeoverStrip = (active) => {
+    if (!takeoverStrip) return;
+    takeoverStrip.classList.toggle('active', active === true);
+    takeoverStrip.querySelector('.takeover-label').textContent = active === true
+      ? 'dsh takeover' : 'dsh control off';
+    takeoverBtn.textContent = active === true ? 'Stop' : 'Start';
+  };
+  updateTakeoverStrip(false);
   if (agentSentView) pane.appendChild(agentSentView.element);
+  if (agentResultView) pane.appendChild(agentResultView.element);
   pane.appendChild(termHost);
 
   const li = document.createElement('li');
@@ -1639,7 +1643,8 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     kind: request.type, zone,
     disposed: false, exited: false, sessionReady: false,
     cleanupFns: [], bookmarks: [], typedEntries: [], resizeObserver: null,
-    shellOutline: null, typedOutline: null, agentSentView,
+    shellOutline: null, typedOutline: null, agentSentView, agentResultView,
+    takeoverStrip, updateTakeoverStrip, takeoverActive: false,
   };
   if (['local', 'ssh', 'tmux'].includes(record.kind)) {
     try {
@@ -1684,6 +1689,62 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       });
       record.cleanupFns.push(() => { if (record.typedOutline) record.typedOutline.dispose(); });
     } catch { record.typedOutline = null; }
+  }
+  if (agentResultView) {
+    try {
+      record.cleanupFns.push(window.harbor.onAgentResult(id, (payload) => {
+        if (payload?.clear) { agentResultView.clear(payload.id); return; }
+        if (!record.disposed && !record.exited && record.sessionReady
+            && !document.body.classList.contains('screen-is-locked')) {
+          agentResultView.show(payload);
+        }
+      }));
+    } catch { /* preload without reviewed result events */ }
+  }
+  if (takeoverBtn) {
+    takeoverBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted || record.disposed || record.exited) return;
+      const want = !record.takeoverActive;
+      takeoverBtn.disabled = true;
+      window.harbor.agentTakeover(id, want).then((r) => {
+        if (record.disposed) return;
+        if (r && r.ok === true) {
+          record.takeoverActive = r.takeover === true;
+          updateTakeoverStrip(record.takeoverActive);
+          setStatus(want ? `dsh takeover started for ${record.title}.`
+            : `dsh takeover stopped for ${record.title}.`);
+        } else {
+          setStatus(`dsh takeover ${want ? 'start' : 'stop'} failed: ${(r && r.error) || 'unavailable'}.`, true);
+        }
+      }).catch((err) => {
+        if (!record.disposed) setStatus(`dsh takeover failed: ${err && err.message ? err.message : err}`, true);
+      }).finally(() => { takeoverBtn.disabled = false; });
+    });
+  }
+  if (agentResultView) {
+    // Echo takeover runs into the terminal scrollback so the user sees the
+    // command and its real output where the remote responded — sanitized
+    // to printable text, never fed to the shell, never parsed as escapes.
+    const showInTerm = (line) => {
+      if (record.disposed || record.exited || term.buffer.active.type !== 'normal') return;
+      try {
+        const safe = String(line).replace(/[^\t\x20-\x7e\u00a0-\uffff]/g, ' ');
+        term.write(`\r\n\x1b[33m${safe}\x1b[0m\r\n`);
+      } catch { /* terminal gone */ }
+    };
+    record.cleanupFns.push(window.harbor.onAgentResult(id, (payload) => {
+      if (payload?.clear || document.body.classList.contains('screen-is-locked')) return;
+      if (payload.status === 'running') {
+        showInTerm(`[dsh] $ ${String(payload.command || '').slice(0, 500)}`);
+      } else if (payload.status === 'completed' && payload.result) {
+        const r = payload.result;
+        const body = `${r.stdout || ''}${r.stderr ? `\n${r.stderr}` : ''}`;
+        for (const ln of body.split('\n').slice(0, 200)) showInTerm(ln.slice(0, 2000));
+        showInTerm(`[dsh] exit ${r.exitCode === null ? '?' : r.exitCode}${r.signal ? ` (${r.signal})` : ''}${r.truncated ? ' — output truncated' : ''}`);
+      } else if (payload.status) {
+        showInTerm(`[dsh] ${payload.status}`);
+      }
+    }));
   }
   if (record.kind !== 'tunnel') {
     try {
@@ -1739,6 +1800,9 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       if (record.accountArm) record.accountArm.stop();
       record.exited = true;
       record.sessionReady = false;
+      record.agentResultView?.clear();
+      record.takeoverActive = false;
+      record.updateTakeoverStrip?.(false);
       if (zBar.dataset.owner === id) clearAutoZBar();
       refreshDropTargets();
       if (record.syncChannel) { record.syncChannel = null; updateSyncBadge(record); }
@@ -1994,7 +2058,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     () => sshAuth.close(id, null),
   );
   try {
-    const result = await window.harbor.createSession(id, request, uiOpts.agentInspect === true);
+    const result = await window.harbor.createSession(id, request);
     if (record.disposed) {
       window.harbor.close(id).catch(() => {});
       return;
@@ -3707,15 +3771,6 @@ $('connect-form').addEventListener('submit', async (e) => {
     setStatus(error, true);
     return;
   }
-  // Consent is captured only for a validated built-in SSH request from a
-  // trusted gesture while the dialog is actually open — synthetic submits
-  // and every non-SSH/builtin path stay ungranted.
-  const agentInspect = modalOverlay.open === true
-    && e.isTrusted === true
-    && navigator.userActivation?.isActive === true
-    && request.type === 'ssh' && request.sshClient === 'builtin'
-    && agentInspectConsent.checked === true
-    && agentInspectConsent.disabled !== true;
   hideConnectError();
   if (accountEntry) {
     // Collect per-connection replies BEFORE spawning; Cancel returns to
@@ -3726,13 +3781,12 @@ $('connect-form').addEventListener('submit', async (e) => {
     closeModal(); // close first so the replies can never linger in an open form
     createTab(request, title, 'center', {
       displayTitle,
-      agentInspect,
       account: { rules: accountEntry.rules, responses },
     });
     return;
   }
   closeModal();
-  createTab(request, title, 'center', { displayTitle, agentInspect });
+  createTab(request, title, 'center', { displayTitle });
 });
 
 $('profile-select').addEventListener('change', () => { /* selection only; Load applies */ });
@@ -4796,6 +4850,9 @@ const screenLockUI = initScreenLockUI({
     historyGen += 1;
     for (const rec of [...centerTabs.values(), ...bottomTabs.values()]) {
       rec.agentSentView?.clear();
+      rec.agentResultView?.clear();
+      rec.takeoverActive = false;
+      rec.updateTakeoverStrip?.(false);
       if (rec.accountArm) rec.accountArm.stop();
       cancelSendTrigger(rec, { silent: true });
       if (rec.syncChannel) { rec.syncChannel = null; updateSyncBadge(rec); }
@@ -4829,10 +4886,26 @@ const screenLockUI = initScreenLockUI({
   },
 });
 
+// Keep pane strips truthful when the bridge dies or state changes elsewhere.
+window.harbor.onAgentChanged?.(() => {
+  void window.harbor.agentState?.().then((state) => {
+    if (!state) return;
+    const rows = new Map((state.sessions || []).map((r) => [r.id, r]));
+    for (const rec of [...centerTabs.values(), ...bottomTabs.values()]) {
+      if (!rec.takeoverStrip) continue;
+      const on = rows.get(rec.id)?.takeover === true;
+      if (on !== rec.takeoverActive) {
+        rec.takeoverActive = on;
+        rec.updateTakeoverStrip(on);
+      }
+    }
+  }).catch(() => {});
+});
+
 agentDock = initAgentDock({
   $, api: window.harbor,
   hooks: {
-    onStateChanged: () => syncInspectOption(),
+    onStateChanged: () => {},
     findRecord: (id) => centerTabs.get(id) ?? bottomTabs.get(id) ?? null,
     // Focus the exact tab the user selected — never a nearest substitute.
     focusRecord: (id) => {

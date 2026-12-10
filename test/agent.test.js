@@ -82,7 +82,7 @@ test('list: only primitive safe fields, no request/credential paths', () => {
   const rows = ctl.list();
   assert.equal(rows.length, 6);
   for (const r of rows) {
-    assert.deepEqual(Object.keys(r).sort(), ['canExec', 'canInspect', 'canPropose', 'endpoint', 'id', 'kind', 'title']);
+    assert.deepEqual(Object.keys(r).sort(), ['canExec', 'canInspect', 'canPropose', 'canProposeResult', 'canRun', 'endpoint', 'id', 'kind', 'takeover', 'title']);
   }
   const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
   assert.equal(byId[sid(1)].canPropose, true);

@@ -61,6 +61,13 @@ contextBridge.exposeInMainWorld('harbor', {
     ? ipcRenderer.invoke('agent:download-skill')
     : Promise.reject(new Error('Download requires a user gesture')),
   agentSyncSessions: (rows) => ipcRenderer.send('agent:sync-sessions', rows),
+  agentTakeover: (id, enable) => {
+    if (typeof navigator !== 'undefined' && navigator.userActivation
+      && navigator.userActivation.isActive === false) {
+      return Promise.reject(new Error('Takeover requires a user gesture'));
+    }
+    return ipcRenderer.invoke('agent:takeover', id, enable === true);
+  },
   agentReview: (id, action) => {
     if (typeof navigator !== 'undefined' && navigator.userActivation
       && navigator.userActivation.isActive === false) {
@@ -148,6 +155,7 @@ contextBridge.exposeInMainWorld('harbor', {
   // Accepted agent command published to the owning session's Outline
   // recorder after the wire write was accepted — text only, no paths.
   onAgentSent: (id, cb) => subscribe('agent:sent', id, cb),
+  onAgentResult: (id, cb) => subscribe('agent:result', id, cb),
   onAutoZ: (cb) => {
     if (typeof cb !== 'function') throw new Error('callback required');
     const receive = (_event, payload) => cb(payload);
