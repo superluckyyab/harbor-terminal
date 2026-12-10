@@ -256,7 +256,7 @@ npm run dist      # electron-builder ZIP for the current platform
 
 Output lands in `dist/`:
 
-- macOS: `dist/Harbor-Terminal-<version>-macos-arm64.zip`
+- macOS (local build): `dist/Harbor-Terminal-<version>-macos-arm64.zip`
 - Windows: `dist/Harbor-Terminal-<version>-windows-x64.zip` (built on
   Windows runners; the zip target is supported by electron-builder)
 
@@ -269,42 +269,44 @@ warnings (right-click → Open, or `xattr -dr com.apple.quarantine`).
 
 ## CI & releases
 
-`.github/workflows/build.yml` builds both platforms on a matching preview tag
-(`v<version>` for `x.y.z-dev.N`) or on manual dispatch.
+`.github/workflows/build.yml` packages Windows x64 on a matching preview tag
+(`v<version>` for `x.y.z-dev.N`) or on manual dispatch. macOS packages can be
+built locally but are not part of the CI release pipeline.
 
 1. **preflight** (Ubuntu): validates the package version and rejects a
    preview tag whose `v<version>` does not match the checked-out version. A
    manual release requires `main` and a version with a prerelease suffix
    unless a stable release with a numeric `x.y.z` version is requested.
-2. **package** (Windows x64, macOS ARM64): runs `npm ci`, tests, bundling,
-   and `electron-builder --publish never`; extracts each ZIP and checks that
-   the packaged app opens New Session, OneKeys, and Screen Lock, runs a
+2. **package** (Windows x64): runs `npm ci`, tests, bundling, and
+   `electron-builder --win --x64 --publish never`; extracts the ZIP and checks
+   that the packaged app opens New Session, OneKeys, and Screen Lock, runs a
    local Shell command, and passes built-in SSH and lrzsz transfer checks
    before uploading the ZIP.
-3. **release** (Ubuntu): downloads both ZIPs, verifies their integrity, and
+3. **release** (Ubuntu): downloads the ZIP, verifies its integrity, and
    generates `SHA256SUMS.txt`. A tag build publishes its draft prerelease. A
-   manual release refuses an existing tag and includes both ZIPs and the
+   manual release refuses an existing tag and includes the ZIP and the
    manifest. Neither mode clobbers existing releases or
    assets.
 
 The manual workflow defaults to `publish_release=true` and
 `stable_release=false`: it publishes a GitHub **Pre-release**, not **Latest**.
-Use `publish_release=false` to validate both platforms and upload Actions
+Use `publish_release=false` to validate the Windows package and upload Actions
 artifacts without creating a tag or GitHub Release. Also set
-`upload_artifacts=false` to run the same checks without retaining ZIPs in
+`upload_artifacts=false` to run the same checks without retaining the ZIP in
 Actions storage.
 
 For a new preview, commit a new prerelease version in `package.json` and
 `package-lock.json`. Run the workflow on `main` with the defaults, or push
 a matching `v<version>` tag for an `x.y.z-dev.N` version. Tag builds stage
-each ZIP in a draft Release instead of using Actions artifact storage.
-Both platforms must pass before the prerelease is published.
+the ZIP in a draft Release instead of using Actions artifact storage. The
+Windows packaging and smoke checks must pass before the prerelease is
+published.
 
 If Actions artifact storage is unavailable, create a draft prerelease named
 `v<version>` that targets the exact commit on the development branch. Dispatch
-with `publish_release=false` and `upload_preview=true`. Each platform attaches
-its ZIP only after smoke testing. The workflow neither overwrites assets nor
-publishes the draft; verify both ZIPs before publishing the prerelease.
+with `publish_release=false` and `upload_preview=true`. The Windows package job
+attaches its ZIP only after smoke testing. The workflow neither overwrites
+assets nor publishes the draft; verify the ZIP before publishing the prerelease.
 
 To ship a stable release: bump `version` in `package.json` (and lockfile) to
 a new numeric `x.y.z`, push to `main`, then dispatch with

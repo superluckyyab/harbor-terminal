@@ -184,5 +184,6 @@ reference still differ; no pixel-equality claim is made.
   names only, not emulators) and encoding (utf8 + six legacy charsets via
   iconv-lite). `resolveSession` validates centrally; ConPTY/SFTP/tunnel are
   UTF-8-only by rule.
-- GitHub Releases packages Windows x64 and macOS ARM64 after startup checks.
-  The macOS ZIP has no Developer ID signing or Apple notarization.
+- GitHub Releases packages the Windows x64 ZIP after startup checks. macOS
+  packages can still be built locally, but are not part of the CI release
+  pipeline. Local macOS ZIPs have no Developer ID signing or Apple notarization.

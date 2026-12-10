@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: Publish the verified ZIPs to GitHub Releases (off for validation only)
+        description: Publish the verified ZIP to GitHub Releases (off for validation only)
         type: boolean
         default: true
       stable_release:
@@ -15,11 +15,11 @@ on:
         type: boolean
         default: false
       upload_artifacts:
-        description: Keep ZIPs in Actions storage on validation-only runs
+        description: Keep the ZIP in Actions storage on validation-only runs
         type: boolean
         default: true
       upload_preview:
-        description: Upload verified ZIPs to an existing draft prerelease for this commit
+        description: Upload the verified ZIP to an existing draft prerelease for this commit
         type: boolean
         default: false
 
@@ -119,15 +119,7 @@ jobs:
     needs: preflight
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-2025
-            platform: windows-x64
-          - os: macos-15
-            platform: macos-arm64
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-2025
     steps:
       # actions/checkout v6
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -140,25 +132,12 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run bundle
-      # electron-builder "zip" target on Windows x64 and macOS arm64.
+      # electron-builder ZIP target on Windows x64.
       # --publish never: artifacts are uploaded here and released by the
       # release job below, not implicitly.
       - name: package (zip)
-        run: npx electron-builder --publish never
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-      - name: Install lrzsz test peers (macOS)
-        if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-        run: |
-          set -euo pipefail
-          brew install lrzsz
-          prefix="$(brew --prefix lrzsz)"
-          echo "HARBOR_LRZ=$prefix/bin/rz" >> "$GITHUB_ENV"
-          echo "HARBOR_LSZ=$prefix/bin/sz" >> "$GITHUB_ENV"
+        run: npx electron-builder --win --x64 --publish never
       - name: Install lrzsz test peers (Windows)
-        if: runner.os == 'Windows'
         run: |
           $archive = Join-Path $env:RUNNER_TEMP "lrzsz-windows-fixture.zip"
           $destination = Join-Path $env:RUNNER_TEMP "lrzsz-windows-fixture"
@@ -170,22 +149,7 @@ jobs:
           $peer = Join-Path $destination "lrzsz_0.12.21rc_windows_x86_64"
           "HARBOR_LRZ=$(Join-Path $peer 'rz.exe')" >> $env:GITHUB_ENV
           "HARBOR_LSZ=$(Join-Path $peer 'sz.exe')" >> $env:GITHUB_ENV
-      - name: Smoke-test extracted macOS ZIP
-        if: runner.os == 'macOS'
-        env:
-          VERSION: ${{ needs.preflight.outputs.version }}
-        run: |
-          set -euo pipefail
-          archive="dist/Harbor-Terminal-$VERSION-macos-arm64.zip"
-          extracted="$(mktemp -d "$RUNNER_TEMP/harbor-smoke.XXXXXX")"
-          unzip -tq "$archive"
-          ditto -x -k "$archive" "$extracted"
-          executable="$extracted/Harbor Terminal.app/Contents/MacOS/Harbor Terminal"
-          lipo "$executable" -verify_arch arm64
-          node .github/scripts/smoke-package.mjs "$executable"
-          shasum -a 256 "$archive"
       - name: Smoke-test extracted Windows ZIP
-        if: runner.os == 'Windows'
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
@@ -214,8 +178,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: needs.preflight.outputs.upload_preview != 'true' && (inputs.publish_release || inputs.upload_artifacts)
         with:
-          name: harbor-terminal-${{ matrix.platform }}
-          path: dist/Harbor-Terminal-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.zip
+          name: harbor-terminal-windows-x64
+          path: dist/Harbor-Terminal-${{ needs.preflight.outputs.version }}-windows-x64.zip
           if-no-files-found: error
       - name: Upload verified ZIP to draft prerelease
         if: needs.preflight.outputs.upload_preview == 'true'
@@ -225,7 +189,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.preflight.outputs.version }}
           COMMIT: ${{ needs.preflight.outputs.commit }}
-          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
           tag="v$VERSION"
@@ -235,7 +198,7 @@ jobs:
             echo "Expected an existing draft prerelease $tag targeting $COMMIT." >&2
             exit 1
           fi
-          gh release upload "$tag" "dist/Harbor-Terminal-$VERSION-$PLATFORM.zip"
+          gh release upload "$tag" "dist/Harbor-Terminal-$VERSION-windows-x64.zip"
 
   release:
     if: github.event_name == 'push' || inputs.publish_release
@@ -250,12 +213,7 @@ jobs:
         with:
           name: harbor-terminal-windows-x64
           path: staging
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        if: github.event_name == 'workflow_dispatch'
-        with:
-          name: harbor-terminal-macos-arm64
-          path: staging
-      - name: Download verified ZIPs from draft
+      - name: Download verified ZIP from draft
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -269,21 +227,17 @@ jobs:
             --jq 'select(.isDraft and .isPrerelease) | .targetCommitish')
           test "$target" = "$COMMIT"
           gh release download "$tag" --dir staging \
-            --pattern "Harbor-Terminal-$VERSION-windows-x64.zip" \
-            --pattern "Harbor-Terminal-$VERSION-macos-arm64.zip"
-      - name: Verify archives and build SHA256SUMS
+            --pattern "Harbor-Terminal-$VERSION-windows-x64.zip"
+      - name: Verify archive and build SHA256SUMS
         working-directory: staging
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
           WIN="Harbor-Terminal-$VERSION-windows-x64.zip"
-          MAC="Harbor-Terminal-$VERSION-macos-arm64.zip"
           test -s "$WIN"
-          test -s "$MAC"
           unzip -tq "$WIN"
-          unzip -tq "$MAC"
-          sha256sum "$WIN" "$MAC" > SHA256SUMS.txt
+          sha256sum "$WIN" > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Create GitHub Release
         if: github.event_name == 'workflow_dispatch'
@@ -307,7 +261,6 @@ jobs:
           fi
           gh release create "$tag" \
             "Harbor-Terminal-$VERSION-windows-x64.zip" \
-            "Harbor-Terminal-$VERSION-macos-arm64.zip" \
             SHA256SUMS.txt \
             --target "$GITHUB_SHA" \
             --title "Harbor Terminal $VERSION" \

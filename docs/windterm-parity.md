@@ -112,7 +112,7 @@ Dropping directly onto a waiting `rz` offer uses the default Skip request.
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| Windows / macOS / Linux | partial | Packaged Windows x64 + macOS arm64 only; no Linux build. |
+| Windows / macOS / Linux | partial | CI packages and releases Windows x64; macOS arm64 packages can be built locally but are not released by CI; no Linux build. |
 
 ## Performance
 
