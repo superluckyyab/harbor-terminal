@@ -1,6 +1,6 @@
 {
   "name": "harbor-terminal",
-  "version": "0.6.0-dev.29",
+  "version": "0.6.0-dev.30",
   "private": true,
   "description": "Independent tabbed local/SSH terminal for macOS and Windows. Not a fork or repackaging of any existing terminal project.",
   "main": "main.cjs",
@@ -32,8 +32,14 @@
     "productName": "Harbor Terminal",
     "npmRebuild": false,
     "extraResources": [
-      { "from": "harbor-agent.cjs", "to": "harbor-agent.cjs" },
-      { "from": ".devin/skills/harbor-terminal/SKILL.md", "to": "harbor-agent-skill.md" }
+      {
+        "from": "harbor-agent.cjs",
+        "to": "harbor-agent.cjs"
+      },
+      {
+        "from": ".devin/skills/harbor-terminal/SKILL.md",
+        "to": "harbor-agent-skill.md"
+      }
     ],
     "asarUnpack": [
       "node_modules/@lydell/node-pty/**/*",

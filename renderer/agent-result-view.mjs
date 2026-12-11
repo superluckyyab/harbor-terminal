@@ -12,15 +12,46 @@ export function createAgentResultView(document) {
   const stderr = document.createElement('pre');
   stdout.dir = 'ltr';
   stderr.dir = 'ltr';
+  const grip = document.createElement('div');
+  grip.className = 'agent-result-grip';
+
   let currentId = null;
+  let userCollapsed = false;
   stdoutLabel.textContent = 'stdout';
   stderrLabel.textContent = 'stderr';
   body.append(status, stdoutLabel, stdout, stderrLabel, stderr);
-  element.append(summary, body);
+  element.append(summary, body, grip);
+
+  // The summary arrow collapses/expands the panel. A manual collapse is
+  // remembered so new dsh messages update the summary line without
+  // forcing the panel back open.
+  summary.addEventListener?.('click', () => { userCollapsed = element.open; });
+
+  // Drag the bottom edge to resize the result body.
+  grip.addEventListener?.('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    grip.setPointerCapture(e.pointerId);
+    const startY = e.clientY;
+    const startH = body.getBoundingClientRect().height;
+    const onMove = (ev) => {
+      const h = Math.min(320, Math.max(40, Math.round(startH + ev.clientY - startY)));
+      body.style.maxHeight = `${h}px`;
+    };
+    const onUp = () => {
+      grip.removeEventListener('pointermove', onMove);
+      grip.removeEventListener('pointerup', onUp);
+      grip.removeEventListener('pointercancel', onUp);
+    };
+    grip.addEventListener('pointermove', onMove);
+    grip.addEventListener('pointerup', onUp);
+    grip.addEventListener('pointercancel', onUp);
+  });
 
   function clear(id) {
     if (id && currentId && id !== currentId) return;
     currentId = null;
+    userCollapsed = false;
     element.hidden = true;
     element.open = false;
     summary.textContent = '';
@@ -32,7 +63,7 @@ export function createAgentResultView(document) {
   function show(payload) {
     if (!payload || typeof payload.command !== 'string') return;
     const nextId = payload.id || null;
-    if (nextId && nextId !== currentId) element.open = true;
+    if (nextId && nextId !== currentId && !userCollapsed) element.open = true;
     currentId = nextId;
     const result = payload.result && typeof payload.result === 'object' ? payload.result : null;
     element.hidden = false;

@@ -140,8 +140,8 @@ or read-only target cannot be used to redirect a proposal to another session.
 
 ## Takeover `run` and reviewed results
 
-Each built-in SSH pane carries a yellow takeover strip with a red status dot
-and a **Stop**/**Start** control. **Start** grants dsh control of that exact
+The connection bar above a built-in SSH pane carries the takeover controls:
+a status dot plus a **Stop**/**Start** button on the right. **Start** grants dsh control of that exact
 connection (status inspection, direct `exec` writes, and unattended `run`);
 **Stop** revokes it, aborting in-flight runs and wiping pending results.
 Locking Harbor, disabling Local CLI, or closing the session revokes it too.

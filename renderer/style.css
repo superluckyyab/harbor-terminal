@@ -233,23 +233,16 @@ body {
   flex: 1 1 auto; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.takeover-strip {
-  flex: 0 0 auto; display: flex; align-items: center; gap: 6px;
-  padding: 1px 8px; background: #6b5a00; border-bottom: 1px solid var(--border);
-  color: #ffe9a8; font-size: 11px; min-height: 18px;
+.ctx-takeover {
+  display: inline-flex; align-items: center; gap: 5px; min-width: 0;
+  padding: 0 6px; color: #d7b12a; font-size: 11px; flex: 0 0 auto;
 }
-.takeover-strip.active { background: #7a5c00; }
 .takeover-dot { width: 8px; height: 8px; border-radius: 50%; background: #8a8577; flex: 0 0 auto; }
-.takeover-strip.active .takeover-dot { background: #ff4d4d; box-shadow: 0 0 4px #ff4d4d; }
-.takeover-label { font-weight: 600; letter-spacing: .3px; }
-.takeover-spacer { flex: 1; }
-.takeover-btn {
-  border: 1px solid #c8ad4e; background: rgba(0,0,0,.25); color: #ffe9a8;
-  font: inherit; padding: 0 10px; line-height: 14px; cursor: default;
-}
-.takeover-btn:disabled { opacity: .5; }
-.takeover-btn:hover:not(:disabled) { background: rgba(0,0,0,.45); }
-.takeover-strip.active .takeover-btn { border-color: #e05b5b; color: #ffc9c9; }
+.ctx-takeover.active .takeover-dot { background: #ff4d4d; box-shadow: 0 0 4px #ff4d4d; }
+.ctx-takeover.active .takeover-label { color: #ffc9c9; font-weight: 600; }
+.takeover-label { letter-spacing: .3px; }
+#btn-takeover { border-color: #c8ad4e; color: #d7b12a; flex: 0 0 auto; }
+#btn-takeover.active { border-color: #e05b5b; color: #ffc9c9; }
 
 .agent-result-view {
   flex: 0 0 auto; max-height: 150px; min-width: 0; overflow: hidden;
@@ -259,6 +252,12 @@ body {
 .agent-result-view[hidden] { display: none; }
 .agent-result-view > summary { padding: 3px 8px; color: var(--muted); cursor: default; }
 .agent-result-body { max-height: 118px; overflow: auto; padding: 0 8px 6px; }
+.agent-result-grip {
+  height: 4px; flex: 0 0 auto; cursor: row-resize;
+  background: var(--border); opacity: .5;
+}
+.agent-result-grip:hover { opacity: 1; }
+.agent-result-view:not([open]) .agent-result-grip { display: none; }
 .agent-result-body pre {
   margin: 2px 0 6px; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext;
 }
@@ -1155,7 +1154,8 @@ body.dock-dragging:has(.grip-bottom.dragging, .grip-left-split.dragging) { curso
 /* ---------- Agent review dock ---------- */
 .agent-body { padding: 8px 10px; overflow-y: auto; overflow-x: hidden;
   display: flex; flex-direction: column; gap: 8px; font-size: var(--ui-font-size); }
-.agent-body .agent-setup { flex-direction: column; align-items: flex-start; justify-content: flex-start; }
+.agent-body .agent-setup { flex-direction: column; align-items: stretch; justify-content: flex-start; }
+.agent-body .agent-setup .btn { width: 100%; }
 .agent-body > .quiet { overflow-wrap: anywhere; }
 #agent-toggle[aria-checked="true"] { border-color: var(--accent); color: var(--accent); }
 .agent-list { display: flex; flex-direction: column; gap: 8px; min-height: 0; }

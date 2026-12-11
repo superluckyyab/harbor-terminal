@@ -1,7 +1,7 @@
 import { buildWorkspace, parseWorkspace, WORKSPACE_STORAGE_KEY } from './workspace.mjs';
 import { cleanLabel, cleanGroup, cleanDescription, metaLabel, metaGroup, metaDescription } from './session-metadata.mjs';
 import { THEMES, DEFAULT_THEME, THEME_STORAGE_KEY, resolveThemeKey } from './themes.mjs';
-import { entryKindFor, entryCompatible, bindingFingerprint, findBinding, identityFor, createMatcher, ARM_TIMEOUT_MS, SCAN_BOUND } from './onekeys.mjs';
+import { entryKindFor, entryCompatible, bindingFingerprint, findBinding, setBinding, makeSshEntry, identityFor, createMatcher, ARM_TIMEOUT_MS, SCAN_BOUND } from './onekeys.mjs';
 import { initOneKeysUI, openManager, wireManagerControls, askAccountResponses, closeManager, refreshOneKeys, getOneKeys } from './onekeys-ui.mjs';
 import terminalSettings from '../terminal-settings.cjs';
 import { createQuickBar } from './quickbar-ui.mjs';
@@ -50,6 +50,8 @@ const emptyState = $('empty-state');
 const ctxChip = $('ctx-chip');
 const ctxTarget = $('ctx-target');
 const reconnectBtn = $('btn-reconnect');
+const ctxTakeover = $('ctx-takeover');
+const takeoverBtn = $('btn-takeover');
 const explorerList = $('explorer-list');
 const explorerFilter = $('explorer-filter');
 const sessionList = $('session-list');
@@ -868,7 +870,7 @@ async function openProfileDirect(name, prof) {
       if (!responses) { profileOpenBusy = false; return; }
       void createTab(built.request, built.title, 'center', {
         displayTitle: built.displayTitle,
-        account: { rules: built.accountEntry.rules, responses },
+        account: { entryId: built.accountEntry.id, rules: built.accountEntry.rules, responses },
       });
     } else {
       void createTab(built.request, built.title, 'center', { displayTitle: built.displayTitle });
@@ -880,6 +882,121 @@ async function openProfileDirect(name, prof) {
   } catch (err) {
     profileOpenBusy = false;
     setStatus(`Profile "${name}": ${err.message}`, true);
+  }
+}
+
+// Reverse of applyProfile for profile-able sessions: copy only the declared
+// request fields, never credentials, passwords, OneKey bindings, or ephemeral
+// runtime state. Returns null for types that cannot become a profile.
+function profileFromRequest(request) {
+  if (!request || typeof request !== 'object') return null;
+  const proto = request.type;
+  if (!PROTOCOLS.has(proto)) return null;
+  const prof = Object.assign(Object.create(null), { protocol: proto });
+  for (const f of PROFILE_FIELDS_BY_PROTOCOL[proto]) {
+    const v = request[f];
+    if (v !== undefined && v !== null && v !== ''
+        && (typeof v === 'string' || typeof v === 'number')) {
+      prof[f] = String(v).slice(0, PROFILE_FIELD_MAX[f] || 256);
+    }
+  }
+  return prof;
+}
+
+// Persist a OneKey binding so the saved profile auto-answers auth on open.
+// The fingerprint ties the binding to the exact profile name + endpoint, the
+// same rule the New Session dialog uses when it resolves bound OneKeys.
+async function bindOneKeyToProfile(finalName, prof, entryId) {
+  const fp = bindingFingerprint(finalName, prof.protocol, {
+    host: prof.host || '', port: prof.port || '', path: prof.path || '',
+    jumpHost: prof.jumpHost || '', jumpPort: prof.jumpPort || '',
+  });
+  if (!fp) return false;
+  const snap = await window.harbor.readOneKeys();
+  if (!snap || !snap.store) return false;
+  setBinding(snap.store, fp, entryId);
+  await window.harbor.saveOneKeys(snap.revision, snap.store, []);
+  void refreshOneKeys();
+  return true;
+}
+
+// Create a fresh SSH OneKey holding the given password and bind it to the
+// profile so future opens never prompt. The secret goes straight into the
+// OS credential store via onekey:save — it never enters profile metadata.
+async function savePasswordAsBoundOneKey(finalName, prof, password) {
+  const fp = bindingFingerprint(finalName, prof.protocol, {
+    host: prof.host || '', port: prof.port || '', path: prof.path || '',
+    jumpHost: prof.jumpHost || '', jumpPort: prof.jumpPort || '',
+  });
+  if (!fp) return false;
+  const snap = await window.harbor.readOneKeys();
+  if (!snap || !snap.store) return false;
+  const entry = makeSshEntry({ name: `Harbor ${finalName}`.slice(0, 64), user: prof.user || '' });
+  snap.store.entries.push(entry);
+  setBinding(snap.store, fp, entry.id);
+  await window.harbor.saveOneKeys(snap.revision, snap.store,
+    [{ id: entry.id, password }]);
+  void refreshOneKeys();
+  return true;
+}
+
+// Save a live session's endpoint as a persistent Session-dock profile. The
+// credential path the live session used (SSH OneKey, Account OneKey, or a
+// manually typed password offered here) is persisted with it so one click
+// reconnects after a restart. Secrets live in the OS credential store via
+// the OneKeys file — never in profile metadata.
+async function saveSessionAsProfile(record) {
+  const prof = profileFromRequest(record.request);
+  if (!prof) {
+    setStatus(`"${record.title}" cannot be saved as a profile.`, true);
+    return;
+  }
+  const profiles = loadProfiles();
+  const name = await promptDialog({
+    title: 'Save to Session Dock', input: true,
+    prefill: (record.nameSpan?.textContent || '').slice(0, 64), okLabel: 'Save',
+    note: 'Saves this connection under Session so it survives restarts.',
+  });
+  if (name === null) return;
+  let finalName;
+  try {
+    finalName = validProfileName(name, { profiles });
+    if (!profiles[finalName] && Object.keys(profiles).length >= MAX_PROFILES) {
+      setStatus(`Profile limit reached (${MAX_PROFILES}).`, true);
+      return;
+    }
+  } catch (err) { setStatus(err.message, true); return; }
+
+  // Decide the credential path before writing the profile: reuse the
+  // session's own OneKey when it has one; otherwise offer to store a
+  // password for SSH endpoints so reopening never prompts.
+  const knownEntryId = record.request?.oneKeyId || record.accountEntryId || null;
+  let password = '';
+  if (!knownEntryId && (prof.protocol === 'ssh' || prof.protocol === 'sftp')) {
+    const v = await promptDialog({
+      title: 'Save Password', input: true, secret: true, okLabel: 'Save',
+      note: `Store a password for "${finalName}" so it connects without prompting? Leave empty to be asked on every connect.`,
+    });
+    if (v === null) return; // cancelled — keep the profile unsaved too
+    password = v;
+  }
+
+  profiles[finalName] = prof;
+  if (!storeProfiles(profiles)) return;
+  refreshProfileSelect();
+
+  try {
+    if (knownEntryId) {
+      await bindOneKeyToProfile(finalName, prof, knownEntryId);
+      setStatus(`Saved "${finalName}" to Session with its sign-in — one click reconnects.`);
+    } else if (password) {
+      await savePasswordAsBoundOneKey(finalName, prof, password);
+      setStatus(`Saved "${finalName}" to Session with the stored password.`);
+    } else {
+      setStatus(`Saved "${finalName}" to Session — it will ask for credentials on connect.`);
+    }
+  } catch (err) {
+    setStatus(`Profile "${finalName}" saved, but its sign-in could not be stored: ${err.message}`, true);
   }
 }
 
@@ -919,6 +1036,42 @@ async function moveProfileToGroup(name) {
     refreshProfileSelect();
     setStatus(group ? `Profile "${name}" moved to "${group}".` : `Profile "${name}" is ungrouped.`);
   } catch (err) { setStatus(err.message, true); }
+}
+
+async function renameProfileGroup(group) {
+  const profiles = loadProfiles();
+  const members = Object.keys(profiles).filter((n) => profiles[n].group === group);
+  if (!members.length) return;
+  const v = await promptDialog({
+    title: 'Rename Group', input: true, prefill: group, okLabel: 'Rename',
+    note: `Renames "${group}" for ${members.length} saved session(s). Leave empty to move them to Ungrouped.`,
+  });
+  if (v === null) return;
+  try {
+    const next = cleanGroup(v);
+    for (const n of members) {
+      if (next) profiles[n].group = next;
+      else delete profiles[n].group;
+    }
+    if (!storeProfiles(profiles)) return;
+    refreshProfileSelect();
+    setStatus(next ? `Group "${group}" renamed to "${next}".` : `Group "${group}" dissolved.`);
+  } catch (err) { setStatus(err.message, true); }
+}
+
+async function dissolveProfileGroup(group) {
+  const profiles = loadProfiles();
+  const members = Object.keys(profiles).filter((n) => profiles[n].group === group);
+  if (!members.length) return;
+  const ok = await promptDialog({
+    title: 'Dissolve Group', okLabel: 'Dissolve',
+    note: `Move ${members.length} saved session(s) in "${group}" to Ungrouped? Sessions themselves are kept.`,
+  });
+  if (ok !== true) return;
+  for (const n of members) delete profiles[n].group;
+  if (!storeProfiles(profiles)) return;
+  refreshProfileSelect();
+  setStatus(`Group "${group}" dissolved.`);
 }
 
 function duplicateProfile(name) {
@@ -1014,6 +1167,19 @@ function rebuildExplorer() {
     if (t.color) li.dataset.tabcolor = t.color; else delete li.dataset.tabcolor;
     li.classList.toggle('selected', id === activeId);
     li.addEventListener('click', () => selectTab(id));
+    li.addEventListener('contextmenu', (e) => {
+      if (!e.isTrusted) return;
+      e.preventDefault();
+      const items = [
+        { label: 'Focus', action: () => selectTab(id) },
+        'sep',
+      ];
+      if (profileFromRequest(t.request)) {
+        items.push({ label: 'Save to Session Dock…', action: () => void saveSessionAsProfile(t) });
+        items.push('sep');
+      }
+      showPopupMenu(e.clientX, e.clientY, items);
+    });
     explorerList.appendChild(li);
   }
   if (explorerList.children.length === 0) {
@@ -1051,6 +1217,17 @@ function renderSessionDock() {
     const head = document.createElement('li');
     head.className = 'group';
     head.textContent = g === '' ? 'Ungrouped' : g;
+    if (g !== '') {
+      head.addEventListener('contextmenu', (e) => {
+        if (!e.isTrusted) return;
+        e.preventDefault();
+        showPopupMenu(e.clientX, e.clientY, [
+          { label: 'Rename Group…', action: () => void renameProfileGroup(g) },
+          'sep',
+          { label: 'Dissolve Group', action: () => void dissolveProfileGroup(g), danger: true },
+        ]);
+      });
+    }
     sessionList.appendChild(head);
     for (const [name, prof] of groups.get(g)) {
       const li = document.createElement('li');
@@ -1077,6 +1254,14 @@ function renderSessionDock() {
     }
   }
 }
+
+sessionList.addEventListener('contextmenu', (e) => {
+  if (!e.isTrusted || e.target !== sessionList) return;
+  e.preventDefault();
+  showPopupMenu(e.clientX, e.clientY, [
+    { label: 'New Session…', action: () => openModal(null) },
+  ]);
+});
 
 
 // Workbench selection is independent of the Sender pin: it tracks the last
@@ -1250,12 +1435,27 @@ function updateCtxRow() {
     ctxChip.className = 'ctx-chip';
     ctxTarget.textContent = 'no session';
     reconnectBtn.disabled = true;
+    ctxTakeover.hidden = true;
+    takeoverBtn.hidden = true;
     return;
   }
   ctxChip.textContent = t.kind;
   ctxChip.className = `ctx-chip proto-${t.kind}`;
   ctxTarget.textContent = ctxLabel(t.request, t.nameSpan.textContent);
   reconnectBtn.disabled = !t.exited;
+  // dsh takeover controls live on this same row for built-in SSH sessions.
+  const canTake = t.request?.type === 'ssh' && t.request?.sshClient === 'builtin'
+    && !t.exited;
+  ctxTakeover.hidden = !canTake;
+  takeoverBtn.hidden = !canTake;
+  if (canTake) {
+    const on = t.takeoverActive === true;
+    ctxTakeover.classList.toggle('active', on);
+    takeoverBtn.classList.toggle('active', on);
+    ctxTakeover.querySelector('.takeover-label').textContent = on
+      ? 'dsh takeover' : 'dsh control off';
+    takeoverBtn.textContent = on ? 'Stop' : 'Start';
+  }
 }
 
 const DEFAULT_PORTS = { ssh: '22', sftp: '22', telnet: '23' };
@@ -1571,33 +1771,6 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   const agentSentView = request.type === 'tunnel' ? null : createAgentSentView(document);
   const agentResultView = request.type === 'ssh' && request.sshClient === 'builtin'
     ? createAgentResultView(document) : null;
-  // Takeover strip: always visible on built-in SSH panes. Yellow bar, red
-  // dot while dsh controls this connection, Stop/Start on the right.
-  const takeoverStrip = request.type === 'ssh' && request.sshClient === 'builtin'
-    ? document.createElement('div') : null;
-  let takeoverBtn = null;
-  if (takeoverStrip) {
-    takeoverStrip.className = 'takeover-strip';
-    const dot = document.createElement('span');
-    dot.className = 'takeover-dot';
-    const label = document.createElement('span');
-    label.className = 'takeover-label';
-    const spacer = document.createElement('span');
-    spacer.className = 'takeover-spacer';
-    takeoverBtn = document.createElement('button');
-    takeoverBtn.type = 'button';
-    takeoverBtn.className = 'takeover-btn';
-    takeoverStrip.append(dot, label, spacer, takeoverBtn);
-    pane.prepend(takeoverStrip);
-  }
-  const updateTakeoverStrip = (active) => {
-    if (!takeoverStrip) return;
-    takeoverStrip.classList.toggle('active', active === true);
-    takeoverStrip.querySelector('.takeover-label').textContent = active === true
-      ? 'dsh takeover' : 'dsh control off';
-    takeoverBtn.textContent = active === true ? 'Stop' : 'Start';
-  };
-  updateTakeoverStrip(false);
   if (agentSentView) pane.appendChild(agentSentView.element);
   if (agentResultView) pane.appendChild(agentResultView.element);
   pane.appendChild(termHost);
@@ -1644,7 +1817,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     disposed: false, exited: false, sessionReady: false,
     cleanupFns: [], bookmarks: [], typedEntries: [], resizeObserver: null,
     shellOutline: null, typedOutline: null, agentSentView, agentResultView,
-    takeoverStrip, updateTakeoverStrip, takeoverActive: false,
+    takeoverActive: false,
   };
   if (['local', 'ssh', 'tmux'].includes(record.kind)) {
     try {
@@ -1700,26 +1873,6 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
         }
       }));
     } catch { /* preload without reviewed result events */ }
-  }
-  if (takeoverBtn) {
-    takeoverBtn.addEventListener('click', (e) => {
-      if (!e.isTrusted || record.disposed || record.exited) return;
-      const want = !record.takeoverActive;
-      takeoverBtn.disabled = true;
-      window.harbor.agentTakeover(id, want).then((r) => {
-        if (record.disposed) return;
-        if (r && r.ok === true) {
-          record.takeoverActive = r.takeover === true;
-          updateTakeoverStrip(record.takeoverActive);
-          setStatus(want ? `dsh takeover started for ${record.title}.`
-            : `dsh takeover stopped for ${record.title}.`);
-        } else {
-          setStatus(`dsh takeover ${want ? 'start' : 'stop'} failed: ${(r && r.error) || 'unavailable'}.`, true);
-        }
-      }).catch((err) => {
-        if (!record.disposed) setStatus(`dsh takeover failed: ${err && err.message ? err.message : err}`, true);
-      }).finally(() => { takeoverBtn.disabled = false; });
-    });
   }
   if (agentResultView) {
     // Echo takeover runs into the terminal scrollback so the user sees the
@@ -1802,7 +1955,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       record.sessionReady = false;
       record.agentResultView?.clear();
       record.takeoverActive = false;
-      record.updateTakeoverStrip?.(false);
+      if (id === activeId) updateCtxRow();
       if (zBar.dataset.owner === id) clearAutoZBar();
       refreshDropTargets();
       if (record.syncChannel) { record.syncChannel = null; updateSyncBadge(record); }
@@ -1826,6 +1979,9 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   // Account OneKey: armed once per connection — literal patterns, replies
   // held in memory only, cleared on stop/exit/close. Never in the session
   // request, workspace, or status. Not armed on reconnect/duplicate/restore.
+  if (typeof uiOpts.account?.entryId === 'string') {
+    record.accountEntryId = uiOpts.account.entryId;
+  }
   if (uiOpts.account && Array.isArray(uiOpts.account.rules) && uiOpts.account.rules.length > 0) {
     const rules = uiOpts.account.rules.map((r) => ({
       pattern: r.pattern, appendEnter: Boolean(r.appendEnter),
@@ -3781,7 +3937,7 @@ $('connect-form').addEventListener('submit', async (e) => {
     closeModal(); // close first so the replies can never linger in an open form
     createTab(request, title, 'center', {
       displayTitle,
-      account: { rules: accountEntry.rules, responses },
+      account: { entryId: accountEntry.id, rules: accountEntry.rules, responses },
     });
     return;
   }
@@ -3894,6 +4050,28 @@ searchInput.addEventListener('keydown', (e) => {
 });
 
 reconnectBtn.addEventListener('click', () => { if (activeId !== null) reconnectTab(activeId); });
+takeoverBtn.addEventListener('click', (e) => {
+  if (!e.isTrusted || activeId === null) return;
+  const record = centerTabs.get(activeId);
+  if (!record || record.disposed || record.exited) return;
+  const want = !record.takeoverActive;
+  takeoverBtn.disabled = true;
+  window.harbor.agentTakeover(record.id, want).then((r) => {
+    if (record.disposed) return;
+    if (r && r.ok === true) {
+      record.takeoverActive = r.takeover === true;
+      setStatus(want ? `dsh takeover started for ${record.title}.`
+        : `dsh takeover stopped for ${record.title}.`);
+    } else {
+      setStatus(`dsh takeover ${want ? 'start' : 'stop'} failed: ${(r && r.error) || 'unavailable'}.`, true);
+    }
+    updateCtxRow();
+  }).catch((err) => {
+    if (!record.disposed) {
+      setStatus(`dsh takeover failed: ${err && err.message ? err.message : err}`, true);
+    }
+  }).finally(() => { takeoverBtn.disabled = false; });
+});
 
 // ---------- SFTP Transfer dock ----------
 // Main owns the job, channel, and paths; the dock shows only the latest job.
@@ -4852,7 +5030,6 @@ const screenLockUI = initScreenLockUI({
       rec.agentSentView?.clear();
       rec.agentResultView?.clear();
       rec.takeoverActive = false;
-      rec.updateTakeoverStrip?.(false);
       if (rec.accountArm) rec.accountArm.stop();
       cancelSendTrigger(rec, { silent: true });
       if (rec.syncChannel) { rec.syncChannel = null; updateSyncBadge(rec); }
@@ -4892,13 +5069,9 @@ window.harbor.onAgentChanged?.(() => {
     if (!state) return;
     const rows = new Map((state.sessions || []).map((r) => [r.id, r]));
     for (const rec of [...centerTabs.values(), ...bottomTabs.values()]) {
-      if (!rec.takeoverStrip) continue;
-      const on = rows.get(rec.id)?.takeover === true;
-      if (on !== rec.takeoverActive) {
-        rec.takeoverActive = on;
-        rec.updateTakeoverStrip(on);
-      }
+      rec.takeoverActive = rows.get(rec.id)?.takeover === true;
     }
+    updateCtxRow();
   }).catch(() => {});
 });
 

@@ -27,7 +27,6 @@
       <button type="button" class="panel-tab active" id="dock-tab-explorer" role="tab" aria-selected="true" aria-controls="explorer-box" data-dock-side="left" data-dock-panel="explorer">Explorer</button>
     </div>
     <section class="pane-box" id="explorer-box" role="tabpanel" aria-labelledby="dock-tab-explorer">
-      <header class="pane-head"><span class="sq sq-pink"></span>Explorer</header>
       <div class="dock-filter-row">
         <input class="filter" id="explorer-filter" type="text" placeholder="Filter" aria-label="Filter open sessions">
         <button type="button" class="pt-btn" id="explorer-gear" title="Explorer" aria-label="Explorer actions">…</button>
@@ -43,7 +42,6 @@
       <button type="button" class="panel-tab" id="dock-tab-agent" role="tab" aria-selected="false" aria-controls="agent-box" data-dock-side="right" data-dock-panel="agent" tabindex="-1">Agent</button>
     </div>
     <section class="pane-box" id="session-box" role="tabpanel" aria-labelledby="dock-tab-session">
-      <header class="pane-head"><span class="sq sq-blue"></span>Session</header>
       <div class="dock-filter-row">
         <input class="filter" id="session-filter" type="text" placeholder="Filter" aria-label="Filter saved sessions">
         <button type="button" class="pt-btn" id="btn-new-session-dock" title="New Session" aria-label="New session">+</button>
@@ -59,7 +57,6 @@
       <div class="dock-body" id="outline-body"><span class="quiet">No outline</span></div>
     </section>
     <section class="pane-box" id="agent-box" role="tabpanel" aria-labelledby="dock-tab-agent" hidden>
-      <header class="pane-head"><span class="sq sq-green"></span>Agent</header>
       <div class="dock-body agent-body" id="agent-body">
         <div class="agent-actions agent-setup">
           <button type="button" id="agent-toggle" class="btn" role="switch" aria-label="Local CLI" aria-checked="false">Local CLI: Off</button>
@@ -90,6 +87,11 @@
           <span class="ctx-sep">▸</span>
           <span id="ctx-target" class="ctx-target">no session</span>
           <span class="ctx-spacer"></span>
+          <span id="ctx-takeover" class="ctx-takeover" hidden>
+            <span class="takeover-dot"></span>
+            <span class="takeover-label">dsh control off</span>
+          </span>
+          <button type="button" id="btn-takeover" class="ctx-btn" title="Start/stop dsh takeover" aria-label="Toggle dsh takeover" hidden>Start</button>
           <button type="button" id="btn-reconnect" class="ctx-btn" title="Reconnect" aria-label="Reconnect" disabled>↻</button>
         </span>
       </div>

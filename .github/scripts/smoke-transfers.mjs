@@ -210,8 +210,8 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       .then(({ stdout }) => JSON.parse(stdout));
     const cliEnabled = (enabled) => () => evaluate(
       `${byId('agent-toggle')}.getAttribute('aria-checked') === ${JSON.stringify(String(enabled))}`);
-    const strip = '.takeover-strip';
-    const stripBtn = '.takeover-strip .takeover-btn';
+    const strip = '#ctx-takeover';
+    const stripBtn = '#btn-takeover';
     const openConnection = () => evaluate(`(() => {
       ${byId('btn-new-tab')}.click();
       ${byId('host')}.value = '127.0.0.1';
@@ -220,7 +220,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     })()`);
     await openConnection();
     assert.equal(await evaluate(`!${byId('agent-inspect-option')}`),
-      true, 'terminal control moved to the pane takeover strip');
+      true, 'terminal control moved to the context-row takeover button');
     await evaluate(`${byId('btn-modal-cancel')}.click()`);
     await click('#agent-toggle');
     await waitFor('Local CLI enabled for SSH inspection', cliEnabled(true));
@@ -235,6 +235,8 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await waitFor('hit-testable SSH connect controls after viewport restore',
       async () => Boolean(await hitPoint('#btn-open')), 5000);
     await click('#btn-open');
+    // The takeover controls only render for the active pane — the session
+    // must be selected before they are checked below.
     await waitFor('masked SSH password prompt', () => evaluate("Boolean(document.querySelector('#ssh-auth[open] input[type=password]'))"));
     await evaluate(`document.querySelector('#ssh-auth input[type=password]').value = ${JSON.stringify(FIXTURE_PASSWORD)}`);
     await click('#ssh-auth-go');
@@ -242,9 +244,10 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     const write = (s) => evaluate(`window.harbor.write(${JSON.stringify(id)}, ${JSON.stringify(s)})`);
     assert.equal(fixture.authentications, 1);
     const sessionFromCli = async (sid) => (await agentCli('list')).sessions.find((s) => s.id === sid);
-    // Takeover strip: off by default, Start grants, Stop revokes.
-    assert.equal(await evaluate(`Boolean(document.querySelector('${strip}'))`), true,
-      'built-in SSH pane shows the takeover strip');
+    // Takeover controls on the context row: off by default, Start grants,
+    // Stop revokes. They are hidden until a built-in SSH pane is active.
+    assert.equal(await evaluate(`!${byId('btn-takeover')}.hidden && !${byId('ctx-takeover')}.hidden`), true,
+      'built-in SSH pane shows the takeover controls');
     assert.equal(await evaluate(`!document.querySelector('${strip}').classList.contains('active')`), true,
       'takeover is off until the user presses Start');
     assert.equal((await sessionFromCli(id)).takeover, false);

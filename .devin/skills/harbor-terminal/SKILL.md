@@ -19,7 +19,7 @@ If no registrations are found, ask the user to enable Local CLI in Harbor. If re
 
 ## Authorize and control an SSH connection
 
-Each built-in SSH pane has a yellow takeover strip. The user clicks **Start** to let dsh control that exact connection and **Stop** to pause it; a red dot means takeover is active. While active the session reports `takeover: true` and `canRun: true` in `list`, covering connection/upload status, direct terminal writes, and unattended `run` commands whose output is shown in the pane and returned to you. After matching the exact terminal with `list`, use `inspect` if that session reports `canInspect: true`:
+The connection bar above a built-in SSH pane carries the takeover controls. The user clicks **Start** to let dsh control that exact connection and **Stop** to pause it; a red dot means takeover is active. While active the session reports `takeover: true` and `canRun: true` in `list`, covering connection/upload status, direct terminal writes, and unattended `run` commands whose output is shown in the pane and returned to you. After matching the exact terminal with `list`, use `inspect` if that session reports `canInspect: true`:
 
 ```text
 node "<skill directory>/harbor-agent.cjs" inspect SESSION_ID
