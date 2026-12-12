@@ -121,7 +121,7 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   per-pane banner offers Leave Channel / Stop All, and >2-member channels
   require confirmation.
 - System hint per session (auto/linux/macos/cmd/powershell/generic): scopes
-  Quick Commands and Sender suggestions only; "auto" maps local shell to
+  Quick Commands only; "auto" maps local shell to
   the host OS and remotes to generic — it never changes remote behavior.
 - Terminal type + bidirectional encoding: New Session TERM row advertises
   PTY `TERM` (local/SSH/SFTP/tmux) or Telnet `TTYPE`; byte transports
