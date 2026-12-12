@@ -1,8 +1,10 @@
 'use strict';
 
-// Dedicated SSH exec-channel ZMODEM sender for built-in SSH file drops. Main
-// opens the fixed command `rz` on a separate channel of the already-
-// authenticated connection. The interactive terminal wire is never touched.
+// Dedicated SSH exec-channel ZMODEM sender. This is the fallback path for
+// hosts whose SFTP subsystem is unavailable: main opens the fixed command
+// `rz` on a separate channel of the already-authenticated built-in SSH
+// connection and runs the streaming codec over that binary channel. The
+// interactive terminal wire is never touched, so no shell text is injected.
 
 const { RETRY_MS } = require('./modem.cjs');
 

@@ -55,15 +55,6 @@ async function installFixtureDialogs(inspector, { fingerprint, localDir, port, s
             || !opts.message.includes('127.0.0.1:' + expected.port)) throw Error('Unexpected SFTP consent prompt');
           return Promise.resolve({response:1});
         }
-        if (opts.title === 'ZMODEM upload') {
-          if (opts.defaultId !== 0 || !opts.message.includes('127.0.0.1:' + expected.port)
-            || !opts.detail.includes('fixed remote command "rz"')
-            || !opts.detail.includes('remote account\\'s login directory')
-            || !opts.detail.includes('not the interactive shell\\'s current directory')
-            || !opts.detail.includes('lrzsz (rz)')
-            || !opts.detail.includes('Regular files only')) throw Error('Unexpected ZMODEM consent prompt');
-          return Promise.resolve({response:1});
-        }
         return message.apply(this, arguments);
       };
       dialog.showOpenDialog = function(win, opts) {
@@ -107,11 +98,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     path.join(dropTree, 'sub'), path.join(dropTree, 'empty-sub'),
   ].map((dir) => mkdir(dir, { recursive: true })));
   const upload = path.join(out, 'pane-upload.bin');
-  const emptyUpload = path.join(out, 'pane-empty.txt');
   const cancelUpload = path.join(out, 'cancel-upload.bin');
-  const cancelPayload = Buffer.alloc(4 * 1024 * 1024);
-  for (let i = 0; i < cancelPayload.length; i += 1) cancelPayload[i] = (i * 13) & 0xff;
-  const missingRzUpload = path.join(out, 'missing-rz.bin');
   const rzDrops = ['rz-upload.bin', 'rz-empty.txt'].map((name) => path.join(out, name));
   const treeFiles = {
     'root-note.txt': ascii,
@@ -119,9 +106,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
   };
   await Promise.all([
     writeFile(upload, payload),
-    writeFile(emptyUpload, Buffer.alloc(0)),
-    writeFile(cancelUpload, cancelPayload),
-    writeFile(missingRzUpload, ascii),
+    writeFile(cancelUpload, payload),
     writeFile(rzDrops[0], payload),
     writeFile(rzDrops[1], Buffer.alloc(0)),
     ...downloadNames.map((name, i) => writeFile(path.join(serverDir, name), [payload, ascii][i])),
@@ -304,54 +289,44 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     })()`);
     assert.equal(await evaluate(`${byId('transfer-dock')}.hidden`), true);
     assert.equal(await transferCount(), 0);
-    await drop(pane, [upload, emptyUpload]);
-    await waitFor('built-in SSH drop uploads through rz', has('status', /^Uploaded 2\/2.*via ZMODEM/));
-    await waitFor('fixed rz exec receiver exits', () => fixture.execRuns.at(-1)?.code !== undefined);
-    assert.equal(fixture.execRuns.at(-1).cmd, 'rz');
-    assert.equal(fixture.execRuns.at(-1).code, 0, fixture.execRuns.at(-1).diagnostic);
-    assert.deepEqual(await readFile(path.join(serverDir, 'pane-upload.bin')), payload);
-    assert.deepEqual(await readFile(path.join(serverDir, 'pane-empty.txt')), Buffer.alloc(0));
-    assert.equal(await transferCount(), 0, 'successful upload rows auto-dismiss');
-    assert.equal(await evaluate(`${byId('transfer-dock')}.hidden`), true);
-    assert.equal(fixture.sftpRequests, 0, 'built-in SSH drops never open the available SFTP subsystem');
-    await writeFile(upload, Buffer.from('must not overwrite the existing receiver file'));
-    const safeSkipExecIndex = fixture.execRuns.length;
     await drop(pane, [upload]);
-    await waitFor('safe-skip rz exec exits successfully', () =>
-      fixture.execRuns[safeSkipExecIndex]?.code === 0);
-    await waitFor('ZMODEM safe-skip completion', has('status', /Uploaded .*1 skipped.*via ZMODEM/));
-    assert.deepEqual(await readFile(path.join(serverDir, 'pane-upload.bin')), payload,
-      'a ZMODEM drop never overwrites an existing remote file');
-    assert.equal(fixture.sftpRequests, 0);
-    assert.equal(await transferCount(), 0, 'safe-skip success auto-dismisses before the next drop');
-    assert.equal(await evaluate(`${byId('transfer-dock')}.hidden`), true);
+    await waitFor('SSH pane drop upload in SFTP home', hasTransfer(/^Uploaded 1\/1/));
+    assert.equal(await transferCount(), 1);
+    assert.deepEqual(fixture.files.get(`${REMOTE_HOME}/pane-upload.bin`), payload);
+    await drop(pane, [upload]);
+    await waitFor('SFTP rejects existing file', hasTransfer(/file already exists/i));
+    assert.equal(await transferCount(), 1, 'failure replaces success instead of adding a row');
+    assert.deepEqual(fixture.files.get(`${REMOTE_HOME}/pane-upload.bin`), payload);
 
-    // The default route rejects folders before opening either transfer channel.
-    const execsBeforeFolder = fixture.execRuns.length;
+    // Native folder drop: nested files plus an empty subdirectory.
     await drop(pane, [dropTree]);
-    await waitFor('built-in SSH folder drop rejected', hasTransfer(/regular files only.*directories are not supported/i));
-    assert.equal(fixture.execRuns.length, execsBeforeFolder, 'folder rejection opens no rz exec channel');
-    assert.equal(fixture.sftpRequests, 0, 'folder rejection does not try SFTP');
+    await waitFor('SSH pane folder drop completes', hasTransfer(/^Uploaded 2\/2/));
+    assert.equal(await transferCount(), 1, 'success replaces the previous failure');
+    assert.equal(fixture.directories.has(`${REMOTE_HOME}/drop-dir`), true);
+    assert.equal(fixture.directories.has(`${REMOTE_HOME}/drop-dir/sub`), true);
+    assert.equal(fixture.directories.has(`${REMOTE_HOME}/drop-dir/empty-sub`), true);
+    assert.deepEqual(fixture.files.get(`${REMOTE_HOME}/drop-dir/root-note.txt`), ascii);
+    assert.deepEqual(fixture.files.get(`${REMOTE_HOME}/drop-dir/sub/nested.bin`), payload);
 
-    // Pause the loopback exec receiver after confirmed protocol bytes so
-    // cancellation does not depend on timing or close the interactive shell.
+    // Hold the second WRITE so cancellation is tested after real, confirmed
+    // progress without relying on timing or touching the SSH shell channel.
     const running = '#transfer-jobs .transfer-job[data-phase=running]';
     const cancelButton = `${running} button:not([hidden]):not(:disabled)`;
-    fixture.execWriteGate.enabled = true;
     await drop(pane, [cancelUpload]);
-    await waitFor('rz receiver byte gate', () => fixture.execWriteGate.reached);
-    await waitFor('confirmed ZMODEM progress with Cancel available', () => evaluate(
+    await waitFor('SFTP second WRITE held', () => fixture.writeGate.reached);
+    await waitFor('confirmed upload progress with Cancel available', () => evaluate(
       `document.querySelector('${running} progress')?.value > 0 && Boolean(document.querySelector('${cancelButton}'))`));
-    const activeUpload = await agentCli('inspect', id);
-    assert.equal(activeUpload.upload.phase, 'running');
-    assert.ok(activeUpload.upload.bytes > 0);
-    assert.equal(activeUpload.upload.totalBytes, cancelPayload.length);
+    const confirmed = fixture.files.get(`${REMOTE_HOME}/cancel-upload.bin`).length;
+    assert.ok(confirmed > 0 && confirmed < payload.length);
+    assert.deepEqual(await agentCli('inspect', id), {
+      ...snapshot,
+      upload: { phase: 'running', bytes: confirmed, totalBytes: payload.length },
+    });
     assert.equal(await transferCount(), 1);
     await drop(pane, [upload]);
     await waitFor('second upload refused while current upload is active',
-      has('status', /A file transfer is already in progress/));
-    assert.equal(await hasTransfer(/Preparing ZMODEM upload|Uploading .*via ZMODEM/)(), true,
-      'a rejected drop cannot replace the active row');
+      has('status', /An SFTP transfer is already in progress/));
+    assert.equal(await hasTransfer(/cancel-upload\.bin/)(), true, 'a rejected drop cannot replace the active row');
     await capture('transfer-active');
     await click('#transfer-hide');
     assert.equal(await evaluate(`${byId('transfer-dock')}.hidden`), true);
@@ -359,30 +334,19 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     assert.equal(await evaluate(`${byId('transfer-dock')}.hidden`), false);
     assert.equal(await transferCount(), 1, 'hiding keeps the current job');
     await click(cancelButton);
-    await waitFor('ZMODEM upload canceled', hasTransfer(/^Upload canceled.*Partial files/));
-    fixture.execWriteGate.enabled = false;
-    fixture.execWriteGate.reached = false;
+    await waitFor('SFTP upload canceled', hasTransfer(/^Upload canceled.*Partial files/));
     assert.deepEqual(await agentCli('inspect', id), snapshot, 'no finished upload history is exposed');
+    const partial = fixture.files.get(`${REMOTE_HOME}/cancel-upload.bin`);
+    assert.ok(partial && partial.length > 0 && partial.length < payload.length);
+    assert.deepEqual(partial, payload.subarray(0, partial.length));
     assert.equal(await transferCount(), 1, 'only the canceled result remains');
-    assert.equal(fixture.authentications, 1, 'ZMODEM reuses the authenticated terminal connection');
-    assert.equal(fixture.sftpRequests, 0, 'upload cancellation never touches SFTP');
+    assert.equal(fixture.authentications, 1, 'SFTP reuses the authenticated terminal connection');
     await capture('transfer-canceled');
     await click('#transfer-hide');
     await toggleTransfer();
     assert.equal(await transferCount(), 0, 'dismissing a result does not keep history');
     await click('#transfer-hide');
-
-    fixture.rzAvailable = false;
-    await drop(pane, [missingRzUpload]);
-    await waitFor('missing remote rz reports an error', hasTransfer(/rz: command not found/));
-    assert.equal(fixture.execRuns.at(-1).code, 127);
-    fixture.rzAvailable = true;
-    assert.equal(await write('probe\r'), true, 'the SSH session remains writable after remote rz failure');
-    await waitFor('interactive shell still responds after remote rz failure', () => evaluate(
-      `document.querySelector(${JSON.stringify(pane)})?.closest('.pane')?.querySelector('.xterm-rows')?.textContent.includes('__fixture_shell_resumed__')`));
-    assert.equal(fixture.sftpRequests, 0);
-    await click('#transfer-hide');
-    console.log('Packaged built-in SSH: password login, fixed rz exec upload, folder rejection, auto-dismiss, cancellation and missing-rz recovery passed on one SSH connection.');
+    console.log('Packaged built-in SSH and SFTP: password login, file/folder drops, exclusive creation, single current row and cancellation passed on one SSH connection.');
 
     await click('#agent-toggle');
     await waitFor('Local CLI off revokes inspection', cliEnabled(false));
@@ -404,40 +368,40 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await waitFor('Local CLI restored to off', cliEnabled(false));
     console.log('Packaged Agent SSH control: once-per-connection opt-in, direct exec without confirmation, live upload counters, and revocation passed.');
 
-    assert.equal(await transferCount(), 0, 'successful uploads do not leave a finished row');
+    // Starting automatic ZMODEM replaces a finished SFTP display.
+    await drop(pane, [upload]);
+    await waitFor('finished SFTP row before automatic rz', hasTransfer(/file already exists/i));
 
     const rzIndex = fixture.peerRuns.length;
     assert.equal(await write('rz\r'), true);
     await waitFor('automatic rz offer', has('zmodem-auto-text', /ZMODEM upload/));
-    assert.equal(await transferCount(), 0, 'automatic rz offer starts with no finished upload row');
+    assert.equal(await transferCount(), 0, 'automatic rz offer dismisses the finished SFTP row');
     assert.equal(await evaluate(`${byId('zmodem-auto-policy-row')}.hidden`), false);
     assert.equal(await evaluate(`[...${byId('zmodem-auto-policy')}.options].filter(o=>!o.disabled).length`), 7,
       'send offers 7 enabled policies (newer-and-larger hidden)');
     await capture('zmodem-offer');
     await drop(pane, [dropTree]);
     await waitFor('automatic rz refuses a folder without consuming the offer',
-      has('status', /ZMODEM sends regular files only/));
+      has('status', /ZMODEM sends files only/));
     assert.equal(await evaluate(`${byId('zmodem-auto')}.dataset.phase`), 'offer');
     await drop(pane, rzDrops);
-    await waitFor('rz transfer completion auto-dismisses', has('status', /^ZMODEM complete/), 30000);
-    assert.equal(await evaluate(`${byId('zmodem-auto')}.hidden`), true,
-      'successful automatic uploads dismiss without a button click');
+    await waitFor('rz transfer completion', has('zmodem-auto-text', /^ZMODEM complete/), 30000);
     await waitFor('real rz exits', () => fixture.peerRuns[rzIndex]?.code !== undefined);
     assert.equal(fixture.peerRuns[rzIndex].code, 0, fixture.peerRuns[rzIndex].diagnostic);
     assert.deepEqual(await readFile(path.join(serverDir, 'rz-upload.bin')), payload);
     assert.deepEqual(await readFile(path.join(serverDir, 'rz-empty.txt')), Buffer.alloc(0));
     assert.equal(fixture.files.has(`${REMOTE_HOME}/rz-upload.bin`), false, 'An rz drop must not route via SFTP');
 
-    assert.equal(await evaluate(`${byId('zmodem-auto')}.hidden`), true);
+    await drop(pane, [upload]);
+    await waitFor('terminal drop returns to SFTP after automatic rz', hasTransfer(/file already exists/i));
+    assert.equal(await evaluate(`${byId('zmodem-auto')}.hidden`), true,
+      'new SFTP transfer dismisses the finished ZMODEM result');
 
     const szIndex = fixture.peerRuns.length;
     assert.equal(await write('sz\r'), true);
     await waitFor('automatic sz offer', has('zmodem-auto-text', /ZMODEM download/));
     await click('#zmodem-auto-choose');
     await waitFor('sz transfer completion', has('zmodem-auto-text', /^ZMODEM complete/), 30000);
-    assert.equal(await evaluate(`${byId('zmodem-auto')}.hidden`), false,
-      'successful downloads retain their completion UI');
-    assert.equal(await evaluate(`${byId('zmodem-auto-dismiss')}.hidden`), false);
     await waitFor('real sz exits', () => fixture.peerRuns[szIndex]?.code !== undefined);
     assert.equal(fixture.peerRuns[szIndex].code, 0, fixture.peerRuns[szIndex].diagnostic);
     assert.deepEqual(await readFile(path.join(received, downloadNames[0])), payload);

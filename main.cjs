@@ -672,7 +672,7 @@ async function runSftpTransfer(event, id, entry, direction, run) {
     || entry.webContentsId !== wcId || entry.sshStarting) {
     throw new Error('Session is not ready');
   }
-  if (sftpTransfers.has(wcId)) throw new Error('A file transfer is already in progress');
+  if (sftpTransfers.has(wcId)) throw new Error('An SFTP transfer is already in progress');
   const verb = direction === 'upload' ? 'Upload' : 'Download';
   const st = { id, entry, direction, token: crypto.randomUUID(), abort: new AbortController(),
     client: null, cwd: null,
@@ -755,27 +755,22 @@ async function confirmSftpUpload(event, st, message, names) {
 async function confirmZmodemUpload(event, st, message, names) {
   const res = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
     type: 'question', buttons: ['Cancel', 'Upload'], defaultId: 0, cancelId: 0,
-    title: 'ZMODEM upload', message,
-    detail: `${names}\n\nHarbor will run the fixed remote command "rz" on a separate channel of this SSH connection. Files go to the remote account's login directory, not the interactive shell's current directory. To use the current directory, run rz in the terminal first and then drop files. The remote host must have lrzsz (rz). Regular files only; directories are not supported. Existing files are skipped.`,
+    title: 'ZMODEM upload fallback', message,
+    detail: `${names}\n\nSFTP is unavailable on this host. Harbor will start the fixed remote command "rz" on a separate channel of the existing SSH connection. Files normally land in the remote account's login directory; folders cannot be sent. Existing files are skipped by the receiver.`,
     signal: st.abort.signal, noLink: true,
   });
   st.check();
   return res.response === 1;
 }
 
-// Built-in SSH pane drops use a dedicated `rz` exec channel on the same authenticated
+// Pane-drop fallback for built-in SSH when the SFTP subsystem cannot even
+// open. This uses a dedicated `rz` exec channel on the same authenticated
 // connection; it never writes commands or file bytes into the interactive
-// terminal.
+// terminal. Only reached before SFTP has resolved a destination or mutated
+// anything, and only for file drops (folders remain SFTP-only).
 async function runZmodemDropUpload(event, id, entry, paths) {
   return runSftpTransfer(event, id, entry, 'upload', async (st) => {
-    st.update({ text: 'Preparing ZMODEM upload...', cancelable: true });
-    for (const filePath of paths) {
-      const stat = await fsp.lstat(filePath).catch(() => null);
-      st.check();
-      if (!stat || !stat.isFile()) {
-        throw new Error('ZMODEM upload accepts regular files only; directories are not supported');
-      }
-    }
+    st.update({ text: 'Preparing ZMODEM fallback...', cancelable: true });
     const prepared = await prepareZmodemFiles(paths, st.check);
     st.check();
     const names = prepared.files.slice(0, 8)
@@ -786,7 +781,7 @@ async function runZmodemDropUpload(event, id, entry, paths) {
       `${names}${prepared.files.length > 8 ? ', …' : ''}`)) return { canceled: true };
 
     st.update({ text: 'Starting remote rz...', bytes: 0, total: prepared.totalBytes });
-    const channel = await entry.pty.openExec('rz', st.abort.signal); // fixed command — no renderer input
+    const channel = await entry.pty.openExec('rz'); // fixed command — no renderer input
     // Register the cleanup before the cancellation check: an abort racing
     // the open must still destroy the freshly accepted exec channel.
     st.client = { disconnect: () => { try { channel.destroy(); } catch { /* gone */ } } };
@@ -804,16 +799,12 @@ async function runZmodemDropUpload(event, id, entry, paths) {
       },
     });
     st.check();
-    channel.once('error', () => {});
-    channel.end();
-    st.client = null;
     const count = result.count ?? prepared.files.length;
     const bytes = result.sent ?? prepared.totalBytes;
     const skipped = result.skipped ? `, ${result.skipped} skipped` : '';
     const resumed = result.resumed ? `, ${result.resumed} resumed` : '';
-    const warning = typeof result.warning === 'string' ? result.warning : null;
-    return { text: `Uploaded ${count}/${prepared.files.length} file(s)${skipped}${resumed}, ${bytes} bytes via ZMODEM.${warning ? ` ${warning}` : ''}`,
-      bytes, ...(warning ? { warning } : {}) };
+    return { text: `Uploaded ${count}/${prepared.files.length} file(s)${skipped}${resumed}, ${bytes} bytes via ZMODEM (SFTP unavailable).`,
+      bytes };
   });
 }
 
@@ -841,7 +832,8 @@ async function handleFileDrop(event, surface, id, paths) {
       return;
     }
     // A pending rz offer on THIS exact session claims a pane drop as the
-    // ZMODEM send consent — the SFTP slot is never touched.
+    // ZMODEM send consent — the SFTP slot is never touched. A mismatched
+    // offer still routes to SFTP.
     const zs = modemStates.get(wcId);
     if (zs?.automatic && zs.entry === entry && entry.modem === zs) {
       if (zs.direction === 'send' && zs.phase === 'offer' && !zs.busy) {
@@ -852,7 +844,7 @@ async function handleFileDrop(event, surface, id, paths) {
           for (const p of paths) {
             const lst = await fsp.lstat(p).catch(() => null);
             if (!lst || !lst.isFile()) {
-              report({ text: 'ZMODEM sends regular files only. Use an explicit SFTP session to upload folders.' });
+              report({ text: 'ZMODEM sends files only. Cancel the request to upload folders via SFTP.' });
               return;
             }
             if (!isOwnFrame(event) || !offerOpen(zs)) throw new Error('offer expired');
@@ -870,18 +862,12 @@ async function handleFileDrop(event, surface, id, paths) {
       }
       return;
     }
-    if (entry.kind === 'ssh') {
-      if (entry.builtinSsh) {
-        await runZmodemDropUpload(event, id, entry, paths);
-      } else {
-        report({ text: 'System OpenSSH cannot accept direct file drops. Run rz in that terminal first, or choose Built-in SSH for ZMODEM drops.' });
-      }
-      return;
-    }
-    await runSftpTransfer(event, id, entry, 'upload', async (st) => {
+    let sftpReady = false;
+    const sftpResult = await runSftpTransfer(event, id, entry, 'upload', async (st) => {
       await st.open();
       st.cwd = await st.client.realpath('.');
       st.check();
+      sftpReady = true;
       const plan = await planSftpDrop(paths, st.check);
       st.check();
       const names = plan.items.slice(0, 8)
@@ -904,6 +890,15 @@ async function handleFileDrop(event, surface, id, paths) {
         + `, ${result.bytes} bytes to ${st.cwd}.`,
         bytes: result.bytes };
     });
+    // Only a pre-destination SFTP failure may fall back. Once the subsystem
+    // has resolved a cwd — and especially once planning/confirmation or any
+    // remote mutation has started — the error stays an SFTP failure rather
+    // than silently changing transport or destination.
+    if (sftpResult?.failed && !sftpReady
+        && entry.builtinSsh && sessions.get(id) === entry && isOwnFrame(event)) {
+      report({ text: `SFTP unavailable (${sftpResult.reason}); trying ZMODEM rz on a separate channel…` });
+      await runZmodemDropUpload(event, id, entry, paths);
+    }
   } catch (err) {
     report({ text: `Upload rejected: ${String(err?.message || 'Transfer failed').slice(0, 180)}` });
   }

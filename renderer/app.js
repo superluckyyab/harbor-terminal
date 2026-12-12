@@ -1,10 +1,5 @@
 import { buildWorkspace, parseWorkspace, WORKSPACE_STORAGE_KEY } from './workspace.mjs';
-import { cleanLabel, cleanGroup, cleanDescription } from './session-metadata.mjs';
-import {
-  PROFILE_FIELDS_BY_PROTOCOL, cleanStoredProfile, cleanStoredProfiles,
-  migrateLegacyRecentProfiles, profileConnectionKey, profileFromRequest,
-  planSessionProfile,
-} from './session-profiles.mjs';
+import { cleanLabel, cleanGroup, cleanDescription, metaLabel, metaGroup, metaDescription } from './session-metadata.mjs';
 import { THEMES, DEFAULT_THEME, THEME_STORAGE_KEY, resolveThemeKey } from './themes.mjs';
 import { entryKindFor, entryCompatible, bindingFingerprint, findBinding, setBinding, makeSshEntry, identityFor, createMatcher, ARM_TIMEOUT_MS, SCAN_BOUND } from './onekeys.mjs';
 import { initOneKeysUI, openManager, wireManagerControls, askAccountResponses, closeManager, refreshOneKeys, getOneKeys } from './onekeys-ui.mjs';
@@ -24,7 +19,6 @@ import { createAgentSentView } from './agent-sent-view.mjs';
 import { createAgentResultView } from './agent-result-view.mjs';
 import { installDockResizers, fontShortcut, normalizeFontSize, DEFAULT_FONT_SIZE, TERMINAL_FONT_KEY, cleanDockTabs, DOCK_TAB_KEY } from './workbench.mjs';
 import { createTransferDock } from './transfer-dock.mjs';
-import { finishAutoZProgress, isAutoZEventCurrent } from './auto-z-progress.mjs';
 import { MOUSE_PREFS_KEY, MOUSE_PREFS, parseMousePrefs } from './terminal-mouse.mjs';
 'use strict';
 
@@ -89,7 +83,17 @@ const RECENT_KEY = 'harbor.recentSessions';
 const MAX_PROFILES = 50;
 const MAX_RECENT = 16;
 const MAX_TABS = 16;
-const PROTOCOLS = new Set(Object.keys(PROFILE_FIELDS_BY_PROTOCOL));
+const PROTOCOLS = new Set(['local','ssh','sftp','tcp','telnet','serial','tmux']);
+const PROFILE_FIELD_MAX = { host: 253, user: 64, port: 5, path: 128, baudRate: 6, jumpHost: 253, jumpUser: 64, jumpPort: 5, tmuxName: 64, tmuxAction: 20, dataBits: 2, stopBits: 2, parity: 5, flow: 9, terminalType: 14, encoding: 12, system: 12, shell: 12, sshClient: 7 };
+const PROFILE_FIELDS_BY_PROTOCOL = {
+  local: ['shell','terminalType','encoding','system'],
+  ssh: ['host','user','port','jumpHost','jumpUser','jumpPort','sshClient','terminalType','encoding','system'],
+  sftp: ['host','user','port','terminalType','encoding','system'],
+  tcp: ['host','port','encoding','system'],
+  telnet: ['host','port','terminalType','encoding','system'],
+  serial: ['path','baudRate','dataBits','stopBits','parity','flow','encoding','system'],
+  tmux: ['tmuxName','tmuxAction','terminalType','encoding','system'],
+};
 let quickBar = null; // assigned at init; read by sender/quickbar hooks
 let dockResizers = null; // dock-edge grips; cancel() discards a live drag
 let agentDock = null;    // Agent review dock; assigned at init, reset() on lock
@@ -202,13 +206,57 @@ function initDockTabs() {
 function loadProfiles() {
   try {
     const raw = localStorage.getItem(PROFILE_KEY);
-    return raw ? cleanStoredProfiles(JSON.parse(raw), MAX_PROFILES) : Object.create(null);
+    if (!raw) return Object.create(null);
+    const parsed = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return Object.create(null);
+    }
+    const clean = Object.create(null);
+    for (const [name, prof] of Object.entries(parsed)) {
+      if (Object.keys(clean).length >= MAX_PROFILES) break;
+      if (typeof name !== 'string' || name.length === 0 || name.length > 64) continue;
+      if (prof === null || typeof prof !== 'object') continue;
+      const proto = PROTOCOLS.has(prof.protocol) ? prof.protocol : 'local';
+      const entry = Object.assign(Object.create(null), { protocol: proto });
+      for (const f of PROFILE_FIELDS_BY_PROTOCOL[proto]) {
+        const v = prof[f];
+        if (v !== undefined && (typeof v === 'string' || typeof v === 'number')) {
+          entry[f] = String(v).slice(0, PROFILE_FIELD_MAX[f] || 256);
+        }
+      }
+      // Saved-profile metadata is independent of protocol; each value is
+      // tolerated individually — a malformed one simply drops.
+      const meta = { label: metaLabel(prof.label), group: metaGroup(prof.group),
+        description: metaDescription(prof.description) };
+      for (const [k, v] of Object.entries(meta)) if (v !== undefined) entry[k] = v;
+      clean[name] = entry;
+    }
+    return clean;
   } catch {
     return Object.create(null);
   }
 }
 
-// Recently opened sessions are bounded history. Endpoint fields only — the optional
+// Shared cleaner for stored profile-shaped objects (profiles and recent
+// sessions alike): protocol whitelist, declared fields only, capped strings.
+function cleanStoredProf(raw) {
+  if (raw === null || typeof raw !== 'object') return null;
+  const proto = PROTOCOLS.has(raw.protocol) ? raw.protocol : 'local';
+  const entry = Object.assign(Object.create(null), { protocol: proto });
+  for (const f of PROFILE_FIELDS_BY_PROTOCOL[proto]) {
+    const v = raw[f];
+    if (v !== undefined && (typeof v === 'string' || typeof v === 'number')) {
+      entry[f] = String(v).slice(0, PROFILE_FIELD_MAX[f] || 256);
+    }
+  }
+  const meta = { label: metaLabel(raw.label), group: metaGroup(raw.group),
+    description: metaDescription(raw.description) };
+  for (const [k, v] of Object.entries(meta)) if (v !== undefined) entry[k] = v;
+  return entry;
+}
+
+// Recently opened sessions: persisted so a restarted app can reopen a
+// previous window with one click. Endpoint fields only — the optional
 // entryId just names the OneKey the session used (a reference, not a secret).
 function loadRecent() {
   try {
@@ -219,7 +267,7 @@ function loadRecent() {
     for (const item of parsed) {
       if (out.length >= MAX_RECENT) break;
       if (item === null || typeof item !== 'object') continue;
-      const prof = cleanStoredProfile(item.prof);
+      const prof = cleanStoredProf(item.prof);
       if (!prof) continue;
       const title = typeof item.title === 'string' && item.title.trim()
         ? item.title.slice(0, 64) : 'session';
@@ -239,21 +287,21 @@ function storeRecent(list) {
   } catch { /* private mode */ }
 }
 
-// Called after a center session is ready: keep the endpoint at the front of
-// Recent history. Permanent entries are maintained independently in profiles.
+// Called when a remote session tab is created: keep the endpoint at the
+// front of the Recent list (deduped by endpoint fields) so it survives
+// restart and is one click away in the Session dock.
 function recordRecentSession(record) {
   if (!record || record.kind === 'local' || record.zone !== 'center') return;
   const prof = profileFromRequest(record.request);
   if (!prof) return;
   const entryId = record.request?.oneKeyId || record.accountEntryId || null;
   const title = (record.nameSpan?.textContent || record.title || 'session').slice(0, 64);
-  const key = profileConnectionKey(prof);
-  const list = loadRecent().filter((r) => profileConnectionKey(r.prof) !== key);
+  const key = JSON.stringify(prof);
+  const list = loadRecent().filter((r) => JSON.stringify(r.prof) !== key);
   const item = { title, prof };
   if (entryId) item.entryId = entryId;
   list.unshift(item);
   storeRecent(list);
-  renderSessionDock();
 }
 
 function storeProfiles(profiles) {
@@ -266,41 +314,7 @@ function storeProfiles(profiles) {
   }
 }
 
-let recentMigrationDone = false;
-function migrateRecentProfiles() {
-  if (recentMigrationDone) return;
-  recentMigrationDone = true;
-  const storage = {
-    getItem: (key) => localStorage.getItem(key),
-    setItem: (key, value) => localStorage.setItem(key, value),
-  };
-  const result = migrateLegacyRecentProfiles(storage, loadProfiles(), loadRecent(), MAX_PROFILES);
-  if (result.error) {
-    setStatus(`Could not migrate Recent sessions to Session: ${result.error.message}. Recent entries remain available; check browser storage and restart Harbor to retry.`, true);
-    return;
-  }
-  if (result.overflow) {
-    setStatus(`Some Recent sessions could not be saved: Session is full (${MAX_PROFILES}). Remove a saved session to make room.`, true);
-  }
-}
-
-function saveSuccessfulSessionProfile(record) {
-  if (!record || record.zone !== 'center' || record.request?.auto === true) return;
-  const profile = profileFromRequest(record.request);
-  if (!profile) return;
-  if (record.displayTitle) profile.label = record.displayTitle;
-  const profiles = loadProfiles();
-  const plan = planSessionProfile(profiles, profile, record.title, MAX_PROFILES);
-  if (plan.full) {
-    setStatus(`Could not save "${record.title}" to Session: the list is full (${MAX_PROFILES}). Remove a saved session and reconnect to keep it.`, true);
-    return;
-  }
-  if (!plan.added) return;
-  if (storeProfiles(plan.profiles)) refreshProfileSelect();
-}
-
 function refreshProfileSelect() {
-  migrateRecentProfiles();
   const profiles = loadProfiles();
   profileSelect.innerHTML = '';
   const empty = document.createElement('option');
@@ -900,7 +914,7 @@ function validProfileName(name, { existing = null, profiles = null } = {}) {
   return clean;
 }
 
-// Open from the Session dock. The profile is copied through the
+// One-click open from the Session dock. The profile is copied through the
 // same validated form/build path as the modal, so endpoint validation,
 // OneKey binding fingerprints, and Account reply collection cannot diverge.
 async function openProfileDirect(name, prof, entryId = null) {
@@ -945,12 +959,30 @@ async function openProfileDirect(name, prof, entryId = null) {
     }
     setStatus(`Opening "${name}"…`);
     // createTab synchronously claims its tab slot before the async connect;
-    // a short cooldown also suppresses overlapping open gestures.
+    // a short cooldown only suppresses accidental double-clicks.
     setTimeout(() => { profileOpenBusy = false; }, 600);
   } catch (err) {
     profileOpenBusy = false;
     setStatus(`Profile "${name}": ${err.message}`, true);
   }
+}
+
+// Reverse of applyProfile for profile-able sessions: copy only the declared
+// request fields, never credentials, passwords, OneKey bindings, or ephemeral
+// runtime state. Returns null for types that cannot become a profile.
+function profileFromRequest(request) {
+  if (!request || typeof request !== 'object') return null;
+  const proto = request.type;
+  if (!PROTOCOLS.has(proto)) return null;
+  const prof = Object.assign(Object.create(null), { protocol: proto });
+  for (const f of PROFILE_FIELDS_BY_PROTOCOL[proto]) {
+    const v = request[f];
+    if (v !== undefined && v !== null && v !== ''
+        && (typeof v === 'string' || typeof v === 'number')) {
+      prof[f] = String(v).slice(0, PROFILE_FIELD_MAX[f] || 256);
+    }
+  }
+  return prof;
 }
 
 // Persist a OneKey binding so the saved profile auto-answers auth on open.
@@ -990,7 +1022,11 @@ async function savePasswordAsBoundOneKey(finalName, prof, password) {
   return true;
 }
 
-// Save a live session's endpoint as a persistent Session-dock profile.
+// Save a live session's endpoint as a persistent Session-dock profile. The
+// credential path the live session used (SSH OneKey, Account OneKey, or a
+// manually typed password offered here) is persisted with it so one click
+// reconnects after a restart. Secrets live in the OS credential store via
+// the OneKeys file — never in profile metadata.
 async function saveSessionAsProfile(record) {
   const prof = profileFromRequest(record.request);
   if (!prof) {
@@ -1034,7 +1070,7 @@ async function saveSessionAsProfile(record) {
   try {
     if (knownEntryId) {
       await bindOneKeyToProfile(finalName, prof, knownEntryId);
-      setStatus(`Saved "${finalName}" to Session with its sign-in — double-click or press Enter to reconnect.`);
+      setStatus(`Saved "${finalName}" to Session with its sign-in — one click reconnects.`);
     } else if (password) {
       await savePasswordAsBoundOneKey(finalName, prof, password);
       setStatus(`Saved "${finalName}" to Session with the stored password.`);
@@ -1050,21 +1086,6 @@ async function saveSessionAsProfile(record) {
 // recorded OneKey id as a credential hint when it still exists.
 function openRecentDirect(item) {
   void openProfileDirect(item.title, item.prof, item.entryId || null);
-}
-
-function wireSessionEntry(btn, open) {
-  btn.setAttribute('aria-keyshortcuts', 'Enter');
-  btn.title = 'Double-click or press Enter to open; right-click for actions';
-  btn.addEventListener('dblclick', (e) => {
-    if (!e.isTrusted) return;
-    e.preventDefault();
-    open();
-  });
-  btn.addEventListener('keydown', (e) => {
-    if (!e.isTrusted || e.key !== 'Enter' || e.repeat) return;
-    e.preventDefault();
-    open();
-  });
 }
 
 // Promote a Recent entry to a permanent Session profile; when it carried a
@@ -1306,11 +1327,9 @@ function rebuildExplorer() {
 function renderSessionDock() {
   const q = sessionFilter.value.trim().toLowerCase();
   sessionList.innerHTML = '';
-  const profiles = loadProfiles();
-  const savedKeys = new Set(Object.values(profiles).map(profileConnectionKey));
-  // Recent entries already represented by any saved name are omitted.
+  // Recent: persisted open-session endpoints — survives restart, one click
+  // reopens the window. Rendered as its own group above saved profiles.
   const recents = loadRecent().filter((r) => {
-    if (savedKeys.has(profileConnectionKey(r.prof))) return false;
     if (!q) return true;
     const hay = `${r.title} ${r.prof.label || ''} ${r.prof.host || ''} ${r.prof.path || ''}`.toLowerCase();
     return hay.includes(q);
@@ -1330,7 +1349,11 @@ function renderSessionDock() {
       const span = document.createElement('span');
       span.textContent = item.title;
       btn.append(sq, span);
-      wireSessionEntry(btn, () => openRecentDirect(item));
+      btn.title = 'Reopen this session (right-click for actions)';
+      btn.addEventListener('click', (e) => {
+        if (!e.isTrusted) return;
+        openRecentDirect(item);
+      });
       btn.addEventListener('contextmenu', (e) => {
         if (!e.isTrusted) return;
         e.preventDefault();
@@ -1340,6 +1363,7 @@ function renderSessionDock() {
       sessionList.appendChild(li);
     }
   }
+  const profiles = loadProfiles();
   // Group by the profile's saved `group` field: ungrouped first, then named
   // groups sorted. Everything is textContent — saved text never becomes HTML.
   const groups = new Map();
@@ -1387,7 +1411,11 @@ function renderSessionDock() {
       const span = document.createElement('span');
       span.textContent = prof.label ? `${prof.label} (${name})` : name;
       btn.append(sq, span);
-      wireSessionEntry(btn, () => { void openProfileDirect(name, prof); });
+      btn.title = 'Open this saved session (right-click for actions)';
+      btn.addEventListener('click', (e) => {
+        if (!e.isTrusted) return;
+        void openProfileDirect(name, prof);
+      });
       btn.addEventListener('contextmenu', (e) => {
         if (!e.isTrusted) return;
         e.preventDefault();
@@ -1721,11 +1749,9 @@ function refreshDropTargets() {
     if (ok) {
       t.termHost.dataset.fileDrop = 'pane';
       t.termHost.dataset.dropSession = t.id;
-      t.termHost.title = t.kind === 'sftp'
-        ? 'Drop files or folders to upload via SFTP'
-        : t.request?.sshClient === 'builtin'
-          ? 'Drop regular files to upload via ZMODEM to the remote login directory; run rz first to use the shell directory'
-          : 'System OpenSSH: run rz in this terminal before dropping files, or choose Built-in SSH';
+      t.termHost.title = t.modemCapable
+        ? 'Drop files or folders; while rz is waiting, drop files only'
+        : 'Drop files or folders to upload via SFTP';
     } else if (t.termHost.dataset.fileDrop) {
       delete t.termHost.dataset.fileDrop;
       delete t.termHost.dataset.dropSession;
@@ -2065,6 +2091,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     applyTabColor(record);
   }
   map.set(id, record);
+  recordRecentSession(record);
   sq.className = `sq ${PROTO_SQ[request.type] || 'sq-gray'}`;
 
   record.cleanupFns.push(
@@ -2380,8 +2407,6 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
             ? `${result.label || title} started (awaiting login).`
             : `${result.label || title} started.`
       );
-      saveSuccessfulSessionProfile(record);
-      recordRecentSession(record);
     } else {
       window.harbor.close(id).catch(() => {});
     }
@@ -4331,7 +4356,7 @@ zBarDismiss.addEventListener('click', clearAutoZBar);
 
 window.harbor.onAutoZ((m) => {
   if (!m || typeof m !== 'object') return;
-  if (autoZState && !isAutoZEventCurrent(autoZState, m)) return;
+  if (autoZState && m.token !== autoZState.token) return; // stale state event
   if (m.phase === 'offer') {
     const t = autoZOfferable(m.sessionId);
     if (!t) return; // no eligible live pane — leave the offer to expire quietly
@@ -4368,8 +4393,8 @@ window.harbor.onAutoZ((m) => {
     zBar.hidden = false;
     return;
   }
-  if (!isAutoZEventCurrent(autoZState, m)) return;
   if (m.phase === 'wire') {
+    if (!autoZState) return;
     const n = m.sent !== undefined ? m.sent : (m.received !== undefined ? m.received : null);
     const verb = m.direction === 'send' ? 'Uploading' : 'Downloading';
     const pct = typeof n === 'number' && typeof m.of === 'number' && m.of > 0
@@ -4391,17 +4416,18 @@ window.harbor.onAutoZ((m) => {
     return;
   }
   if (m.phase === 'done') {
-    const state = autoZState;
     autoZState = null;
     delete zBar.dataset.phase;
     // dataset.owner stays until clearAutoZBar so disposeTab can find it.
     zBarPolicyRow.hidden = true;
-    const completion = finishAutoZProgress(state, m, {
-      setText: (text) => { zBarText.textContent = text; },
-      setStatus,
-      dismiss: clearAutoZBar,
-    });
-    if (completion.action === 'ignore' || completion.action === 'dismiss') return;
+    const extras = [
+      m.skipped ? `${m.skipped} skipped` : null,
+      m.resumed ? `${m.resumed} resumed` : null,
+      m.warning ? `${m.warning}` : null,
+    ].filter(Boolean);
+    zBarText.textContent = m.ok
+      ? `ZMODEM complete — ${m.count != null ? `${m.count} file(s), ` : ''}${m.bytes ?? 0} bytes.${extras.length ? ` (${extras.join(', ')})` : ''}`
+      : `ZMODEM failed: ${m.error || 'transfer failed'}`;
     zBarChoose.hidden = true;
     zBarCancel.hidden = true;
     zBarDismiss.hidden = false;
