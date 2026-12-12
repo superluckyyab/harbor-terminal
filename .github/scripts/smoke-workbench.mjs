@@ -685,6 +685,8 @@ export async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
               document.getElementById(tab).click();
               const node = el(selector);
               if (!node) { out.push(selector + ' is missing'); continue; }
+              // Saved rows can follow group headings in scrollable lists.
+              node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
               const parent = el(container);
               const edge = parent.getBoundingClientRect();
               const range = document.createRange();
@@ -699,6 +701,13 @@ export async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
                   ' (fs=' + getComputedStyle(node).fontSize +
                   ' text=' + Math.round(text.top) + '-' + Math.round(text.bottom) +
                   ' edge=' + Math.round(edge.top) + '-' + Math.round(edge.bottom) + ')');
+              }
+              const button = node.closest('.sess-load');
+              if (button) {
+                const b = button.getBoundingClientRect();
+                if (!button.contains(document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2))) {
+                  out.push('saved Session row is not hit-testable while ' + tab + ' is active');
+                }
               }
               // Pane heads are hidden in compact viewports; the section
               // actions live beside their filter inputs and must stay usable.
