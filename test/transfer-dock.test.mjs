@@ -89,7 +89,7 @@ globalThis.document = {
   body: { matches: () => false },
 };
 
-function harness({ cancelResult = true } = {}) {
+function harness({ cancelResult = true, onStatus = () => {} } = {}) {
   const ids = ['transfer-dock', 'transfer-jobs', 'transfer-empty', 'transfer-hide'];
   const els = Object.fromEntries(ids.map((id) => [id, new El(id === 'transfer-jobs' ? 'ol' : 'div')]));
   const handlers = [];
@@ -102,7 +102,7 @@ function harness({ cancelResult = true } = {}) {
     $: (id) => els[id],
     api,
     fmtBytes: (n) => `${n}B`,
-    setStatus: (t, isErr) => statuses.push([t, isErr]),
+    setStatus: (t, isErr) => { statuses.push([t, isErr]); onStatus(t, isErr); },
     layout: () => {},
   });
   const emit = (m) => { for (const fn of handlers) fn(m); };
@@ -115,7 +115,7 @@ function harness({ cancelResult = true } = {}) {
 }
 
 const base = (phase, token, extra = {}) => ({
-  phase, token, direction: 'upload', text: `${phase} text`,
+  phase, token, direction: 'download', text: `${phase} text`,
   total: 100, bytes: phase === 'running' ? 40 : 100, startedAt: 0, ...extra,
 });
 
@@ -130,6 +130,49 @@ test('waiting -> running -> done renders one row; next transfer replaces it', ()
   h.emit(base('waiting', 'b'));
   assert.equal(h.els['transfer-jobs'].children.length, 1);
   assert.equal(h.jobEl().dataset.phase, 'waiting');
+});
+
+test('successful upload records completion status and immediately clears its row', () => {
+  const h = harness();
+  h.emit(base('waiting', 'upload', { direction: 'upload' }));
+  h.emit(base('running', 'upload', { direction: 'upload' }));
+  h.emit(base('done', 'upload', { direction: 'upload', text: 'Upload complete.' }));
+  assert.deepEqual(h.statuses.at(-1), ['Upload complete.', false]);
+  assert.equal(h.els['transfer-jobs'].children.length, 0);
+  assert.equal(h.els['transfer-empty'].hidden, false);
+  assert.equal(h.els['transfer-dock'].hidden, true);
+});
+
+test('downloads and failed, canceled or warning uploads remain reviewable', () => {
+  for (const final of [
+    base('done', 'download'),
+    base('failed', 'failed', { direction: 'upload' }),
+    base('canceled', 'canceled', { direction: 'upload' }),
+    base('done', 'warning', { direction: 'upload', warning: 'Receiver did not confirm final marker' }),
+  ]) {
+    const h = harness();
+    h.emit(base('waiting', final.token, { direction: final.direction }));
+    h.emit(final);
+    assert.equal(h.els['transfer-jobs'].children.length, 1, `${final.phase}/${final.token} remains`);
+    assert.equal(h.els['transfer-dock'].hidden, false);
+  }
+});
+
+test('a completion status callback cannot clear a newer transfer', () => {
+  let h;
+  h = harness({
+    onStatus: (text) => {
+      if (text === 'done text') h.emit(base('waiting', 'newer', { direction: 'download' }));
+    },
+  });
+  h.emit(base('waiting', 'old', { direction: 'upload' }));
+  h.emit(base('running', 'old', { direction: 'upload' }));
+  h.emit(base('done', 'old', { direction: 'upload' }));
+  assert.equal(h.jobEl().dataset.phase, 'waiting');
+  assert.equal(h.jobEl().querySelector('.transfer-summary').textContent, 'waiting text');
+  assert.equal(h.els['transfer-dock'].hidden, false);
+  h.emit(base('done', 'old', { direction: 'upload' }));
+  assert.equal(h.jobEl().dataset.phase, 'waiting', 'stale completion does not clear the active token');
 });
 
 test('waiting cannot clobber an active transfer; stale and duplicate events ignored', () => {
