@@ -74,7 +74,13 @@ async function launch() {
     try {
       const text = await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8');
       const n = Number(text.split(/\r?\n/, 1)[0]);
-      return Number.isInteger(n) && n > 0 && n <= 65535 ? n : null;
+      if (!Number.isInteger(n) || n <= 0 || n > 65535) return null;
+      // Windows can expose a partially written numeric first line. Treat the
+      // port as real only after the loopback CDP endpoint answers; otherwise
+      // keep re-reading until the complete port arrives.
+      const probe = await fetch(`http://127.0.0.1:${n}/json/version`, { signal: AbortSignal.timeout(1000) })
+        .then((res) => res.ok).catch(() => false);
+      return probe ? n : null;
     } catch (err) {
       if (err.code === 'ENOENT' || (err.code === 'EBUSY' && process.platform === 'win32')) return null;
       throw err;
