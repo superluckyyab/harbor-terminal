@@ -158,6 +158,27 @@ test('Recent-to-profile merge has no storage side effects and file existence pre
   assert.equal(relaunched.profiles, afterDelete, 'existing empty store remains empty');
 });
 
+test('Recent merge endpoint dedupe preserves manual metadata and reports cap overflow', () => {
+  const manual = { protocol: 'ssh', host: 'same.test', label: 'Production', group: 'Core' };
+  const profiles = Object.assign(Object.create(null), { Manual: manual });
+  const deduped = mergeRecentProfiles(profiles, [
+    { title: 'Automatic name', prof: { protocol: 'ssh', host: 'same.test' } },
+  ]);
+  assert.equal(deduped.changed, false);
+  assert.equal(deduped.profiles, profiles);
+  assert.equal(deduped.profiles.Manual.label, 'Production');
+  assert.equal(deduped.profiles.Manual.group, 'Core');
+
+  const full = Object.create(null);
+  for (let i = 0; i < 50; i += 1) full[`P${i}`] = { protocol: 'tcp', host: `f${i}.test`, port: '1' };
+  const overflow = mergeRecentProfiles(full, [
+    { title: 'Overflow', prof: { protocol: 'tcp', host: 'new.test', port: '1' } },
+  ]);
+  assert.equal(overflow.changed, false);
+  assert.equal(overflow.overflow, 1);
+  assert.equal(Object.keys(overflow.profiles).length, 50);
+});
+
 test('profile cleaning rejects invalid shapes and enforces protocol defaults', () => {
   assert.equal(cleanStoredProfile(null), null);
   assert.equal(cleanStoredProfile([]), null);

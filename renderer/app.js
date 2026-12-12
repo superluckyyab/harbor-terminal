@@ -84,8 +84,8 @@ let senderTargetId = null; // last terminal the user explicitly focused
 let workbenchTargetId = null; // last selected terminal, for Outline
 
 const BAUD_RATES = [110,300,600,1200,2400,4800,9600,14400,19200,38400,57600,115200,128000,230400,256000,460800,921600];
-const PROFILE_KEY = 'harbor.profiles';
-const RECENT_KEY = 'harbor.recentSessions';
+const LEGACY_PROFILE_KEY = 'harbor.profiles';
+const LEGACY_RECENT_KEY = 'harbor.recentSessions';
 const MAX_PROFILES = 50;
 const MAX_RECENT = 16;
 const MAX_TABS = 16;
@@ -372,8 +372,8 @@ function initializeSessionStore() {
       // File creation is the migration marker. The import happens only while
       // sessions.v1.json is absent; once a file exists — even an empty one —
       // deletions are authoritative and legacy entries can never resurrect.
-      const legacyProfilesRead = readLegacyStorageJson(PROFILE_KEY, Object.create(null));
-      const legacyRecentRead = readLegacyStorageJson(RECENT_KEY, []);
+      const legacyProfilesRead = readLegacyStorageJson(LEGACY_PROFILE_KEY, Object.create(null));
+      const legacyRecentRead = readLegacyStorageJson(LEGACY_RECENT_KEY, []);
       const legacyError = legacyProfilesRead.error || legacyRecentRead.error;
       if (legacyError) {
         sessionStoreState.loaded = true;
@@ -405,8 +405,8 @@ function initializeSessionStore() {
         await initialWrite;
         sessionStoreState.exists = true;
         try {
-          localStorage.removeItem(PROFILE_KEY);
-          localStorage.removeItem(RECENT_KEY);
+          localStorage.removeItem(LEGACY_PROFILE_KEY);
+          localStorage.removeItem(LEGACY_RECENT_KEY);
           localStorage.removeItem('harbor.sessionProfilesMigration.v1');
         } catch { /* file exists, so failed cleanup cannot resurrect entries */ }
       } catch (err) {
@@ -5357,6 +5357,5 @@ for (const t of terminalSettings.TERMINAL_TYPES) {
 }
 $('f-term').value = terminalSettings.DEFAULT_TERMINAL_TYPE;
 applyProtocolVisibility();
-refreshProfileSelect();
 // refreshDevices + first bottom shell + layout run inside screen-lock
 // onReady above (after the authoritative state check resolves).
