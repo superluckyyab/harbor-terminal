@@ -582,13 +582,50 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   }
   assert.equal(await evaluate(`localStorage.getItem('harbor.dock-sizes.v1')`), '{}',
     'all dock size overrides cleared');
+  const savedProfiles = await evaluate(`JSON.parse(localStorage.getItem('harbor.profiles') || '{}')`);
+  assert.ok(Object.values(savedProfiles).some((prof) => prof.protocol === 'local'),
+    'center local sessions remain saved after their tabs close');
+  assert.ok(await evaluate(`document.querySelectorAll('#session-list .sess-load').length > 0`),
+    'saved Session rows remain after center-tab cleanup');
+  assert.equal(await evaluate(`document.querySelector('#session-list li.quiet') === null`), true,
+    'populated Session state has no empty placeholder');
   await smokeReadableChrome({ cdp, evaluate, waitFor, capture });
+
+  const filterInput = 'document.getElementById("session-filter")';
+  const originalFilter = await evaluate(`${filterInput}.value`);
+  const savedProfilesBeforeFilter = await evaluate(`localStorage.getItem('harbor.profiles')`);
+  try {
+    await evaluate(`(() => {
+      const input = ${filterInput};
+      input.value = '__harbor_smoke_no_matching_saved_session__';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await waitFor('empty filtered Session list', () => evaluate(
+      `Boolean(document.querySelector('#session-list li.quiet')) &&
+        document.querySelectorAll('#session-list .sess-load').length === 0`));
+    assert.equal(await evaluate(`localStorage.getItem('harbor.profiles')`), savedProfilesBeforeFilter,
+      'filtering does not change persisted profiles');
+    await smokeReadableChrome({
+      cdp, evaluate, waitFor,
+      capture: async (name) => capture(`${name}-sessions-filtered`),
+    });
+    assert.equal(await evaluate(`localStorage.getItem('harbor.profiles')`), savedProfilesBeforeFilter,
+      'empty-state readability checks do not change persisted profiles');
+  } finally {
+    await evaluate(`(() => {
+      const input = ${filterInput};
+      input.value = ${JSON.stringify(originalFilter)};
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await waitFor('Session filter restored', () => evaluate(
+      `${filterInput}.value === ${JSON.stringify(originalFilter)}`));
+  }
 }
 
 // Readable-chrome regression: real bounds/clickability/text checks at the
 // reference and compact viewports, incl. complete Shell rows and footer
 // separation.
-async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
+export async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
   const toggleTransfer = `(() => {
     const view = [...document.querySelectorAll('.menu-label')].find(b => b.textContent === 'View');
     view.click();
@@ -640,7 +677,9 @@ async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
             }
             for (const [tab, selector, container, action] of [
               ['dock-tab-explorer', '#explorer-list li.quiet', '#explorer-list', '#explorer-gear'],
-              ['dock-tab-session', '#session-list li.quiet', '#session-list', '#btn-new-session-dock'],
+              ['dock-tab-session',
+                '#session-list li.quiet, #session-list .sess-load span:last-child',
+                '#session-list', '#btn-new-session-dock'],
               ['dock-tab-outline', '#outline-body .quiet, #outline-body li', '#outline-body', '#btn-bookmark'],
             ]) {
               document.getElementById(tab).click();
