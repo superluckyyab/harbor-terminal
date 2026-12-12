@@ -18,9 +18,10 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   NAWS, TTYPE) — both plaintext protocols, warned about in the UI
 - Serial ports via `serialport` (8-N-1, standard baud rates, device list
   with refresh)
-- Saved connection profiles with one-click open, grouping, label/rename,
-  duplicate, and properties actions (localStorage; hosts/ports/users/paths/baud
-  only — never passwords, keys, or commands)
+- Saved connection profiles with double-click/Enter open, grouping, label/rename,
+  duplicate, and properties actions. Successful center sessions are saved
+  automatically, including manually opened local shells (up to 50 profiles);
+  profiles contain endpoints only, never secrets.
 - In-terminal search (Ctrl/Cmd+F, previous/next)
 - Outline bookmarks: mark the active buffer line and jump back to it.
   Commands typed in each terminal are kept in that terminal's own Outline,
@@ -53,12 +54,14 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   [docs/agent-cli.md](docs/agent-cli.md)
 - Focus Mode and per-dock View toggles
 - Disconnect banner with manual Enter/button reconnect per session
-- Drop files or folders directly onto a live SSH or SFTP terminal to upload
-  them. Nested and empty folders are preserved; existing files are not
-  overwritten. The built-in SSH client reuses the authenticated
-  connection; System OpenSSH opens a separate `ssh -s sftp` process in
-  BatchMode using configured keys or an SSH agent.
-- Session management: saved-session one-click open/group/rename/actions,
+- Drop regular files directly onto built-in SSH terminals for ZMODEM upload;
+  the fixed remote `rz` runs on the existing authenticated connection and
+  writes to the remote login directory. Start `rz` in the terminal first to
+  use its current directory. Explicit SFTP sessions support file and folder
+  uploads, including nested and empty folders; existing files are not
+  overwritten. System OpenSSH requires running `rz` in its terminal or
+  choosing Built-in SSH for direct drops.
+- Session management: saved-session double-click/Enter open/group/rename/actions,
   rename a tab's display name, duplicate an active
   session (tunnels excluded — each would rebind the same port), and an
   explicit Save/Restore Workspace that snapshots whitelisted session
@@ -141,29 +144,30 @@ listed above.
 
 ### SSH file transfers
 
-- **Transfer dock:** SFTP drops and their ZMODEM fallback open the bottom
+- **Transfer dock:** File drops open the bottom
   Transfer dock. It shows progress, rate and time remaining when known,
   and the SSH target. One drop job can be active per window. Only the current
-  job or its result is shown; the next transfer replaces the result. Use
+  job or its result is shown; the next transfer replaces the result. Successful
+  uploads without warnings dismiss immediately; downloads and results needing
+  review remain visible. Use
   **View → Transfer** to reopen the dock. Hiding it does not cancel an
   upload; closing a finished result dismisses it. **Cancel** stops the job
   without dropping the SSH session. A canceled or failed upload can leave
   partial files or folders on the server.
-- **SFTP drop:** Drop files and folders onto a live SSH or SFTP terminal.
+- **SFTP drop:** Explicit SFTP panes accept files and folders.
   Confirm the host and SFTP login directory before any upload. Harbor does
   not guess the shell's current directory. Drop limits are 256 selected
   paths, 4,096 total entries, 32 nested levels, and just under 4 GiB of
-  file data. Links and special files are not uploaded. On a built-in SSH
-  pane, if the SFTP subsystem cannot open before any destination is resolved,
-  Harbor offers a confirmed ZMODEM fallback on a separate `rz` channel of the
-  same authenticated connection; once SFTP planning or mutation has started,
-  failures never silently change transport or destination.
+  file data. Links and special files are not uploaded.
 - **ZMODEM upload:** Run `rz` (or `lrz`) on the SSH host. Drop regular
-  files onto the requesting terminal for the default **Skip** policy, or
-  set a policy and select **Choose files...**. A remote `rz` offer
-  accepts files, not directories. Use SFTP to upload directories. The
-  SFTP-unavailable fallback uses regular files in the remote login directory;
-  folders and unsafe/non-ASCII ZMODEM leaf names remain SFTP-only.
+  files onto a built-in SSH terminal for the default **Skip** policy, or
+  set a policy and select **Choose files...**. Direct drops run the fixed
+  remote command `rz` on a separate channel and use the remote account's
+  login directory, not the interactive shell's current directory. To target
+  the current directory, run `rz` in the terminal before dropping files.
+  The remote host must have `lrzsz`/`rz`; folders and unsafe/non-ASCII
+  ZMODEM leaf names are not supported. System OpenSSH requires starting `rz`
+  in that terminal before dropping files, or choosing Built-in SSH.
 - **ZMODEM download:** Run `sz filename` (or `lsz filename`) on the SSH
   host, select a conflict policy, and choose a local folder. To continue
   an interrupted download, start `sz` with the same file again, select

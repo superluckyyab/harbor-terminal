@@ -20,8 +20,8 @@ export function createTransferDock({ $, api, fmtBytes, setStatus, layout, onStar
 
   // Drop a completed row so the dock reads empty again — an active row is
   // never cleared this way (View→Transfer must still show it).
-  const clearFinished = () => {
-    if (!current || !FINAL.has(current.phase)) return false;
+  const clearFinished = (token = null) => {
+    if (!current || !FINAL.has(current.phase) || (token && current.token !== token)) return false;
     current = null;
     list.replaceChildren();
     empty.hidden = false;
@@ -122,6 +122,9 @@ export function createTransferDock({ $, api, fmtBytes, setStatus, layout, onStar
     job.cancel.disabled = job.cancelPending || job.cancel.hidden;
     empty.hidden = true;
     if (final) setStatus(text, m.phase === 'failed');
+    if (done && m.direction === 'upload' && !m.warning && current === job) {
+      clearFinished(job.token);
+    }
   }
 
   hide.addEventListener('click', () => {

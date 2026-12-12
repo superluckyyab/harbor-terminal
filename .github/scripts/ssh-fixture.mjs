@@ -82,7 +82,7 @@ function serveSftp(sftp, files, directories, writeGate) {
 }
 
 // No access to external endpoints or command execution from strings. The
-// loopback shell recognizes exactly four fixture commands.
+// loopback shell recognizes only the listed fixture commands.
 export async function startSshFixture({ rz, sz, serverDir, downloadNames, resumeName }) {
   if (![rz, sz, serverDir].every((p) => typeof p === 'string' && isAbsolute(p))) {
     throw new Error('Pass absolute paths for the lrzsz test binaries and fixture directory');
@@ -94,10 +94,15 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
   const files = new Map();
   const directories = new Set([REMOTE_HOME]);
   const writeGate = { reached: false };
+  const execWriteGate = { enabled: false, reached: false, threshold: 32 * 1024 };
   const connections = new Set();
   const peers = new Set();
+  const execPeers = new Set();
   const peerRuns = [];
+  const execRuns = [];
   let authentications = 0;
+  let sftpRequests = 0;
+  let rzAvailable = true;
   const server = new Server({ hostKeys: [hostKey] }, (client) => {
     connections.add(client);
     client.on('close', () => connections.delete(client));
@@ -211,7 +216,71 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
           });
         });
       });
-      session.on('sftp', (a) => serveSftp(a(), files, directories, writeGate));
+      session.on('exec', (accept, reject, info) => {
+        if (info.command !== 'rz') { reject(); return; }
+        const channel = accept();
+        const run = { cmd: 'rz', code: undefined, signal: undefined, diagnostic: '' };
+        execRuns.push(run);
+        if (!rzAvailable) {
+          run.code = 127;
+          run.diagnostic = 'rz: command not found';
+          channel.stderr.write(`${run.diagnostic}\r\n`);
+          channel.exit(127);
+          channel.end();
+          return;
+        }
+        const child = spawn(rz, ['-q', '-b'],
+          { cwd: serverDir, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+        execPeers.add(child);
+        let closed = false;
+        let received = 0;
+        const finish = (code, signal) => {
+          if (run.code !== undefined) return;
+          run.code = code;
+          run.signal = signal;
+          if (!closed) {
+            channel.exit(code ?? 1);
+            channel.end();
+          }
+        };
+        channel.on('error', () => {});
+        channel.on('data', (chunk) => {
+          received += chunk.length;
+          child.stdin.write(chunk);
+          if (execWriteGate.enabled && !execWriteGate.reached
+              && received >= execWriteGate.threshold) {
+            execWriteGate.reached = true;
+            channel.pause();
+          }
+        });
+        channel.on('end', () => child.stdin.end());
+        channel.on('close', () => {
+          closed = true;
+          if (run.code === undefined) child.kill();
+        });
+        channel.on('drain', () => child.stdout.resume());
+        child.stdout.on('data', (data) => {
+          if (!channel.write(data)) child.stdout.pause();
+        });
+        child.stderr.on('data', (data) => {
+          run.diagnostic = (run.diagnostic + data.toString('utf8')).slice(-2000);
+          channel.stderr.write(data);
+        });
+        child.stdin.on('error', () => {});
+        child.on('error', (err) => {
+          run.diagnostic = err.message;
+          channel.stderr.write(`rz: ${err.message}\r\n`);
+          finish(127, null);
+        });
+        child.on('close', (code, signal) => {
+          execPeers.delete(child);
+          finish(code, signal);
+        });
+      });
+      session.on('sftp', (a) => {
+        sftpRequests += 1;
+        serveSftp(a(), files, directories, writeGate);
+      });
     }));
   });
   await new Promise((resolve, reject) => {
@@ -224,10 +293,15 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
     files,
     directories,
     writeGate,
+    execWriteGate,
     peerRuns,
+    execRuns,
+    get sftpRequests() { return sftpRequests; },
     get authentications() { return authentications; },
+    set rzAvailable(value) { rzAvailable = value === true; },
     async close() {
       for (const child of peers) child.kill();
+      for (const child of execPeers) child.kill();
       for (const client of connections) client.end();
       await new Promise((resolve) => server.close(resolve));
     },
