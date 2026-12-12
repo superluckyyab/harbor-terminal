@@ -246,12 +246,28 @@ This is **not** a WindTerm clone and does not claim parity. Notable gaps:
   passwords, private keys, challenge responses, or terminal output.
 - TCP and Telnet use direct sockets with strict host/port validation and a
   ~10s connect timeout; Telnet implements incremental RFC 854 parsing in
-  `telnet.cjs`. Both display a plaintext warning before connecting.
+  `src/core/transport/telnet/`. Both display a plaintext warning before connecting.
 - Serial device paths are strictly validated (`/dev/cu.*`, `/dev/tty.*`,
   `COMn`) and must be present in live enumeration before opening; baud is
   limited to standard rates at 8-N-1.
 - Local shell: `/bin/zsh` (fallback `/bin/sh`) on macOS; Windows PowerShell
   (fallback `cmd.exe`) on Windows.
+
+## Architecture
+
+The runtime is layered under `src/`:
+
+- `src/shared/`: transportable IPC channel, event, and error contracts only.
+- `src/main/`: the Electron shell, preload whitelist, window lifecycle, and
+  IPC adapters under `src/main/ipc/`.
+- `src/core/`: pure Node session orchestration, transports, transfers,
+  terminal semantics, storage, workspace helpers, and agent control. Core
+  modules must not import Electron or renderer modules.
+- `src/renderer/`: the workbench UI and its bundled browser modules.
+
+Tests are split by runtime reach: `test/unit/` exercises pure core/renderer
+logic without launching Electron, while `test/integration/` covers protocol,
+transport, transfer, and agent/IPC-adjacent behavior.
 
 ## Build
 
@@ -259,8 +275,8 @@ Requires Node.js **24.22.3** (the version used in CI).
 
 ```sh
 npm ci
-npm test          # pure descriptor/telnet/transport unit tests (node --test)
-npm run bundle    # esbuild renderer bundle (bundle.js + bundle.css)
+npm test          # unit + integration tests (node --test)
+npm run bundle    # esbuild renderer bundle (src/renderer/bundle.js + bundle.css)
 npm run dist      # electron-builder ZIP for the current platform
 ```
 

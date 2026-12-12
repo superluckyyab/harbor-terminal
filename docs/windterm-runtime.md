@@ -189,7 +189,7 @@ reference still differ; no pixel-equality claim is made.
   right-hand editor, per-pane channel banner. Scope differences are
   deliberate: single-target sends only, strict escape set, keyboard-only
   mirroring via xterm onKey, no remote-system guessing.
-- Terminal settings: shared `terminal-settings.cjs` is the single source
+- Terminal settings: shared `src/core/terminal/settings.cjs` is the single source
   for TERM choices (xterm-256color/xterm/vt100/vt220/vt340/vt420/vt520 —
   names only, not emulators) and encoding (utf8 + six legacy charsets via
   iconv-lite). `resolveSession` validates centrally; ConPTY/SFTP/tunnel are

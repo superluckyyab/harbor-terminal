@@ -1,6 +1,6 @@
 node_modules/
-renderer/bundle.js
-renderer/bundle.css
+src/renderer/bundle.js
+src/renderer/bundle.css
 dist/
 release/
 *.dmg

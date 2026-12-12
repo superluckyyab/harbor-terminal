@@ -122,7 +122,7 @@ try {
       if (!response.ok) return null;
       pages = await response.json();
     } catch { return null; }
-    const page = pages.find((item) => item.type === 'page' && /\/app\.asar\/renderer\/index\.html$/.test(item.url));
+    const page = pages.find((item) => item.type === 'page' && /\/app\.asar\/src\/renderer\/index\.html$/.test(item.url));
     if (!page) return null;
     const endpoint = new URL(page.webSocketDebuggerUrl);
     assert.equal(endpoint.origin, `ws://127.0.0.1:${port}`);

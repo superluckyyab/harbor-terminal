@@ -3,12 +3,12 @@
   "version": "0.6.0-dev.31",
   "private": true,
   "description": "Independent tabbed local/SSH terminal for macOS and Windows. Not a fork or repackaging of any existing terminal project.",
-  "main": "main.cjs",
+  "main": "src/main/main.cjs",
   "author": "harbor-terminal contributors",
   "license": "MIT",
   "scripts": {
     "test": "node --test",
-    "bundle": "esbuild renderer/app.js --bundle --outfile=renderer/bundle.js --format=iife --log-level=warning",
+    "bundle": "esbuild src/renderer/app.js --bundle --outfile=src/renderer/bundle.js --format=iife --log-level=warning",
     "start": "npm run bundle && electron .",
     "dist": "npm run bundle && electron-builder"
   },
@@ -33,7 +33,7 @@
     "npmRebuild": false,
     "extraResources": [
       {
-        "from": "harbor-agent.cjs",
+        "from": "src/core/agent/index.cjs",
         "to": "harbor-agent.cjs"
       },
       {
@@ -47,34 +47,7 @@
       "node_modules/@serialport/bindings-cpp/**/*"
     ],
     "files": [
-      "main.cjs",
-      "preload.cjs",
-      "session-options.cjs",
-      "ssh-transport.cjs",
-      "ssh-hosts.cjs",
-      "transfer-file.cjs",
-      "ssh-zmodem.cjs",
-      "zmodem-stream.cjs",
-      "zmodem-download.cjs",
-      "zmodem-exec.cjs",
-      "sftp-drop.cjs",
-      "sftp-client.cjs",
-      "scp-client.cjs",
-      "session-log.cjs",
-      "transport.cjs",
-      "telnet.cjs",
-      "terminal-settings.cjs",
-      "terminal-codec.cjs",
-      "modem.cjs",
-      "screen-lock.cjs",
-      "online-search.cjs",
-      "onekey-store.cjs",
-      "session-store.cjs",
-      "agent-bridge.cjs",
-      "agent-control.cjs",
-      "agent-result.cjs",
-      "harbor-agent.cjs",
-      "renderer/**",
+      "src/**",
       "package.json",
       "docs/**"
     ],
