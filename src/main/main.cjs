@@ -145,7 +145,7 @@ function createWindow() {
       ? { titleBarStyle: 'hidden', trafficLightPosition: { x: 5, y: 2 } }
       : {}),
     webPreferences: {
-      preload: path.join(__dirname, 'preload.cjs'),
+      preload: path.join(__dirname, 'preload.bundle.cjs'),
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,

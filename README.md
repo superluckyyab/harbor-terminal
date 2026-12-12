@@ -259,7 +259,8 @@ The runtime is layered under `src/`:
 
 - `src/shared/`: transportable IPC channel, event, and error contracts only.
 - `src/main/`: the Electron shell, preload whitelist, window lifecycle, and
-  IPC adapters under `src/main/ipc/`.
+  IPC adapters under `src/main/ipc/`. The sandboxed preload is bundled to a
+  single generated file because sandboxed preloads cannot load sibling modules.
 - `src/core/`: pure Node session orchestration, transports, transfers,
   terminal semantics, storage, workspace helpers, and agent control. Core
   modules must not import Electron or renderer modules.
@@ -276,7 +277,7 @@ Requires Node.js **24.22.3** (the version used in CI).
 ```sh
 npm ci
 npm test          # unit + integration tests (node --test)
-npm run bundle    # esbuild renderer bundle (src/renderer/bundle.js + bundle.css)
+npm run bundle    # esbuild renderer + sandboxed preload bundles
 npm run dist      # electron-builder ZIP for the current platform
 ```
 

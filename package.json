@@ -8,9 +8,11 @@
   "license": "MIT",
   "scripts": {
     "test": "node --test",
-    "bundle": "esbuild src/renderer/app.js --bundle --outfile=src/renderer/bundle.js --format=iife --log-level=warning",
+    "bundle": "npm run bundle:renderer && npm run bundle:preload",
     "start": "npm run bundle && electron .",
-    "dist": "npm run bundle && electron-builder"
+    "dist": "npm run bundle && electron-builder",
+    "bundle:renderer": "esbuild src/renderer/app.js --bundle --outfile=src/renderer/bundle.js --format=iife --log-level=warning",
+    "bundle:preload": "esbuild src/main/preload.cjs --bundle --outfile=src/main/preload.bundle.cjs --platform=node --format=cjs --external:electron --log-level=warning"
   },
   "dependencies": {
     "@lydell/node-pty": "1.1.0",
