@@ -80,14 +80,24 @@ async function launch() {
       throw err;
     }
   }, 60000);
+  let pageDebug = 'no response yet';
   const wsUrl = await waitFor('packaged renderer page', async () => {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2000) });
-      if (!res.ok) return null;
-      const page = (await res.json()).find((item) => item.type === 'page' && /\/renderer\/index\.html$/.test(item.url));
+      if (!res.ok) { pageDebug = `HTTP ${res.status}`; return null; }
+      const pages = await res.json();
+      pageDebug = pages.length
+        ? pages.map((item) => `${item.type}:${item.url}`).join(' | ').slice(0, 1200)
+        : 'empty target list';
+      const page = pages.find((item) => item.type === 'page' && /\/renderer\/index\.html$/.test(item.url));
       return page ? new URL(page.webSocketDebuggerUrl) : null;
-    } catch { return null; }
-  }, 60000);
+    } catch (err) {
+      pageDebug = `fetch failed: ${err?.message || err}`.slice(0, 300);
+      return null;
+    }
+  }, 90000).catch((err) => {
+    throw new Error(`${err.message}; last /json/list: ${pageDebug}`);
+  });
   ws = new WebSocket(wsUrl);
   ws.addEventListener('message', ({ data }) => {
     const message = JSON.parse(data);

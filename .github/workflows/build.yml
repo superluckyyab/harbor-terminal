@@ -172,6 +172,7 @@ jobs:
           Write-Output 'Verified PE x64'
           node .github/scripts/smoke-package.mjs "$exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Start-Sleep -Milliseconds 750
           node .github/scripts/smoke-sessions.mjs "$exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
