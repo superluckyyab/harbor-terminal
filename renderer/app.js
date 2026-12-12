@@ -1,9 +1,9 @@
 import { buildWorkspace, parseWorkspace, WORKSPACE_STORAGE_KEY } from './workspace.mjs';
 import { cleanLabel, cleanGroup, cleanDescription } from './session-metadata.mjs';
 import {
-  PROFILE_FIELDS_BY_PROTOCOL, cleanStoredProfile, cleanStoredProfiles,
-  migrateLegacyRecentProfiles, profileConnectionKey, profileFromRequest,
-  planSessionProfile,
+  PROFILE_FIELDS_BY_PROTOCOL, cleanStoredProfiles,
+  cleanRecentSessions, mergeRecentProfiles, profileConnectionKey,
+  profileFromRequest, planSessionProfile,
 } from './session-profiles.mjs';
 import { THEMES, DEFAULT_THEME, THEME_STORAGE_KEY, resolveThemeKey } from './themes.mjs';
 import { entryKindFor, entryCompatible, bindingFingerprint, findBinding, setBinding, makeSshEntry, identityFor, createMatcher, ARM_TIMEOUT_MS, SCAN_BOUND } from './onekeys.mjs';
@@ -11,7 +11,7 @@ import { initOneKeysUI, openManager, wireManagerControls, askAccountResponses, c
 import terminalSettings from '../terminal-settings.cjs';
 import { createQuickBar } from './quickbar-ui.mjs';
 import { planSend, runSend, preparePaste, bracketWrap,
-  SENDER_MAX_TEXT, SUGGEST_MAX, HISTORY_MAX } from './sender-text.mjs';
+  SENDER_MAX_TEXT } from './sender-text.mjs';
 import { planSchedule, runScheduledSend, previewPayload } from './scheduled-send.mjs';
 import { initAgentDock } from './agent-ui.mjs';
 import { needsSendReview, interpretEscapes } from './terminal-text.mjs';
@@ -197,46 +197,124 @@ function initDockTabs() {
   activateDockPanel('right', dockTabs.right, { persist: false });
 }
 
-// ---------- profiles ----------
+// ---------- durable Session/Recent metadata ----------
+// Endpoint metadata is kept in a bounded userData file beside the OneKey
+// vault. It is not a credential store: cleaners above allow only protocol,
+// endpoint, display metadata, and a non-secret OneKey entry reference.
 
-function loadProfiles() {
+function readLegacyStorageJson(key, fallback) {
   try {
-    const raw = localStorage.getItem(PROFILE_KEY);
-    return raw ? cleanStoredProfiles(JSON.parse(raw), MAX_PROFILES) : Object.create(null);
-  } catch {
-    return Object.create(null);
+    const raw = localStorage.getItem(key);
+    if (raw === null) return { present: false, value: fallback, error: null };
+    return { present: true, value: JSON.parse(raw), error: null };
+  } catch (error) {
+    return { present: true, value: fallback, error };
   }
 }
 
-// Recently opened sessions are bounded history. Endpoint fields only — the optional
-// entryId just names the OneKey the session used (a reference, not a secret).
+const sessionStoreState = {
+  loaded: false,
+  exists: false,
+  readError: null,   // corrupt/unreadable on-disk state — writes prohibited
+  writeError: null,  // last persistence failure — memory state is retained
+  profiles: Object.create(null),
+  recent: [],
+  writeChain: Promise.resolve(),
+  writeSeq: 0,
+};
+let sessionStoreInitPromise = null;
+
+function cloneProfiles(profiles) {
+  const copy = Object.create(null);
+  for (const [name, prof] of Object.entries(profiles || {})) {
+    copy[name] = Object.assign(Object.create(null), prof);
+  }
+  return copy;
+}
+
+function cloneRecent(list) {
+  return (Array.isArray(list) ? list : []).map((item) => {
+    const row = {
+      title: item.title,
+      prof: Object.assign(Object.create(null), item.prof),
+    };
+    if (item.entryId) row.entryId = item.entryId;
+    return row;
+  });
+}
+
+function sessionSnapshot() {
+  return {
+    version: 1,
+    profiles: cleanStoredProfiles(cloneProfiles(sessionStoreState.profiles), MAX_PROFILES),
+    recent: cleanRecentSessions(cloneRecent(sessionStoreState.recent), MAX_RECENT),
+  };
+}
+
+function sessionStoreWritable() {
+  return sessionStoreState.loaded && !sessionStoreState.readError;
+}
+
+// Serial persistence queue: each job carries a complete immutable snapshot.
+// A failure never rolls back the in-memory state; the user is told, and a
+// later write retries with the latest complete snapshot.
+function queueSessionStoreWrite() {
+  if (!sessionStoreWritable()) return false;
+  const snapshot = sessionSnapshot();
+  const seq = ++sessionStoreState.writeSeq;
+  const job = sessionStoreState.writeChain
+    .then(() => window.harbor.writeSessionStore(snapshot));
+  sessionStoreState.writeChain = job.then(
+    () => {
+      sessionStoreState.exists = true;
+      if (seq === sessionStoreState.writeSeq) sessionStoreState.writeError = null;
+    },
+    (err) => {
+      const detail = String(err && err.message ? err.message : err).slice(0, 180);
+      sessionStoreState.writeError = detail;
+      setStatus(`Session metadata could not be written to disk: ${detail}. Changes remain in memory and will be retried by the next save.`, true);
+    },
+  );
+  return true;
+}
+
+// Testable idle/flush hook. It resolves true once initialization and all
+// currently queued writes have settled; with a timeout it resolves false
+// instead of blocking the UI path for longer than the caller's budget.
+function flushSessionStoreWrites(timeoutMs = 0) {
+  const idle = initializeSessionStore().then(() => sessionStoreState.writeChain);
+  if (!timeoutMs) return idle.then(() => true);
+  return Promise.race([
+    idle.then(() => true),
+    new Promise((resolve) => setTimeout(() => resolve(false), timeoutMs)),
+  ]);
+}
+Object.defineProperty(window, '__harborSessionStoreFlush', {
+  value: flushSessionStoreWrites,
+  configurable: false,
+  enumerable: false,
+  writable: false,
+});
+
+// Synchronous readers return defensive copies so callers can edit a planned
+// profile set without mutating the durable cache before storeProfiles accepts
+// the change (and without later cleanup mutating objects already queued).
+function loadProfiles() {
+  return cloneProfiles(sessionStoreState.profiles);
+}
+
 function loadRecent() {
-  try {
-    const raw = localStorage.getItem(RECENT_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    if (!Array.isArray(parsed)) return [];
-    const out = [];
-    for (const item of parsed) {
-      if (out.length >= MAX_RECENT) break;
-      if (item === null || typeof item !== 'object') continue;
-      const prof = cleanStoredProfile(item.prof);
-      if (!prof) continue;
-      const title = typeof item.title === 'string' && item.title.trim()
-        ? item.title.slice(0, 64) : 'session';
-      const rec = { title, prof };
-      if (typeof item.entryId === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(item.entryId)) {
-        rec.entryId = item.entryId;
-      }
-      out.push(rec);
-    }
-    return out;
-  } catch { return []; }
+  return cloneRecent(sessionStoreState.recent);
 }
 
 function storeRecent(list) {
-  try {
-    localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, MAX_RECENT)));
-  } catch { /* private mode */ }
+  if (!sessionStoreState.loaded) return false;
+  if (sessionStoreState.readError) {
+    setStatus(`Session storage is unavailable: ${sessionStoreState.readError}`, true);
+    return false;
+  }
+  sessionStoreState.recent = cleanRecentSessions(list, MAX_RECENT);
+  return queueSessionStoreWrite();
 }
 
 // Called after a center session is ready: keep the endpoint at the front of
@@ -252,36 +330,103 @@ function recordRecentSession(record) {
   const item = { title, prof };
   if (entryId) item.entryId = entryId;
   list.unshift(item);
-  storeRecent(list);
-  renderSessionDock();
+  if (storeRecent(list)) renderSessionDock();
 }
 
 function storeProfiles(profiles) {
-  try {
-    localStorage.setItem(PROFILE_KEY, JSON.stringify(profiles));
-    return true;
-  } catch (err) {
-    setStatus(`Could not save profile: ${err.message}`, true);
+  if (!sessionStoreState.loaded) {
+    setStatus('Session storage is still loading; try again in a moment.', true);
     return false;
   }
+  if (sessionStoreState.readError) {
+    setStatus(`Session storage is unavailable: ${sessionStoreState.readError}`, true);
+    return false;
+  }
+  sessionStoreState.profiles = cleanStoredProfiles(profiles, MAX_PROFILES);
+  return queueSessionStoreWrite();
 }
 
-let recentMigrationDone = false;
-function migrateRecentProfiles() {
-  if (recentMigrationDone) return;
-  recentMigrationDone = true;
-  const storage = {
-    getItem: (key) => localStorage.getItem(key),
-    setItem: (key, value) => localStorage.setItem(key, value),
-  };
-  const result = migrateLegacyRecentProfiles(storage, loadProfiles(), loadRecent(), MAX_PROFILES);
-  if (result.error) {
-    setStatus(`Could not migrate Recent sessions to Session: ${result.error.message}. Recent entries remain available; check browser storage and restart Harbor to retry.`, true);
-    return;
-  }
-  if (result.overflow) {
-    setStatus(`Some Recent sessions could not be saved: Session is full (${MAX_PROFILES}). Remove a saved session to make room.`, true);
-  }
+function legacyStorageErrorDetail(error) {
+  return String(error && error.message ? error.message : error).slice(0, 180);
+}
+
+function initializeSessionStore() {
+  if (sessionStoreInitPromise) return sessionStoreInitPromise;
+  sessionStoreInitPromise = (async () => {
+    let snapshot;
+    try {
+      snapshot = await window.harbor.readSessionStore();
+    } catch (err) {
+      sessionStoreState.loaded = true;
+      sessionStoreState.readError = String(err && err.message ? err.message : err).slice(0, 180);
+      refreshProfileSelect();
+      setStatus(`Session metadata could not be read; saved sessions are unavailable: ${sessionStoreState.readError}`, true);
+      return false;
+    }
+
+    let profiles = cleanStoredProfiles(snapshot.profiles, MAX_PROFILES);
+    let recent = cleanRecentSessions(snapshot.recent, MAX_RECENT);
+    let overflow = 0;
+    let needsInitialWrite = false;
+    if (!snapshot.exists) {
+      // File creation is the migration marker. The import happens only while
+      // sessions.v1.json is absent; once a file exists — even an empty one —
+      // deletions are authoritative and legacy entries can never resurrect.
+      const legacyProfilesRead = readLegacyStorageJson(PROFILE_KEY, Object.create(null));
+      const legacyRecentRead = readLegacyStorageJson(RECENT_KEY, []);
+      const legacyError = legacyProfilesRead.error || legacyRecentRead.error;
+      if (legacyError) {
+        sessionStoreState.loaded = true;
+        sessionStoreState.readError = `legacy localStorage could not be parsed: ${legacyStorageErrorDetail(legacyError)}`;
+        refreshProfileSelect();
+        setStatus(`Session metadata migration is paused: ${sessionStoreState.readError}. Existing legacy keys were left untouched.`, true);
+        return false;
+      }
+      const legacyProfiles = cleanStoredProfiles(legacyProfilesRead.value, MAX_PROFILES);
+      const legacyRecent = cleanRecentSessions(legacyRecentRead.value, MAX_RECENT);
+      const merged = mergeRecentProfiles(legacyProfiles, legacyRecent, MAX_PROFILES);
+      profiles = merged.profiles;
+      recent = legacyRecent;
+      overflow = merged.overflow;
+      needsInitialWrite = legacyProfilesRead.present || legacyRecentRead.present;
+    }
+
+    sessionStoreState.profiles = cleanStoredProfiles(profiles, MAX_PROFILES);
+    sessionStoreState.recent = cleanRecentSessions(recent, MAX_RECENT);
+    sessionStoreState.exists = snapshot.exists;
+    // Keep `loaded` false across the migration commit: public store* calls
+    // stay locked out, so no later snapshot can race ahead of the file-create
+    // write that is the one-time migration marker.
+    if (!snapshot.exists && needsInitialWrite) {
+      try {
+        const initialWrite = sessionStoreState.writeChain
+          .then(() => window.harbor.writeSessionStore(sessionSnapshot()));
+        sessionStoreState.writeChain = initialWrite.then(() => {}, () => {});
+        await initialWrite;
+        sessionStoreState.exists = true;
+        try {
+          localStorage.removeItem(PROFILE_KEY);
+          localStorage.removeItem(RECENT_KEY);
+          localStorage.removeItem('harbor.sessionProfilesMigration.v1');
+        } catch { /* file exists, so failed cleanup cannot resurrect entries */ }
+      } catch (err) {
+        const detail = String(err && err.message ? err.message : err).slice(0, 180);
+        sessionStoreState.loaded = true;
+        sessionStoreState.writeError = detail;
+        refreshProfileSelect();
+        setStatus(`Session metadata could not be migrated to disk: ${detail}. Legacy localStorage was left untouched for the next retry.`, true);
+        return false;
+      }
+    }
+
+    sessionStoreState.loaded = true;
+    refreshProfileSelect();
+    if (overflow) {
+      setStatus(`Some Recent sessions could not be saved: Session is full (${MAX_PROFILES}). Remove a saved session to make room.`, true);
+    }
+    return true;
+  })();
+  return sessionStoreInitPromise;
 }
 
 function saveSuccessfulSessionProfile(record) {
@@ -300,7 +445,6 @@ function saveSuccessfulSessionProfile(record) {
 }
 
 function refreshProfileSelect() {
-  migrateRecentProfiles();
   const profiles = loadProfiles();
   profileSelect.innerHTML = '';
   const empty = document.createElement('option');
@@ -944,8 +1088,8 @@ async function openProfileDirect(name, prof, entryId = null) {
       void createTab(built.request, built.title, 'center', { displayTitle: built.displayTitle });
     }
     setStatus(`Opening "${name}"…`);
-    // createTab synchronously claims its tab slot before the async connect;
-    // a short cooldown also suppresses overlapping open gestures.
+    // profileOpenBusy spans the asynchronous createTab startup; a short
+    // cooldown also suppresses overlapping open gestures after handoff.
     setTimeout(() => { profileOpenBusy = false; }, 600);
   } catch (err) {
     profileOpenBusy = false;
@@ -1632,42 +1776,11 @@ function updateSenderTarget() {
       || !pinned.sessionReady || pinned.localMode || pinned.readOnly || !!senderJob;
   } else {
     senderTarget.textContent = target ? target.nameSpan.textContent : '(focus a terminal to choose)';
-    senderSend.disabled = !target || !!senderJob;
+    senderSend.disabled = !target || target.disposed || target.exited
+      || !target.sessionReady || target.localMode || target.readOnly || !!senderJob;
   }
   senderScheduleBtn.disabled = senderSend.disabled;
   if (quickBar) quickBar.updateTarget();
-}
-
-// Suggestion entries for the Sender Suggest… picker: up to SUGGEST_MAX
-// system-scoped Quick Commands filtered by label/text prefix, then recent
-// Sender history (opt-in only, in-memory). This is an editor-completion
-// aid only — it is not terminal-wide completion and never sends.
-function senderSuggestionItems() {
-  const items = [];
-  const target = senderTargetRecord();
-  const platform = window.harbor.isMac ? 'darwin' : 'win32';
-  const prefix = senderInput.value.split(/\r\n|\r|\n/)[0].trim();
-  if (target && quickBar) {
-    const sys = terminalSettings.effectiveSystem(
-      target.request && target.request.system, target.kind, platform,
-      target.request && target.request.shell);
-    for (const { group, command } of quickBar.commandsFor(sys)) {
-      if (items.length >= SUGGEST_MAX) break;
-      if (prefix && !command.text.startsWith(prefix) && !command.label.startsWith(prefix)) continue;
-      items.push({ kind: 'cmd', label: `${command.label} (${group})`, command });
-    }
-  }
-  if ($('sender-history').checked) {
-    for (const h of senderHistory) {
-      if (prefix && !h.text.startsWith(prefix)) continue;
-      items.push({
-        kind: 'hist',
-        label: h.text.length > 60 ? `${h.text.slice(0, 60)}…` : h.text,
-        text: h.text, escapes: h.escapes, appendEnter: h.appendEnter,
-      });
-    }
-  }
-  return items;
 }
 
 function updateStatusInfo() {
@@ -1870,6 +1983,10 @@ function reconnectTab(id) {
 }
 
 async function createTab(request, title, zone = 'center', uiOpts = {}) {
+  // Session creation must never race the one-time legacy migration or the
+  // first read of sessions.v1.json. Initialization resolves false on a
+  // corrupt/blocked store; terminal use may continue, but writes stay barred.
+  await initializeSessionStore();
   const map = tabsMapFor(zone);
   if (centerTabs.size + bottomTabs.size >= MAX_TABS) {
     setStatus(`Tab limit reached (${MAX_TABS}); close a tab first.`, true);
@@ -2382,6 +2499,10 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       );
       saveSuccessfulSessionProfile(record);
       recordRecentSession(record);
+      // These autosaves are important enough to prefer durability over a
+      // momentary connect-path delay: wait for the serial queue, bounded so
+      // a stuck disk/IPC write cannot hold the terminal UI hostage.
+      await flushSessionStoreWrites(350);
     } else {
       window.harbor.close(id).catch(() => {});
     }
@@ -2501,13 +2622,15 @@ function setLocalMode(record, on) {
 
 let senderJob = null; // { abort: AbortController, targetId }
 let stagedSender = null; // { targetId, text, normalized } — pinned staged paste draft
-let senderFromPaste = false; // draft came from the paste path — never history
+let senderFromPaste = false; // draft came from the paste path
 
 function cancelSenderJobFor(targetId) {
   if (senderJob && senderJob.targetId === targetId) senderJob.abort.abort();
 }
 function cancelSenderJob() {
-  if (senderJob) senderJob.abort.abort();
+  if (!senderJob) return;
+  senderJob.abort.abort();
+  if (senderJob.scheduled) setSenderInlineStatus('Canceling scheduled send…');
 }
 
 // ---------- Paste dialog ----------
@@ -2891,7 +3014,7 @@ $('paste-lines').addEventListener('click', () => {
     text: staged,
     normalized: senderInput.value, // DOM-normalized value of what we just set
   };
-  senderFromPaste = true; // clipboard-origin draft — never enters history
+  senderFromPaste = true; // clipboard-origin draft
   $('sender-escapes').checked = false;
   $('sender-enter').checked = false;
   $('sender-mode').value = 'line';
@@ -4602,28 +4725,6 @@ $('dock-tab-shell').addEventListener('click', () => {
 });
 
 // sender
-const senderHistory = [];
-let historyGen = 0; // bump on off/clear — in-flight sends can never repopulate
-
-function pushSenderHistory(snapshot, gen) {
-  if (!$('sender-history').checked || gen !== historyGen) return;
-  if (!snapshot || snapshot.fromPaste || !snapshot.text.trim()) return; // nonblank only
-  senderHistory.unshift({
-    text: snapshot.text, escapes: snapshot.escapes, appendEnter: snapshot.appendEnter,
-  });
-  if (senderHistory.length > HISTORY_MAX) senderHistory.length = HISTORY_MAX;
-}
-$('sender-history').addEventListener('change', () => {
-  if (!$('sender-history').checked) {
-    senderHistory.length = 0;
-    historyGen += 1;
-  }
-});
-$('sender-hclear').addEventListener('click', () => {
-  senderHistory.length = 0;
-  historyGen += 1;
-  setStatus('Sender history cleared.');
-});
 
 $('sender-mode').addEventListener('change', () => {
   const m = $('sender-mode').value;
@@ -4666,13 +4767,6 @@ async function senderDoSend() {
   catch (err) { setStatus(err.message, true); return; }
   const id = target.id; // bound now; focus changes can never retarget a job
   const label = target.nameSpan.textContent;
-  // History snapshot: the exact text+flags being sent, captured now — a
-  // user edit mid-flight must not rewrite what was recorded.
-  const histSnap = {
-    text: opts.text, escapes: opts.escapes, appendEnter: opts.appendEnter,
-    fromPaste: senderFromPaste,
-  };
-  const histGen = historyGen;
   const abort = new AbortController();
   cancelSendTrigger(target, { silent: true }); // a paced job owns the tab while running
   senderJob = { abort, targetId: id };
@@ -4690,7 +4784,6 @@ async function senderDoSend() {
       setStatus(`Send canceled after ${res.sent}/${plan.units.length} unit(s).`);
     } else {
       setStatus(`Sent ${plan.units.length} unit(s) to ${label}.`);
-      pushSenderHistory(histSnap, histGen);
       // Clear the pin only when it's still the same staged draft the send
       // used — same record, unedited editor, unedited options. Anything
       // else keeps the pin so no clipboard text floats around unpinned.
@@ -4711,8 +4804,8 @@ async function senderDoSend() {
   }
 }
 senderSend.addEventListener('click', () => { void senderDoSend(); });
-// Clearing the editor releases the staged-draft pin; edits keep it (and
-// stay out of history) — only a replace/other-source fill un-pins.
+// Clearing the editor releases the staged-draft pin; edits keep it —
+// only a replace/other-source fill un-pins.
 senderInput.addEventListener('input', () => {
   if (senderInput.value === '') {
     const had = !!stagedSender;
@@ -4734,7 +4827,7 @@ const schedErrorEl = $('sched-error');
 const schedAfter = $('sched-after');
 const schedCount = $('sched-count');
 const schedInterval = $('sched-interval');
-let schedArm = null; // { record, id, plan, opts, histSnap, draft } — pinned at open
+let schedArm = null; // { record, id, plan, opts, draft } — pinned at open
 
 function schedErr(msg) {
   schedErrorEl.textContent = msg || '';
@@ -4779,14 +4872,10 @@ senderScheduleBtn.addEventListener('click', (e) => {
   try { plan = planSend(opts); }
   catch (err) { setStatus(err.message, true); return; }
   // Pin at open: the exact record object + id, the built plan, the draft
-  // and flags it came from, and the history snapshot. Focus or editor
-  // changes afterwards can never retarget or resnapshot this job.
+  // and flags it came from. Focus or editor changes afterwards can
+  // never retarget or rebuild this job.
   schedArm = {
     record: target, id: target.id, plan, opts,
-    histSnap: {
-      text: opts.text, escapes: opts.escapes,
-      appendEnter: opts.appendEnter, fromPaste: senderFromPaste,
-    },
     draft: stagedSender,
   };
   $('sched-target').textContent = `${target.nameSpan.textContent} [${target.kind}] — pinned`;
@@ -4816,6 +4905,7 @@ $('sched-confirm').addEventListener('click', (e) => {
     }, arm.plan);
   } catch (err) { schedErr(err.message); return; }
   closeScheduleDialog(); // wipes schedArm; `arm` still holds the pinned data
+  setStatus(`Scheduled send armed for ${arm.record.nameSpan.textContent}; first round in ${Math.round(schedule.afterMs / 1000)}s.`);
   void runScheduledJob(arm, schedule);
 });
 $('sched-cancel').addEventListener('click', closeScheduleDialog);
@@ -4827,10 +4917,39 @@ schedDlg.addEventListener('close', () => {
   schedErr('');
 });
 
+let scheduleCountdownTimer = null;
+function clearScheduleCountdown() {
+  if (scheduleCountdownTimer !== null) clearInterval(scheduleCountdownTimer);
+  scheduleCountdownTimer = null;
+}
+
+function setSenderInlineStatus(text) {
+  senderStatusEl.textContent = text || '';
+  senderStatusEl.title = text || '';
+}
+
+// The schedule runner reports each wait once; this renderer-side countdown
+// makes that wait visible without changing the exact pinned payload, target,
+// or timing owned by runScheduledSend.
+function showScheduleProgress(label, p) {
+  if (p.phase !== 'waiting') {
+    clearScheduleCountdown();
+    setSenderInlineStatus(`Scheduled → ${label}: sending round ${p.round}/${p.count}`);
+    return;
+  }
+  const deadline = Date.now() + p.waitMs;
+  const tick = () => {
+    const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    setSenderInlineStatus(`Scheduled → ${label}: round ${p.round}/${p.count} in ${remaining}s`);
+  };
+  clearScheduleCountdown();
+  tick();
+  scheduleCountdownTimer = setInterval(tick, 250);
+}
+
 async function runScheduledJob(arm, schedule) {
   const { record: target, id, plan } = arm;
   const label = target.nameSpan.textContent;
-  const histGen = historyGen;
   const abort = new AbortController();
   senderJob = { abort, targetId: id, scheduled: true };
   senderSend.disabled = true;
@@ -4852,13 +4971,7 @@ async function runScheduledJob(arm, schedule) {
         } catch { return false; }
       },
       signal: abort.signal,
-      onProgress: (p) => {
-        const text = p.phase === 'waiting'
-          ? `Scheduled → ${label}: waiting ${Math.ceil(p.waitMs / 1000)}s before round ${p.round}/${p.count}`
-          : `Scheduled → ${label}: sending round ${p.round}/${p.count}`;
-        senderStatusEl.textContent = text;
-        senderStatusEl.title = text;
-      },
+      onProgress: (p) => showScheduleProgress(label, p),
     });
     if (res.failed) {
       setStatus(`Scheduled send to ${label} stopped — target or window busy (${res.rounds}/${schedule.count} round(s), ${res.sent} unit(s) sent).`, true);
@@ -4866,7 +4979,6 @@ async function runScheduledJob(arm, schedule) {
       setStatus(`Scheduled send canceled after ${res.rounds}/${schedule.count} round(s), ${res.sent} unit(s).`);
     } else {
       setStatus(`Scheduled send complete: ${res.rounds} round(s), ${res.sent} unit(s) to ${label}.`);
-      pushSenderHistory(arm.histSnap, histGen);
       // Same unchanged-draft release as a direct send — a draft edited
       // while the job waited is never silently cleared.
       const now = senderInputs();
@@ -4881,8 +4993,8 @@ async function runScheduledJob(arm, schedule) {
     setStatus(`Scheduled send failed: ${err.message || err}`, true);
   } finally {
     if (senderJob && senderJob.abort === abort) senderJob = null;
-    senderStatusEl.textContent = '';
-    senderStatusEl.title = '';
+    clearScheduleCountdown();
+    setSenderInlineStatus('');
     updateSenderTarget();
     $('sender-cancel').disabled = true;
   }
@@ -4893,32 +5005,6 @@ senderInput.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.shiftKey && !e.altKey) {
     e.preventDefault();
     if (!senderSend.disabled) void senderDoSend();
-  }
-});
-
-$('sender-suggest').addEventListener('click', async () => {
-  const items = senderSuggestionItems();
-  if (items.length === 0) { setStatus('No suggestions for this draft.', true); return; }
-  const choices = items.slice(0, SUGGEST_MAX).map((it, i) => [String(i),
-    it.kind === 'cmd' ? `${it.label} — ${it.command.text.slice(0, 60)}` : it.label]);
-  const v = await promptDialog({
-    title: 'Sender Suggestions',
-    note: 'Fills the editor only — nothing is sent. Covers this dock’s system-scoped Quick Commands and opt-in Sender history, not terminal-wide completion.',
-    choices,
-    okLabel: 'Use',
-  });
-  if (v === null) return;
-  const it = items[Number(v)];
-  if (!it) return;
-  stagedSender = null; // a fresh suggestion replaces any staged draft pin
-  if (it.kind === 'cmd') {
-    senderInput.value = it.command.text;
-    $('sender-escapes').checked = it.command.escapes;
-    $('sender-enter').checked = it.command.appendEnter;
-  } else {
-    senderInput.value = it.text;
-    $('sender-escapes').checked = it.escapes === true;
-    $('sender-enter').checked = it.appendEnter === true;
   }
 });
 
@@ -5171,8 +5257,6 @@ const screenLockUI = initScreenLockUI({
     stagedSender = null;
     senderInput.value = '';
     senderFromPaste = false;
-    senderHistory.length = 0;
-    historyGen += 1;
     for (const rec of [...centerTabs.values(), ...bottomTabs.values()]) {
       rec.agentSentView?.clear();
       rec.agentResultView?.clear();
@@ -5197,16 +5281,18 @@ const screenLockUI = initScreenLockUI({
     void refreshOneKeys();
   },
   onReady: () => {
-    try {
-      const savedOp = Number(localStorage.getItem('harbor.opacity'));
-      if (OPACITY_CHOICES.includes(savedOp) && savedOp !== 100) applyWindowOpacity(savedOp);
-    } catch { /* private mode */ }
-    refreshDevices();
-    // One dedicated bottom shell; center starts empty.
-    if (!centerTabs.size && !bottomTabs.size) createTab({ type: 'local', auto: true }, 'Shell', 'bottom');
-    layoutPanes();
-    refreshDocks();
-    void refreshOneKeys();
+    void initializeSessionStore().then(() => {
+      try {
+        const savedOp = Number(localStorage.getItem('harbor.opacity'));
+        if (OPACITY_CHOICES.includes(savedOp) && savedOp !== 100) applyWindowOpacity(savedOp);
+      } catch { /* private mode */ }
+      refreshDevices();
+      // One dedicated bottom shell; center starts empty.
+      if (!centerTabs.size && !bottomTabs.size) createTab({ type: 'local', auto: true }, 'Shell', 'bottom');
+      layoutPanes();
+      refreshDocks();
+      void refreshOneKeys();
+    });
   },
 });
 

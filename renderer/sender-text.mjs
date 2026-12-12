@@ -11,8 +11,6 @@ export const SENDER_MIN_DELAY = Object.freeze({ line: 100, char: 20, all: 0 });
 export const SENDER_MODES = Object.freeze(['all', 'line', 'char']);
 
 export const PASTE_MAX_BYTES = 24 * 1024;   // UTF-8 bytes, before and after
-export const SUGGEST_MAX = 12;
-export const HISTORY_MAX = 30;
 
 const utf8len = (s) => new TextEncoder().encode(s).length;
 

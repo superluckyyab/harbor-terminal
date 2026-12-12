@@ -148,9 +148,6 @@
       <label class="sender-int" title="Delay between units">ms <input id="sender-delay" type="number" min="20" max="5000" step="10" value="100" aria-label="Interval milliseconds"></label>
       <label class="sender-enter"><input id="sender-enter" type="checkbox"> ⏎ append Enter</label>
       <label class="sender-opt"><input id="sender-escapes" type="checkbox" title="Interpret strict backslash escapes (\n \xHH \cX …)"> \esc</label>
-      <button type="button" id="sender-suggest" class="pt-btn" title="Suggestions: system-scoped Quick Commands plus Sender history (opt-in). Fills the editor only — never sends.">Suggest…</button>
-      <label class="sender-opt"><input id="sender-history" type="checkbox" title="Keep up to 30 sent entries for this window only — never persisted"> history</label>
-      <button type="button" id="sender-hclear" class="pt-btn" title="Clear Sender history">Clear</button>
       <button type="button" id="sender-schedule" class="pt-btn" title="Schedule this exact draft into the pinned target after a delay — one job per window, never persisted">Schedule…</button>
       <span id="sender-status" class="sender-status" role="status" aria-live="polite"></span>
       <span class="sender-spacer"></span>

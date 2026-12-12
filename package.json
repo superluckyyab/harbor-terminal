@@ -69,6 +69,7 @@
       "screen-lock.cjs",
       "online-search.cjs",
       "onekey-store.cjs",
+      "session-store.cjs",
       "agent-bridge.cjs",
       "agent-control.cjs",
       "agent-result.cjs",

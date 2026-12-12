@@ -135,6 +135,16 @@ reference still differ; no pixel-equality claim is made.
   host/port/device/jump in New Session drops an auto-applied binding so it
   cannot follow the endpoint. The New
   Session dropdown selects for the next connection only.
+- Session/Recent metadata storage: `userData/sessions.v1.json` — an
+  independent atomic file (0o600 temporary file + rename, bounded size and
+  entry counts, strict v1 shape) beside but never merged into the OneKey
+  vault. Profiles contain only protocol/endpoint fields plus label, group,
+  and description; Recent rows contain only title, endpoint, and an optional
+  OneKey entry id reference. Passwords, private keys, challenge responses,
+  terminal output, and Account replies are schema-excluded. The first launch
+  imports legacy `harbor.profiles` / `harbor.recentSessions` localStorage
+  only while this file is absent; once even an empty file exists, deletions
+  are authoritative and legacy entries cannot resurrect.
 - Storage: `userData/onekeys.v1.json` — one atomic file written via a
   0o600 temp + rename, combining sanitized metadata (≤40 entries, names
   ≤64, ≤8 rules/entry, 64 KiB serialized bound) with safeStorage-encrypted

@@ -92,6 +92,8 @@ contextBridge.exposeInMainWorld('harbor', {
   listSerialPorts: () => ipcRenderer.invoke('serial:list'),
   chooseIdentity: () => ipcRenderer.invoke('onekey:choose-identity'),
   readOneKeys: () => ipcRenderer.invoke('onekey:read'),
+  readSessionStore: () => ipcRenderer.invoke('sessions:read'),
+  writeSessionStore: (state) => ipcRenderer.invoke('sessions:write', state),
   saveOneKeys: (revision, store, edits) => ipcRenderer.invoke('onekey:save', revision, store, edits),
   revealOneKeyPassword: (revision, id) => navigator.userActivation.isActive
     ? ipcRenderer.invoke('onekey:reveal', revision, id)

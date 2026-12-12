@@ -13,6 +13,7 @@ const scp = require('./scp-client.cjs');
 const modemLib = require('./modem.cjs');
 const { createScreenLock } = require('./screen-lock.cjs');
 const { createOneKeyStore } = require('./onekey-store.cjs');
+const { createSessionStore } = require('./session-store.cjs');
 const { makeSearchUrl } = require('./online-search.cjs');
 const { createSshTransport, asChildChannel } = require('./ssh-transport.cjs');
 const { verifySshHost } = require('./ssh-hosts.cjs');
@@ -918,6 +919,31 @@ ipcMain.handle('serial:list', async (event) => {
       try { validateSerialPath(p); return true; } catch { return false; }
     })
     .map((p) => ({ path: p }));
+});
+
+// Session/Recent metadata store: an independent atomic userData file next
+// to — never merged into — the OneKey credential vault. It contains endpoint
+// metadata and optional OneKey references only; no passwords, key material,
+// challenge responses, or terminal output cross this IPC surface.
+let sessionStore = null;
+function getSessionStore() {
+  if (!sessionStore) {
+    sessionStore = createSessionStore(
+      path.join(app.getPath('userData'), 'sessions.v1.json'));
+  }
+  return sessionStore;
+}
+
+ipcMain.handle('sessions:read', async (event) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  const snapshot = await getSessionStore().read();
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  return snapshot;
+});
+
+ipcMain.handle('sessions:write', async (event, state) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  return getSessionStore().write(state, () => isOwnFrame(event));
 });
 
 // OneKey credential vault: one atomic userData file mixing sanitized

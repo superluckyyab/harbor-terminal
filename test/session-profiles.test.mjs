@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   cleanStoredProfile, cleanStoredProfiles, profileConnectionKey,
-  profileFromRequest, planSessionProfile, migrateLegacyRecentProfiles,
-  LEGACY_PROFILE_MIGRATION_KEY,
+  profileFromRequest, planSessionProfile, cleanRecentSessions,
+  mergeRecentProfiles,
 } from '../renderer/session-profiles.mjs';
 
 test('an automatically planned profile survives serialization and reload cleaning', () => {
@@ -117,44 +117,50 @@ test('legacy SSH profile without sshClient retains System OpenSSH identity', () 
     profileConnectionKey({ protocol: 'ssh', host: 'legacy.test', sshClient: 'builtin' }));
 });
 
-test('one-time Recent migration does not resurrect a profile removed after relaunch', () => {
-  const recentKey = 'harbor.recentSessions';
-  const storage = new Map([
-    ['harbor.profiles', '{}'],
-    [recentKey, JSON.stringify([{ title: 'Legacy server', prof: { protocol: 'ssh', host: 'legacy.test' } }])],
-  ]);
-  const adapter = {
-    getItem: (key) => storage.get(key) ?? null,
-    setItem: (key, value) => storage.set(key, value),
-  };
-  const recents = JSON.parse(storage.get(recentKey));
-  const first = migrateLegacyRecentProfiles(adapter, cleanStoredProfiles({}), recents);
-  assert.equal(first.changed, true);
-  assert.equal(storage.get(LEGACY_PROFILE_MIGRATION_KEY), '1');
-  assert.equal(Object.hasOwn(first.profiles, 'Legacy server'), true);
-
-  const removed = Object.assign(Object.create(null), first.profiles);
-  delete removed['Legacy server'];
-  storage.set('harbor.profiles', JSON.stringify(removed));
-  const relaunched = migrateLegacyRecentProfiles(adapter,
-    cleanStoredProfiles(JSON.parse(storage.get('harbor.profiles'))), recents);
-  assert.equal(relaunched.skipped, true);
-  assert.equal(Object.hasOwn(relaunched.profiles, 'Legacy server'), false);
-  assert.equal(JSON.parse(storage.get(recentKey)).length, 1, 'legacy Recent history remains intact');
+test('Recent entries are bounded and scrubbed before persistence', () => {
+  const rows = cleanRecentSessions([
+    { title: 'Keep', prof: { protocol: 'ssh', host: 'keep.test', password: 'secret' }, entryId: 'abc-123' },
+    null,
+    { title: 'Broken', prof: { password: 'secret' } },
+    { title: 'Bad id', prof: { protocol: 'ssh', host: 'bad.test' }, entryId: '../escape' },
+  ], 2);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows[0].prof, Object.assign(Object.create(null), {
+    protocol: 'ssh', host: 'keep.test',
+  }));
+  assert.equal(rows[0].entryId, 'abc-123');
+  assert.equal(Object.hasOwn(rows[1], 'entryId'), false);
+  assert.equal(JSON.stringify(rows).includes('secret'), false);
 });
 
-test('migration does not mark completion when profile storage fails', () => {
-  const values = new Map();
-  const storage = {
-    getItem: (key) => values.get(key) ?? null,
-    setItem: (key, value) => {
-      if (key === 'harbor.profiles') throw new Error('quota exceeded');
-      values.set(key, value);
-    },
-  };
-  const result = migrateLegacyRecentProfiles(storage, Object.create(null), [
+test('Recent-to-profile merge has no storage side effects and file existence prevents resurrection', () => {
+  const recents = [
     { title: 'Legacy server', prof: { protocol: 'ssh', host: 'legacy.test' } },
-  ]);
-  assert.match(result.error.message, /quota exceeded/);
-  assert.equal(values.has(LEGACY_PROFILE_MIGRATION_KEY), false);
+    { title: 'Legacy server duplicate', prof: { protocol: 'ssh', host: 'legacy.test' } },
+  ];
+  // Model the renderer's file-existence gate: the pure helper is invoked only
+  // when sessions.v1.json is absent; once even an empty file exists it is not.
+  const migrateIfFileAbsent = (fileExists, profiles) => {
+    if (fileExists) return { profiles, migrated: false, overflow: 0 };
+    return { ...mergeRecentProfiles(profiles, recents), migrated: true };
+  };
+
+  const first = migrateIfFileAbsent(false, Object.create(null));
+  assert.equal(first.migrated, true);
+  assert.equal(first.changed, true);
+  assert.equal(Object.keys(first.profiles).length, 1);
+  assert.equal(Object.hasOwn(first.profiles, 'Legacy server'), true);
+
+  const afterDelete = Object.create(null); // user deleted every profile; empty file was written
+  const relaunched = migrateIfFileAbsent(true, afterDelete);
+  assert.equal(relaunched.migrated, false);
+  assert.equal(Object.hasOwn(relaunched.profiles, 'Legacy server'), false);
+  assert.equal(relaunched.profiles, afterDelete, 'existing empty store remains empty');
+});
+
+test('profile cleaning rejects invalid shapes and enforces protocol defaults', () => {
+  assert.equal(cleanStoredProfile(null), null);
+  assert.equal(cleanStoredProfile([]), null);
+  assert.deepEqual(cleanStoredProfile({ protocol: 'unknown', host: 'ignored.test' }),
+    Object.assign(Object.create(null), { protocol: 'local' }));
 });

@@ -279,14 +279,32 @@ body {
   flex: 1; display: flex; flex-direction: column; gap: 6px; padding: 6px 10px;
   min-height: 0; overflow: auto;
 }
-.sender-controls { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; flex-wrap: wrap; }
-.sender-spacer { flex: 1; }
-.sender-target { color: var(--muted); white-space: nowrap; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-.sender-target span { color: var(--text); }
+.sender-controls {
+  display: flex; align-items: center; gap: 4px 6px; flex: 0 0 auto; flex-wrap: wrap;
+}
+.sender-controls > label,
+.sender-controls > select,
+.sender-controls > button {
+  min-height: 24px; box-sizing: border-box;
+}
+.sender-controls > label { display: inline-flex; align-items: center; gap: 3px; }
+.sender-controls .btn, .sender-controls .pt-btn {
+  height: 24px; padding: 0 10px; border: 1px solid var(--border);
+  background: var(--bar2); color: var(--text);
+}
+.sender-controls .btn:hover:not(:disabled), .sender-controls .pt-btn:hover:not(:disabled) {
+  border-color: var(--accent); color: var(--text);
+}
+.sender-spacer { flex: 0 1 10px; min-width: 2px; }
+.sender-target {
+  color: var(--muted); white-space: nowrap; min-width: 120px; max-width: 240px;
+  flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis;
+}
+.sender-target span { color: var(--text); overflow: hidden; text-overflow: ellipsis; }
 .sender-int, .sender-opt { color: var(--muted); white-space: nowrap; font-size: var(--ui-font-size); }
 .sender-int input { width: 52px; height: 20px; font: inherit; background: var(--bg);
   border: 1px solid var(--border); color: var(--text); padding: 0 4px; }
-#sender-mode { height: 22px; font: inherit; background: var(--bg); color: var(--text);
+#sender-mode { height: 24px; font: inherit; background: var(--bg); color: var(--text);
   border: 1px solid var(--border); }
 #sender-input {
   flex: 1; min-height: 40px; max-height: 90px; resize: none;
@@ -299,7 +317,7 @@ body {
 .sender-enter { color: var(--muted); white-space: nowrap; font-size: var(--ui-font-size); }
 .sender-status {
   color: var(--muted); font-size: var(--ui-font-size); white-space: nowrap;
-  min-width: 0; max-width: 34%; overflow: hidden; text-overflow: ellipsis;
+  min-width: 120px; flex: 1 1 150px; overflow: hidden; text-overflow: ellipsis;
 }
 
 /* ---------- local mode banner ---------- */

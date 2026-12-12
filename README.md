@@ -61,7 +61,9 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   uploads, including nested and empty folders; existing files are not
   overwritten. System OpenSSH requires running `rz` in its terminal or
   choosing Built-in SSH for direct drops.
-- Session management: saved-session double-click/Enter open/group/rename/actions,
+- Session management: endpoint-only saved sessions and bounded Recent history
+  persist in `userData/sessions.v1.json` beside — but separate from — the
+  OneKey vault; double-click/Enter open, group/rename/actions,
   rename a tab's display name, duplicate an active
   session (tunnels excluded — each would rebind the same port), and an
   explicit Save/Restore Workspace that snapshots whitelisted session
@@ -238,6 +240,10 @@ This is **not** a WindTerm clone and does not claim parity. Notable gaps:
   `onekeys.v1.json`, usable by the Built-in client only (on an unsigned
   macOS build the first save may show a system Keychain authorization
   prompt — approving it is conditional consent, not a Harbor feature).
+  Saved Session/Recent metadata lives in the separate atomic
+  `userData/sessions.v1.json` file and is schema-cleaned in the main process:
+  endpoints, display metadata, and non-secret OneKey references only — never
+  passwords, private keys, challenge responses, or terminal output.
 - TCP and Telnet use direct sockets with strict host/port validation and a
   ~10s connect timeout; Telnet implements incremental RFC 854 parsing in
   `telnet.cjs`. Both display a plaintext warning before connecting.

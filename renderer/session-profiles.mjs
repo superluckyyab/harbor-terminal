@@ -20,7 +20,7 @@ export const PROFILE_FIELD_MAX = Object.freeze({
 
 const PROTOCOLS = new Set(Object.keys(PROFILE_FIELDS_BY_PROTOCOL));
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
-export const LEGACY_PROFILE_MIGRATION_KEY = 'harbor.sessionProfilesMigration.v1';
+const ENTRY_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
 export function cleanStoredProfile(raw) {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -132,27 +132,42 @@ export function planSessionProfile(profiles, profile, title, maxProfiles = 50) {
   return { profiles: next, name, added: true, full: false };
 }
 
-export function migrateLegacyRecentProfiles(storage, profiles, recents, maxProfiles = 50) {
-  try {
-    if (storage.getItem(LEGACY_PROFILE_MIGRATION_KEY) === '1') {
-      return { profiles, changed: false, overflow: 0, skipped: true, error: null };
+export function cleanRecentSessions(raw, maxRecent = 16) {
+  if (!Array.isArray(raw)) return [];
+  const clean = [];
+  for (const item of raw) {
+    if (clean.length >= maxRecent) break;
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
+    const prof = cleanStoredProfile(item.prof);
+    if (!prof) continue;
+    const title = typeof item.title === 'string' && item.title.trim()
+      ? item.title.slice(0, 64) : 'session';
+    const entry = { title, prof };
+    if (typeof item.entryId === 'string' && ENTRY_ID_RE.test(item.entryId)) {
+      entry.entryId = item.entryId;
     }
-    let next = profiles;
-    let changed = false;
-    let overflow = 0;
-    for (const item of recents) {
-      const plan = planSessionProfile(next, item.prof, item.title, maxProfiles);
-      if (plan.added) {
-        next = plan.profiles;
-        changed = true;
-      } else if (plan.full) {
-        overflow += 1;
-      }
-    }
-    if (changed) storage.setItem('harbor.profiles', JSON.stringify(next));
-    storage.setItem(LEGACY_PROFILE_MIGRATION_KEY, '1');
-    return { profiles: next, changed, overflow, skipped: false, error: null };
-  } catch (error) {
-    return { profiles, changed: false, overflow: 0, skipped: false, error };
+    clean.push(entry);
   }
+  return clean;
+}
+
+// Merge bounded Recent history into permanent profiles without any storage
+// side effects. The caller decides whether the result is durable; this keeps
+// migration atomic and prevents deleted entries from being resurrected by a
+// retried legacy import.
+export function mergeRecentProfiles(profiles, recents, maxProfiles = 50) {
+  let next = profiles && typeof profiles === 'object' && !Array.isArray(profiles)
+    ? profiles : Object.create(null);
+  let changed = false;
+  let overflow = 0;
+  for (const item of cleanRecentSessions(recents)) {
+    const plan = planSessionProfile(next, item.prof, item.title, maxProfiles);
+    if (plan.added) {
+      next = plan.profiles;
+      changed = true;
+    } else if (plan.full) {
+      overflow += 1;
+    }
+  }
+  return { profiles: next, changed, overflow };
 }
