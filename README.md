@@ -45,13 +45,13 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   payload (1–100 rounds, second-resolution waits, 24h cap) — cancelable
   with the same Cancel, never persisted
 - Agent dock (left sidebar, lower group): optional local CLI bridge for a
-  same-machine agent (e.g. DeepSeek Harness). A built-in SSH connection can
-  be authorized once at Connect for unattended status queries and direct
-  terminal command execution; other terminals can still use per-command
-  proposals reviewed in Harbor. No separate Agent send history or audit file
-  is written: echoed commands can appear in that terminal's Outline.
-  Off by default, never shares terminal output with the CLI; see
-  [docs/agent-cli.md](docs/agent-cli.md)
+  same-machine agent (e.g. DeepSeek Harness). A trusted Start control on a
+  built-in SSH or Windows PowerShell pane grants exact-session takeover for
+  direct terminal input and bounded command output; other terminals can use
+  per-command proposals reviewed in Harbor. No separate Agent send history
+  or audit file is written: echoed commands can appear in that terminal's
+  Outline. Off by default, terminal screen contents are never shared with
+  the CLI; see [docs/agent-cli.md](docs/agent-cli.md)
 - Focus Mode and per-dock View toggles
 - Disconnect banner with manual Enter/button reconnect per session
 - Drop regular files directly onto built-in SSH terminals for ZMODEM upload;
@@ -253,6 +253,13 @@ This is **not** a WindTerm clone and does not claim parity. Notable gaps:
   limited to standard rates at 8-N-1.
 - Local shell: `/bin/zsh` (fallback `/bin/sh`) on macOS; Windows PowerShell
   (fallback `cmd.exe`) on Windows.
+- Agent command output is fail-closed and bounded. SSH uses a separate exec
+  channel of the already authenticated connection. Windows PowerShell output
+  execution uses a short-lived `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`
+  process with `-EncodedCommand` and argument arrays, never `cmd.exe`, never
+  a renderer-selected executable, and never terminal-screen scraping.
+  Combined output is capped at 4 KiB, held only in memory with a short TTL,
+  and revoked with the exact-session takeover grant.
 
 ## Architecture
 

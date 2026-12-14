@@ -11,6 +11,7 @@ const IPC = require('../../shared/ipc-channels.cjs');
 const { startAgentBridge, defaultAgentDiscoveryDir } = require('../../core/agent/bridge.cjs');
 const { createAgentControl } = require('../../core/agent/control.cjs');
 const { captureExecResult } = require('../../core/agent/result.cjs');
+const { runPowerShellResult } = require('../../core/agent/local-run.cjs');
 
 function registerAgentIpc({
   isOwnFrame, sessions, getMainWindow, getScreenLock, sftpTransfers, entryTextWrite,
@@ -19,8 +20,9 @@ function registerAgentIpc({
 
 // ---- local agent CLI bridge + scoped control (default off) ----
 // A same-machine Harness hands proposals to Harbor over a private IPC socket;
-// a trusted in-app Approve releases those lines. A built-in SSH entry with the
-// exact creation-time grant also accepts direct exec writes without review.
+// a trusted in-app Approve releases those lines. A built-in SSH or fixed-path
+// Windows PowerShell entry with its exact user-started takeover grant also
+// accepts direct exec writes without review.
 // The bridge token never leaves this process — renderers get sanitized
 // state only. Disabled, locked, destroyed window, or quit all stop the
 // bridge and clear pending proposals with no auto-restore.
@@ -49,6 +51,9 @@ function agentCtl() {
           && !st.abort.signal.aborted ? st.display : null;
       },
       runResult: async (entry, command, signal) => {
+        if (entry.agentControl === 'powershell') {
+          return runPowerShellResult(command, signal);
+        }
         const channel = await entry.pty.openExec(command, signal);
         return captureExecResult(channel, signal);
       },
@@ -291,9 +296,10 @@ ipcMain.handle(IPC.AGENT_TAKEOVER, (event, id, enable) => {
     return { ok: false, error: 'bad takeover request' };
   }
   const entry = sessions.get(id);
-  if (!entry || entry.webContentsId !== event.sender.id
-      || entry.kind !== 'ssh' || entry.builtinSsh !== true) {
-    return { ok: false, error: 'no such built-in SSH session' };
+  const controllable = entry && (entry.agentControl === 'powershell'
+    || (entry.kind === 'ssh' && entry.builtinSsh === true));
+  if (!entry || entry.webContentsId !== event.sender.id || !controllable) {
+    return { ok: false, error: 'no such controllable terminal session' };
   }
   if (enable) {
     if (agentBridge === null) return { ok: false, error: 'enable Local CLI in the Agent panel first' };

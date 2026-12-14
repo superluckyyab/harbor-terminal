@@ -134,7 +134,7 @@
     <span class="pane-tools"><button type="button" class="pt-btn" id="btn-hide-bottom" title="Hide panel">–</button></span>
   </header>
   <div id="bottom-shell-view">
-    <nav class="tab-bar" aria-label="Shell sessions"><ul id="bottom-tabs" class="tabs" role="tablist"></ul><div class="tab-tools"><button type="button" id="btn-bottom-new" class="pt-btn" title="New shell">+</button></div></nav>
+    <nav class="tab-bar" aria-label="Shell sessions"><ul id="bottom-tabs" class="tabs" role="tablist"></ul><div class="tab-tools"><span id="bottom-takeover" class="ctx-takeover bottom-takeover" hidden><span class="takeover-dot"></span><span class="takeover-label">dsh control off</span></span><button type="button" id="btn-bottom-takeover" class="pt-btn" title="Start/stop dsh takeover" aria-label="Toggle dsh takeover" hidden>Start</button><button type="button" id="btn-bottom-new" class="pt-btn" title="New shell">+</button></div></nav>
     <div id="bottom-area" class="terminal-area bottom-area" role="region" aria-label="Shell terminal"></div>
   </div>
   <div id="sender-view" class="sender-view" hidden>

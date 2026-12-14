@@ -44,6 +44,7 @@ window.addEventListener('drop', (e) => {
 
 contextBridge.exposeInMainWorld('harbor', {
   isMac: process.platform === 'darwin',
+  platform: process.platform,
   createSession: (id, request, agentInspect) => ipcRenderer.invoke(IPC.SESSION_CREATE, id, request,
     agentInspect === true && navigator.userActivation?.isActive === true),
   write: (id, data) => ipcRenderer.invoke(IPC.SESSION_WRITE, id, data),

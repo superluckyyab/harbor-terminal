@@ -24,6 +24,7 @@ const { createSshZmodem } = require('../core/transfer/zmodem/ssh.cjs');
 const { validZPolicy, MAX_Z_FILES, MAX_Z_SIZE } = require('../core/transfer/zmodem/stream.cjs');
 const { pinDownloadFolder, createZDownload } = require('../core/transfer/zmodem/download.cjs');
 const { openZmodemRzChannel, uploadZmodemExec } = require('../core/transfer/zmodem/exec.cjs');
+const { isWindowsPowerShellExecutable } = require('../core/agent/local-run.cjs');
 const { planSftpDrop, uploadSftpDrop } = require('../core/transfer/sftp/drop.cjs');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -243,7 +244,10 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     decoder: runtime.decoder,
     encoding: runtime.encoding,
     canModem, kind: descriptor.kind, modem: null,
-    builtinSsh: Boolean(descriptor.builtinSsh), sshStarting: Boolean(descriptor.builtinSsh) };
+    builtinSsh: Boolean(descriptor.builtinSsh), sshStarting: Boolean(descriptor.builtinSsh),
+    agentControl: descriptor.builtinSsh ? 'ssh'
+      : (descriptor.kind === 'local' && isWindowsPowerShellExecutable(descriptor.executable)
+        ? 'powershell' : null) };
   sessions.set(id, entry);
 
   const sendToOwner = (channel, ...args) => {

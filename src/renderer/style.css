@@ -241,8 +241,10 @@ body {
 .ctx-takeover.active .takeover-dot { background: #ff4d4d; box-shadow: 0 0 4px #ff4d4d; }
 .ctx-takeover.active .takeover-label { color: #ffc9c9; font-weight: 600; }
 .takeover-label { letter-spacing: .3px; }
-#btn-takeover { border-color: #c8ad4e; color: #d7b12a; flex: 0 0 auto; }
-#btn-takeover.active { border-color: #e05b5b; color: #ffc9c9; }
+#btn-takeover, #btn-bottom-takeover { border-color: #c8ad4e; color: #d7b12a; flex: 0 0 auto; }
+#btn-takeover.active, #btn-bottom-takeover.active { border-color: #e05b5b; color: #ffc9c9; }
+.bottom-takeover { padding: 0 3px; }
+.bottom-takeover .takeover-label { max-width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .agent-result-view {
   flex: 0 0 auto; max-height: 150px; min-width: 0; overflow: hidden;

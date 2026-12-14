@@ -387,6 +387,8 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   // exactly this one bridge.
   const agentCli = (...args) => execFileP(process.execPath, [cliPath, ...args], { env: agentEnv })
     .then(({ stdout }) => JSON.parse(stdout));
+  const sessionFromCli = async (sessionId) => (await agentCli('list')).sessions
+    .find((session) => session.id === sessionId);
   const listRes = await agentCli('list');
   assert.equal(listRes.ok, true);
   assert.ok(listRes.sessions.length >= 2, 'CLI list exposes the local tabs');
@@ -488,6 +490,65 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     `[...document.querySelectorAll('.xterm-rows > div')]
       .some(row => row.textContent.trim() === '__harbor_agent_no__')`),
     false, 'rejected proposal must never type');
+  // ---- PowerShell takeover: terminal input plus bounded command output ----
+  // The default bottom shell on Windows resolves to fixed-path Windows
+  // PowerShell. Input control (`exec`) writes to the interactive pane;
+  // output control (`run`) uses the separate PowerShell executor and
+  // returns stdout/stderr without reading the screen.
+  if (process.platform === 'win32') {
+    await evaluate(`${byId('dock-tab-shell')}.click()`);
+    await waitFor('bottom shell view visible for PowerShell takeover', () => evaluate(
+      `!document.getElementById('bottom-shell-view').hidden`));
+    const psId = await evaluate(
+      `document.querySelector('#bottom-area .pane[data-session-id]')?.dataset.sessionId`);
+    assert.ok(psId && listIds.has(psId), 'bottom PowerShell pane is a CLI-listed session');
+    const psPaneSelector = `.pane[data-session-id=${JSON.stringify(psId)}]`;
+    await evaluate(`document.querySelector('#bottom-tabs .tab')?.click()`);
+    await waitFor('bottom PowerShell pane active for takeover', () => evaluate(
+      `document.querySelector('#bottom-area .pane.active')?.dataset.sessionId === ${JSON.stringify(psId)}`));
+    assert.equal(await evaluate(`!document.getElementById('btn-bottom-takeover').hidden
+      && !document.getElementById('bottom-takeover').hidden`), true,
+      'bottom PowerShell pane shows takeover controls');
+    assert.equal((await sessionFromCli(psId))?.takeover, false);
+    await trustedClick('#btn-bottom-takeover');
+    await waitFor('PowerShell takeover active', async () =>
+      (await sessionFromCli(psId))?.takeover === true);
+    const psRow = await sessionFromCli(psId);
+    assert.equal(psRow.canExec, true, 'PowerShell takeover accepts direct input');
+    assert.equal(psRow.canRun, true, 'PowerShell takeover accepts result execution');
+
+    const inputCmd = `Write-Output ('ps' + '_in_ok')`;
+    const sent = await agentCli('exec', psId, '--command', inputCmd);
+    assert.deepEqual(sent, { ok: true, sessionId: psId, status: 'sent' });
+    await waitFor('PowerShell direct input reached the interactive pane', () => evaluate(
+      `[...document.querySelectorAll(${JSON.stringify(`${psPaneSelector} .xterm-rows > div`)})]
+        .some(row => row.textContent.trim() === 'ps_in_ok')`));
+
+    const outputCmd = `Write-Output ('ps' + '_out_ok'); [Console]::Error.WriteLine(('ps' + '_err_ok'))`;
+    const runResult = await agentCli('run', psId, '--command', outputCmd);
+    assert.equal(runResult.ok, true);
+    assert.equal(runResult.status, 'completed');
+    assert.equal(runResult.result.exitCode, 0);
+    assert.match(runResult.result.stdout, /ps_out_ok/);
+    assert.match(runResult.result.stderr, /ps_err_ok/);
+    await waitFor('PowerShell run output is visible in its pane', () => evaluate(`(() => {
+      const rows = [...document.querySelectorAll(${JSON.stringify(`${psPaneSelector} .xterm-rows > div`)})]
+        .map(row => row.textContent).join('\n');
+      const view = document.querySelector(${JSON.stringify(`${psPaneSelector} .agent-result-view`)});
+      return rows.includes('ps_out_ok') && rows.includes('ps_err_ok')
+        && Boolean(view && !view.hidden && view.textContent.includes('ps_out_ok'));
+    })()`), 15000);
+
+    await trustedClick('#btn-bottom-takeover');
+    await waitFor('PowerShell takeover stopped', async () =>
+      (await sessionFromCli(psId))?.takeover === false);
+    const deniedRun = await agentCli('run', psId, '--command', 'Write-Output denied')
+      .then(() => null, (err) => {
+        try { return JSON.parse(err.stdout || '{}'); } catch { return null; }
+      });
+    assert.equal(deniedRun?.ok, false, 'stopped PowerShell takeover rejects further result execution');
+  }
+
   // Disabling stops auto-discovery and revokes the stale descriptor.
   await trustedClick('#agent-toggle');
   await waitFor('agent bridge disabled', () => evaluate(

@@ -71,6 +71,15 @@ function remoteEndpoint(remote) {
   return `${remote.user ? `${remote.user}@` : ''}${host}${suffix}`;
 }
 
+// Sessions with a dedicated result executor. Built-in SSH keeps its
+// historical implicit kind; local PowerShell is marked explicitly by main
+// after resolving the fixed trusted executable — never by renderer state.
+function controlKind(entry) {
+  if (entry?.kind === 'ssh' && entry.builtinSsh === true) return 'ssh';
+  if (entry?.kind === 'local' && entry.agentControl === 'powershell') return 'powershell';
+  return null;
+}
+
 // Can this exact main session entry accept an agent line right now?
 // `ready` comes from the renderer sync snapshot (live, shell up);
 // `locked` from the caller. Only local/tmux and authenticated built-in
@@ -90,7 +99,7 @@ function createAgentControl({
   entries,           // () -> iterable of [id, entry]
   locked = () => false,
   writeLine,         // (entry, `${command}\r`, sessionId) -> true | false | throws
-  canInspect = () => false, // main-owned grant: exact live builtin-SSH entry
+  canInspect = () => false, // main-owned grant: exact live controllable entry
   getUpload = () => null,   // main-owned live upload display snapshot
   runResult = null,         // (exact entry, abort signal) -> bounded result
   onResult = () => {},
@@ -184,8 +193,8 @@ function createAgentControl({
       || remoteEndpoint(entry.remote)
       || id;
     const canPropose = entryCanPropose(entry, { ready, locked: locked() });
-    const canProposeResult = canPropose && entry?.kind === 'ssh'
-      && entry.builtinSsh === true && typeof runResult === 'function';
+    const canProposeResult = canPropose && controlKind(entry) !== null
+      && typeof runResult === 'function';
     const granted = inspectable(entry);
     return {
       id,
@@ -198,7 +207,7 @@ function createAgentControl({
       canInspect: granted,
       canExec: granted && canPropose,
       takeover: granted,
-      canRun: granted && entry?.kind === 'ssh' && entry.builtinSsh === true
+      canRun: granted && controlKind(entry) !== null
         && typeof runResult === 'function',
     };
   };
@@ -218,11 +227,11 @@ function createAgentControl({
     };
   }
 
-  // Connection grant: exact live builtin-SSH entry, unlocked, and the
+  // Connection grant: exact live controllable entry, unlocked, and the
   // main-side epoch grant — never a renderer synced flag. It scopes both
   // metadata inspection and, when the shell is writable, direct execution.
   function inspectable(entry) {
-    return !locked() && entry?.kind === 'ssh' && entry.builtinSsh === true
+    return !locked() && controlKind(entry) !== null
       && canInspect(entry) === true;
   }
 
@@ -639,7 +648,7 @@ function createAgentControl({
 }
 
 module.exports = {
-  createAgentControl, validCommand, sanitizeTitle, remoteEndpoint, entryCanPropose,
+  createAgentControl, validCommand, sanitizeTitle, remoteEndpoint, entryCanPropose, controlKind,
   PROPOSE_MAX_BYTES, PENDING_MAX, EXPIRY_MS, FINISHED_MAX, TITLE_MAX,
   RESULT_MAX_RUNNING, RESULT_TIMEOUT_MS, RESULT_TTL_MS,
 };

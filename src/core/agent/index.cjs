@@ -45,7 +45,7 @@ const USAGE = `Usage:
   node harbor-agent.cjs [--connection FILE] result PROPOSAL_ID --receipt TOKEN
   node harbor-agent.cjs [--connection FILE] status PROPOSAL_ID
   node harbor-agent.cjs [--connection FILE] inspect SESSION_ID
-Prints JSON to stdout. exec immediately sends a command to a built-in SSH
+Prints JSON to stdout. exec immediately sends a command to a built-in SSH or Windows PowerShell
 terminal authorized for Local CLI control. propose queues a command
 for review in Harbor. run starts a command on a takeover-enabled pane (the
 user pressed Start in Harbor) and waits for its bounded result; without

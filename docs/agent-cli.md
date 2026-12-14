@@ -1,7 +1,7 @@
 # Use Harbor Terminal with DeepSeek Harness
 
 DeepSeek Harness (dsh) can monitor and directly control an authorized Harbor
-SSH terminal without prompting for each command. Other open terminals can
+built-in SSH or Windows PowerShell terminal without prompting for each command. Other open terminals can
 receive per-command proposals that still require review in Harbor.
 
 ## Set up the skill once
@@ -54,12 +54,14 @@ Registrations are removed during normal bridge shutdown when Local CLI is
 disabled or Harbor closes. A crash can leave stale entries; diagnosis only
 reports them and never deletes registrations.
 
-## Authorize and inspect an SSH connection
+## Authorize and inspect a terminal
 
-With **Local CLI** on, open **New Session** with the built-in SSH client.
-Before choosing **Connect**, check **Allow Local CLI to control this
-terminal**. This applies only to the new connection and authorizes both
-status inspection and direct terminal command execution.
+With **Local CLI** on, use the exact terminal's takeover controls. A built-in
+SSH pane shows them in its connection bar; a Windows PowerShell pane shows
+them in its shell tab bar. Choose **Start** to authorize that exact live
+terminal for status inspection, direct terminal input, and takeover `run`.
+PowerShell support applies only to Harbor's fixed-path Windows PowerShell
+shell, not `cmd.exe` or an arbitrary executable.
 
 ```sh
 node "<skill dir>/harbor-agent.cjs" list
@@ -68,28 +70,28 @@ node "<skill dir>/harbor-agent.cjs" inspect SESSION_ID
 
 Use the exact ID from `list` with `canInspect: true`. `inspect` returns
 `connection` (`connecting` or `connected`) and `upload`. The latter is
-`null` when no SFTP drop upload or its ZMODEM fallback is active, or contains `phase`
+`null` when no terminal drag-and-drop upload is active, or contains `phase`
 (`waiting` or `running`), `bytes`, and `totalBytes` (`null` if unknown).
 No filenames, paths, terminal output, or transfer history are returned.
 An `upload` value of `null` does not tell you how a transfer ended.
 Inspection itself never writes to the terminal or starts a transfer.
 
-Closing or reconnecting the session, locking Harbor, or turning Local CLI
-off revokes the grant. It does not carry over to duplicates or restored
-sessions. Reconnect and explicitly authorize the new connection to restore
-access.
+Choosing **Stop**, closing or reconnecting the session, locking Harbor, or
+turning Local CLI off revokes the grant and aborts in-flight result commands.
+It does not carry over to duplicates or restored sessions. Start the exact
+new terminal again to restore access.
 
 ## Execute commands without per-command review
 
-A ready, authorized built-in SSH terminal reports `canExec: true` in `list`:
+A ready, authorized built-in SSH or Windows PowerShell terminal reports `canExec: true` in `list`:
 
 ```sh
 node "<skill dir>/harbor-agent.cjs" exec SESSION_ID --command "pwd"
 node "<skill dir>/harbor-agent.cjs" exec SESSION_ID --command "id && printf '%s\n' \"$HOME\""
 ```
 
-`exec` immediately writes the exact command and Enter to the pinned SSH
-terminal. It creates no proposal and opens no confirmation dialog. Further
+`exec` immediately writes the exact command and Enter to the pinned
+interactive terminal. It creates no proposal and opens no confirmation dialog. Further
 `exec` calls on that same live connection need no additional approval.
 Harbor has no shell-command allowlist: pipelines, redirection, substitutions,
 compound commands, and other syntax interpreted by the remote shell are
@@ -99,8 +101,9 @@ A command is one printable line of at most 4 KiB in UTF-8. Use `--stdin`
 instead of `--command` when piping the literal line is more convenient; one
 trailing LF or CRLF is removed, and all other line breaks are rejected.
 Do not interpolate a command into a local shell expression to invoke the
-CLI. Direct execution requires an authenticated, ready UTF-8 SSH shell and
-is refused while a binary transfer owns its wire.
+CLI. On SSH, direct execution requires an authenticated, ready UTF-8 shell and
+is refused while a binary transfer owns its wire. On PowerShell it writes to
+the live local interactive shell; it does not use the separate output process.
 
 The immediate JSON result contains `status`. `sent` confirms only that
 Harbor accepted the terminal write, not that the remote command succeeded.
@@ -140,9 +143,10 @@ or read-only target cannot be used to redirect a proposal to another session.
 
 ## Takeover `run` and reviewed results
 
-The connection bar above a built-in SSH pane carries the takeover controls:
-a status dot plus a **Stop**/**Start** button on the right. **Start** grants dsh control of that exact
-connection (status inspection, direct `exec` writes, and unattended `run`);
+The connection bar above a built-in SSH pane, or the shell tab bar above a
+Windows PowerShell pane, carries the takeover controls: a status dot plus a
+**Stop**/**Start** button. **Start** grants dsh control of that exact
+terminal (status inspection, direct `exec` writes, and unattended `run`);
 **Stop** revokes it, aborting in-flight runs and wiping pending results.
 Locking Harbor, disabling Local CLI, or closing the session revokes it too.
 
@@ -152,17 +156,18 @@ On a takeover-enabled session (`takeover: true`, `canRun: true`):
 node "<skill dir>/harbor-agent.cjs" run SESSION_ID --command "uname -a"
 ```
 
-`run` submits the single-line command, Harbor executes it once on a separate
-SSH exec channel — the interactive shell keeps accepting the user's own
-input — displays the command and real output in that pane, and returns the
+`run` submits the single-line command. Harbor executes it once outside the
+interactive shell: on a separate SSH exec channel for built-in SSH, or in a
+fresh fixed-path `powershell.exe -EncodedCommand` process for Windows
+PowerShell. The interactive shell keeps accepting the user's own input.
+Harbor displays the command and real output in that pane and returns the
 same bounded result (stdout, stderr, exit code, signal, truncation flag)
 once the command finishes or after 40 s of polling.
 
 ## Reviewed `pwd` result
 
 Without takeover, `propose-result`/`run` accept only the exact command
-`pwd` on a ready built-in SSH session whose `list` row has
-`canProposeResult: true`:
+`pwd` on a supported session whose `list` row has `canProposeResult: true`:
 
 ```sh
 node "<skill dir>/harbor-agent.cjs" propose-result SESSION_ID --command pwd
@@ -174,11 +179,10 @@ the CLI removes at most one trailing LF or CRLF.
 Without takeover the server rejects every other string, including a
 newline variant. The proposal appears in Harbor with the full session and
 command. Only the focused, unlocked Harbor window can approve it with **Run &
-share result with CLI**. That action runs the hardcoded `pwd` in a separate
-SSH exec channel;
-it is not typed into the terminal and does not read the terminal screen.
-The `pwd` result is from that separate shell's working directory (often the
-login home), not a `cd` made in the interactive pane; an idle prompt is not
+share result with CLI**. That action runs the hardcoded `pwd` in the same kind of separate result
+channel/process used by takeover; it is not typed into the terminal and does
+not read the terminal screen. The result is from that separate execution
+context, not a `cd` made in the interactive pane; an idle prompt is not
 required. Ordinary `propose` remains send-only.
 
 The initial response includes a private receipt. Keep it private and use it
@@ -208,7 +212,7 @@ tokens. Disabling the switch, locking Harbor, or closing its window
 revokes the connection and all pending proposals. Enable it again to get
 a new connection file. Do not share the connection file's contents; they
 grant local proposal access plus inspection and direct terminal control
-for connections authorized at Connect.
+for terminals authorized with their explicit **Start** control.
 
 Harbor does not keep an Agent send log: nothing about a command is
 persisted beyond a pending proposal card and its bounded in-memory status.

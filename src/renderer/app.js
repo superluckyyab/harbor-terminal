@@ -58,6 +58,8 @@ const ctxTarget = $('ctx-target');
 const reconnectBtn = $('btn-reconnect');
 const ctxTakeover = $('ctx-takeover');
 const takeoverBtn = $('btn-takeover');
+const bottomTakeover = $('bottom-takeover');
+const bottomTakeoverBtn = $('btn-bottom-takeover');
 const explorerList = $('explorer-list');
 const explorerFilter = $('explorer-filter');
 const sessionList = $('session-list');
@@ -1693,6 +1695,7 @@ function refreshDocks() {
   rebuildExplorer();
   rebuildOutline();
   updateCtxRow();
+  updateBottomTakeover();
   updateSenderTarget();
   updateStatusInfo();
   syncAgentSessions();
@@ -1716,6 +1719,26 @@ function syncAgentSessions() {
 
 // ---------- context row & status ----------
 
+function powerShellRequest(request) {
+  const hostPlatform = window.harbor.platform || (window.harbor.isMac ? 'darwin' : 'win32');
+  return request?.type === 'local' && hostPlatform === 'win32'
+    && (!request.shell || request.shell === 'auto' || request.shell === 'powershell');
+}
+
+function updateBottomTakeover() {
+  const t = bottomActiveId !== null ? bottomTabs.get(bottomActiveId) : null;
+  const canTake = Boolean(t && !t.disposed && !t.exited && powerShellRequest(t.request));
+  bottomTakeover.hidden = !canTake;
+  bottomTakeoverBtn.hidden = !canTake;
+  if (!canTake) return;
+  const on = t.takeoverActive === true;
+  bottomTakeover.classList.toggle('active', on);
+  bottomTakeoverBtn.classList.toggle('active', on);
+  bottomTakeover.querySelector('.takeover-label').textContent = on
+    ? 'dsh takeover' : 'dsh control off';
+  bottomTakeoverBtn.textContent = on ? 'Stop' : 'Start';
+}
+
 function updateCtxRow() {
   const t = centerTabs.get(activeId);
   if (!t || t.disposed) {
@@ -1731,9 +1754,13 @@ function updateCtxRow() {
   ctxChip.className = `ctx-chip proto-${t.kind}`;
   ctxTarget.textContent = ctxLabel(t.request, t.nameSpan.textContent);
   reconnectBtn.disabled = !t.exited;
-  // dsh takeover controls live on this same row for built-in SSH sessions.
-  const canTake = t.request?.type === 'ssh' && t.request?.sshClient === 'builtin'
-    && !t.exited;
+  // dsh takeover controls live on this same row for built-in SSH sessions
+  // and Windows PowerShell panes. Main still re-verifies the exact resolved
+  // executable before accepting the grant, so an auto/cmd fallback cannot
+  // become controllable merely because this button was rendered.
+  const powerShellPane = powerShellRequest(t.request);
+  const canTake = ((t.request?.type === 'ssh' && t.request?.sshClient === 'builtin')
+    || powerShellPane) && !t.exited;
   ctxTakeover.hidden = !canTake;
   takeoverBtn.hidden = !canTake;
   if (canTake) {
@@ -1903,6 +1930,7 @@ function layoutPanes() {
   }
   quickBar?.updateTarget(); // after bottom .active classes settle
   refreshDropTargets();
+  updateBottomTakeover();
 }
 
 function selectTab(id, { asSecondary = false } = {}) {
@@ -2032,8 +2060,9 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   trigBanner.hidden = true;
   pane.appendChild(trigBanner);
   const agentSentView = request.type === 'tunnel' ? null : createAgentSentView(document);
-  const agentResultView = request.type === 'ssh' && request.sshClient === 'builtin'
-    ? createAgentResultView(document) : null;
+  const supportsAgentResults = (request.type === 'ssh' && request.sshClient === 'builtin')
+    || powerShellRequest(request);
+  const agentResultView = supportsAgentResults ? createAgentResultView(document) : null;
   if (agentSentView) pane.appendChild(agentSentView.element);
   if (agentResultView) pane.appendChild(agentResultView.element);
   pane.appendChild(termHost);
@@ -2139,7 +2168,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   }
   if (agentResultView) {
     // Echo takeover runs into the terminal scrollback so the user sees the
-    // command and its real output where the remote responded — sanitized
+    // command and its real output in the owning pane — sanitized
     // to printable text, never fed to the shell, never parsed as escapes.
     const showInTerm = (line) => {
       if (record.disposed || record.exited || term.buffer.active.type !== 'normal') return;
@@ -2219,6 +2248,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       record.agentResultView?.clear();
       record.takeoverActive = false;
       if (id === activeId) updateCtxRow();
+      updateBottomTakeover();
       if (zBar.dataset.owner === id) clearAutoZBar();
       refreshDropTargets();
       if (record.syncChannel) { record.syncChannel = null; updateSyncBadge(record); }
@@ -4344,6 +4374,29 @@ takeoverBtn.addEventListener('click', (e) => {
   }).finally(() => { takeoverBtn.disabled = false; });
 });
 
+bottomTakeoverBtn.addEventListener('click', (e) => {
+  if (!e.isTrusted || bottomActiveId === null) return;
+  const record = bottomTabs.get(bottomActiveId);
+  if (!record || record.disposed || record.exited) return;
+  const want = !record.takeoverActive;
+  bottomTakeoverBtn.disabled = true;
+  window.harbor.agentTakeover(record.id, want).then((r) => {
+    if (record.disposed) return;
+    if (r && r.ok === true) {
+      record.takeoverActive = r.takeover === true;
+      setStatus(want ? `dsh takeover started for ${record.title}.`
+        : `dsh takeover stopped for ${record.title}.`);
+    } else {
+      setStatus(`dsh takeover ${want ? 'start' : 'stop'} failed: ${(r && r.error) || 'unavailable'}.`, true);
+    }
+    updateBottomTakeover();
+  }).catch((err) => {
+    if (!record.disposed) {
+      setStatus(`dsh takeover failed: ${err && err.message ? err.message : err}`, true);
+    }
+  }).finally(() => { bottomTakeoverBtn.disabled = false; });
+});
+
 // ---------- SFTP Transfer dock ----------
 // Main owns the job, channel, and paths; the dock shows only the latest job.
 const transferDock = createTransferDock({
@@ -5305,6 +5358,7 @@ window.harbor.onAgentChanged?.(() => {
       rec.takeoverActive = rows.get(rec.id)?.takeover === true;
     }
     updateCtxRow();
+    updateBottomTakeover();
   }).catch(() => {});
 });
 

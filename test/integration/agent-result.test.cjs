@@ -137,7 +137,7 @@ test('reviewed result: normal proposals remain send-only and wrong approval is r
   ctl.destroy();
 });
 
-test('reviewed result: capability is additive and limited to ready unlocked builtin SSH', () => {
+test('reviewed result: capability is additive and limited to ready unlocked built-in SSH', () => {
   const entry = {
     kind: 'ssh', builtinSsh: true, sshStarting: false, encoding: 'utf8', modem: null,
   };
@@ -513,6 +513,83 @@ test('takeover: without a grant arbitrary commands and exec are refused', async 
   assert.equal(execDenied.ok, false);
   assert.equal(ran, 0);
   assert.deepEqual(writes, []);
+  ctl.destroy();
+});
+
+
+test('takeover: PowerShell pane supports direct input and unattended bounded output', async () => {
+  const id = 'session_ps000001';
+  const entry = {
+    kind: 'local', label: 'PowerShell', remote: null, encoding: null,
+    modem: null, builtinSsh: false, sshStarting: false, agentControl: 'powershell',
+  };
+  const entries = new Map([[id, entry]]);
+  const writes = [];
+  const calls = [];
+  let granted = false;
+  const ctl = createAgentControl({
+    getEntry: (x) => entries.get(x),
+    entries: () => [...entries],
+    canInspect: () => granted,
+    writeLine: (...args) => { writes.push(args); return true; },
+    runResult: async (target, command) => {
+      calls.push([target, command]);
+      return { stdout: 'ps-out\n', stderr: 'ps-err\n', exitCode: 0, signal: null, truncated: false };
+    },
+  });
+  ctl.syncSessions([{ id, title: 'PowerShell', ready: true }]);
+  assert.equal(ctl.list()[0].takeover, false);
+  assert.equal(ctl.list()[0].canExec, false);
+  assert.equal(ctl.list()[0].canRun, false);
+  assert.equal(ctl.list()[0].canProposeResult, true, 'reviewed pwd is available before takeover');
+  assert.equal(ctl.exec(id, 'Write-Output no').ok, false);
+
+  granted = true;
+  assert.deepEqual(ctl.inspect(id), { ok: true, sessionId: id, connection: 'connected', upload: null });
+  assert.equal(ctl.list()[0].takeover, true);
+  assert.equal(ctl.list()[0].canExec, true);
+  assert.equal(ctl.list()[0].canRun, true);
+  assert.deepEqual(ctl.exec(id, 'Write-Input yes'), { ok: true, sessionId: id, status: 'sent' });
+  assert.deepEqual(writes.map(([, text]) => text), ['Write-Input yes\r'], 'exec writes terminal input');
+
+  const started = ctl.proposeResult(id, 'Write-Output yes');
+  assert.equal(started.ok, true);
+  assert.equal(started.status, 'running');
+  await waitTurn();
+  assert.equal(calls.length, 1);
+  assert.strictEqual(calls[0][0], entry);
+  assert.equal(calls[0][1], 'Write-Output yes');
+  const fetched = ctl.result(started.id, started.receipt);
+  assert.equal(fetched.status, 'completed');
+  assert.deepEqual(fetched.result, {
+    stdout: 'ps-out\n', stderr: 'ps-err\n', exitCode: 0, signal: null, truncated: false,
+  });
+  assert.equal(writes.length, 1, 'run uses the separate executor, not terminal input');
+  ctl.destroy();
+});
+
+test('takeover: plain local and cmd panes never gain result execution', () => {
+  const plain = { kind: 'local', encoding: null, modem: null, agentControl: null };
+  const cmd = { kind: 'local', encoding: null, modem: null, agentControl: 'cmd' };
+  const entries = new Map([['session_plain01', plain], ['session_cmd0001', cmd]]);
+  const ctl = createAgentControl({
+    getEntry: (id) => entries.get(id),
+    entries: () => [...entries],
+    canInspect: () => true,
+    runResult: async () => ({ stdout: '', stderr: '', exitCode: 0, signal: null, truncated: false }),
+  });
+  ctl.syncSessions([
+    { id: 'session_plain01', title: 'local', ready: true },
+    { id: 'session_cmd0001', title: 'cmd', ready: true },
+  ]);
+  for (const row of ctl.list()) {
+    assert.equal(row.canPropose, true);
+    assert.equal(row.takeover, false);
+    assert.equal(row.canExec, false);
+    assert.equal(row.canRun, false);
+    assert.equal(row.canProposeResult, false);
+    assert.equal(ctl.inspect(row.id).ok, false);
+  }
   ctl.destroy();
 });
 
