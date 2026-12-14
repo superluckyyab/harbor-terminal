@@ -533,7 +533,7 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     assert.match(runResult.result.stderr, /ps_err_ok/);
     await waitFor('PowerShell run output is visible in its pane', () => evaluate(`(() => {
       const rows = [...document.querySelectorAll(${JSON.stringify(`${psPaneSelector} .xterm-rows > div`)})]
-        .map(row => row.textContent).join('\n');
+        .map(row => row.textContent).join(' ');
       const view = document.querySelector(${JSON.stringify(`${psPaneSelector} .agent-result-view`)});
       return rows.includes('ps_out_ok') && rows.includes('ps_err_ok')
         && Boolean(view && !view.hidden && view.textContent.includes('ps_out_ok'));
