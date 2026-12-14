@@ -695,7 +695,7 @@ async function runZmodemDropUpload(event, id, entry, paths) {
       `${names}${prepared.files.length > 8 ? ', …' : ''}`)) return { canceled: true };
 
     st.update({ text: 'Starting remote rz...', bytes: 0, total: prepared.totalBytes });
-    const channel = await openZmodemRzChannel(entry, st.abort.signal); // fixed command — no renderer input
+    const channel = await openZmodemRzChannel(entry.pty, st.abort.signal); // fixed command — no renderer input
     // Register the cleanup before the cancellation check: an abort racing
     // the open must still destroy the freshly accepted exec channel.
     st.client = { disconnect: () => { try { channel.destroy(); } catch { /* gone */ } } };
