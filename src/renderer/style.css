@@ -263,6 +263,10 @@ body {
 .agent-result-body pre {
   margin: 2px 0 6px; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext;
 }
+/* The bottom shell is short: keep command output reviewable without
+   collapsing the interactive terminal to a one-row strip. */
+.bottom-area .agent-result-view { max-height: 64px; }
+.bottom-area .agent-result-body { max-height: 34px; }
 
 /* ---------- bottom dock ---------- */
 .dock-bottom {

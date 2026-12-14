@@ -31,6 +31,7 @@ function isWindowsPowerShellExecutable(executable, root, platform = process.plat
 // failed result rather than silently becoming success.
 function powerShellScript(command) {
   return [
+    '$ProgressPreference = \'SilentlyContinue\'',
     '$OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
     '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
     command,

@@ -31,6 +31,7 @@ test('PowerShell runner uses the fixed Windows path and exact encoded command', 
   assert.equal(decoded, powerShellScript(command));
   assert.ok(decoded.includes('\r\n' + command + '\r\n'));
   assert.ok(decoded.includes('[Console]::OutputEncoding'));
+  assert.ok(decoded.startsWith('$ProgressPreference = \'SilentlyContinue\''));
   assert.ok(decoded.indexOf('$__harborSucceeded = $?') < decoded.indexOf('if ($__harborSucceeded)'));
   assert.equal(isWindowsPowerShellExecutable(
     windowsPowerShellExecutable().toUpperCase(), undefined, 'win32'), true);
