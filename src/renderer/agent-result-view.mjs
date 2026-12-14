@@ -1,4 +1,4 @@
-export function createAgentResultView(document) {
+export function createAgentResultView(document, { autoOpen = true } = {}) {
   const element = document.createElement('details');
   element.className = 'agent-result-view';
   element.hidden = true;
@@ -63,7 +63,7 @@ export function createAgentResultView(document) {
   function show(payload) {
     if (!payload || typeof payload.command !== 'string') return;
     const nextId = payload.id || null;
-    if (nextId && nextId !== currentId && !userCollapsed) element.open = true;
+    if (nextId && nextId !== currentId && autoOpen && !userCollapsed) element.open = true;
     currentId = nextId;
     const result = payload.result && typeof payload.result === 'object' ? payload.result : null;
     element.hidden = false;

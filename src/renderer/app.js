@@ -2062,7 +2062,9 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   const agentSentView = request.type === 'tunnel' ? null : createAgentSentView(document);
   const supportsAgentResults = (request.type === 'ssh' && request.sshClient === 'builtin')
     || powerShellRequest(request);
-  const agentResultView = supportsAgentResults ? createAgentResultView(document) : null;
+  const agentResultView = supportsAgentResults
+    ? createAgentResultView(document, { autoOpen: zone !== 'bottom' })
+    : null;
   if (agentSentView) pane.appendChild(agentSentView.element);
   if (agentResultView) pane.appendChild(agentResultView.element);
   pane.appendChild(termHost);
@@ -2174,8 +2176,16 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       if (record.disposed || record.exited || term.buffer.active.type !== 'normal') return;
       try {
         const safe = String(line).replace(/[^\t\x20-\x7e\u00a0-\uffff]/g, ' ');
-        term.write(`\r\n\x1b[33m${safe}\x1b[0m\r\n`);
+        term.write(`\r\n\x1b[33m${safe}\x1b[0m`);
       } catch { /* terminal gone */ }
+    };
+    const endTermBlock = () => {
+      try { term.write('\r\n'); } catch { /* terminal gone */ }
+    };
+    const outputLines = (text) => {
+      const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+      while (lines.length && lines.at(-1) === '') lines.pop();
+      return lines;
     };
     record.cleanupFns.push(window.harbor.onAgentResult(id, (payload) => {
       if (payload?.clear || document.body.classList.contains('screen-is-locked')) return;
@@ -2183,11 +2193,13 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
         showInTerm(`[dsh] $ ${String(payload.command || '').slice(0, 500)}`);
       } else if (payload.status === 'completed' && payload.result) {
         const r = payload.result;
-        const body = `${r.stdout || ''}${r.stderr ? `\n${r.stderr}` : ''}`;
-        for (const ln of body.split('\n').slice(0, 200)) showInTerm(ln.slice(0, 2000));
+        const lines = [...outputLines(r.stdout), ...outputLines(r.stderr)];
+        for (const ln of lines.slice(0, 200)) showInTerm(ln.slice(0, 2000));
         showInTerm(`[dsh] exit ${r.exitCode === null ? '?' : r.exitCode}${r.signal ? ` (${r.signal})` : ''}${r.truncated ? ' — output truncated' : ''}`);
+        endTermBlock();
       } else if (payload.status) {
         showInTerm(`[dsh] ${payload.status}`);
+        endTermBlock();
       }
     }));
   }

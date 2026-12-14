@@ -470,6 +470,14 @@ test('reviewed result: view renders untrusted output literally and clear removes
   view.clear('proposal_00001');
   assert.equal(view.element.hidden, true);
   assert.equal(view.element.children[0].textContent, '');
+
+  const collapsed = createAgentResultView({ createElement: (tag) => new FakeElement(tag) }, { autoOpen: false });
+  collapsed.show({ id: 'proposal_00003', command: 'pwd', status: 'completed', result: {
+    stdout: 'kept in the collapsed bottom pane', stderr: '', exitCode: 0, signal: null, truncated: false,
+  } });
+  assert.equal(collapsed.element.open, false, 'bottom-pane results do not consume terminal rows by default');
+  assert.equal(collapsed.element.hidden, false);
+  assert.equal(collapsed.element.children[1].children[2].textContent, 'kept in the collapsed bottom pane');
 });
 
 
