@@ -55,7 +55,8 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
 - Focus Mode and per-dock View toggles
 - Disconnect banner with manual Enter/button reconnect per session
 - Drop regular files directly onto built-in SSH terminals for ZMODEM upload;
-  the fixed remote `rz` runs on the existing authenticated connection and
+  the fixed remote `rz` runs on a terminal-like dedicated channel of the
+  existing authenticated connection (with a plain exec-channel fallback) and
   writes to the remote login directory. Start `rz` in the terminal first to
   use its current directory. Explicit SFTP sessions support file and folder
   uploads, including nested and empty folders; existing files are not

@@ -10,6 +10,23 @@ const AUTO_LIFETIME_MS = 24 * 60 * 60 * 1000;
 const MAX_WRITE_QUEUE = 20 * 1024 * 1024;
 const STDERR_CAP = 4096;
 
+// Open the fixed receive command on a terminal-like exec channel first. Some
+// embedded lrzsz/SSH-shell combinations only initialize ZMODEM correctly when
+// stdin is a PTY; servers that reject PTY allocation still get the original
+// plain exec-channel behavior. The command itself remains fixed and carries
+// no renderer-controlled text.
+async function openZmodemRzChannel(transport, signal) {
+  if (!transport || typeof transport.openExec !== 'function') {
+    throw new Error('SSH exec channel is unavailable');
+  }
+  try {
+    return await transport.openExec('rz', signal, { pty: true });
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return transport.openExec('rz', signal);
+  }
+}
+
 function uploadZmodemExec(channel, files, {
   policy = 'skip', signal, onProgress = () => {},
   retryMs = RETRY_MS, lifetimeMs = AUTO_LIFETIME_MS,
@@ -135,4 +152,4 @@ function uploadZmodemExec(channel, files, {
   });
 }
 
-module.exports = { uploadZmodemExec };
+module.exports = { openZmodemRzChannel, uploadZmodemExec };

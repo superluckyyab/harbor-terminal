@@ -308,6 +308,8 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await waitFor('built-in SSH drop uploads through rz', has('status', /^Uploaded 2\/2.*via ZMODEM/));
     await waitFor('fixed rz exec receiver exits', () => fixture.execRuns.at(-1)?.code !== undefined);
     assert.equal(fixture.execRuns.at(-1).cmd, 'rz');
+    assert.equal(fixture.execRuns.at(-1).pty, true,
+      'fixed rz exec asks for a PTY so terminal-dependent lrzsz builds can initialize');
     assert.equal(fixture.execRuns.at(-1).code, 0, fixture.execRuns.at(-1).diagnostic);
     assert.deepEqual(await readFile(path.join(serverDir, 'pane-upload.bin')), payload);
     assert.deepEqual(await readFile(path.join(serverDir, 'pane-empty.txt')), Buffer.alloc(0));

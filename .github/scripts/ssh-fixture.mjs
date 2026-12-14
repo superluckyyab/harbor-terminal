@@ -118,7 +118,8 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
     });
     client.on('ready', () => client.on('session', (accept) => {
       const session = accept();
-      session.on('pty', (a) => a());
+      let sessionPty = false;
+      session.on('pty', (a) => { sessionPty = true; a(); });
       session.on('window-change', (a) => a?.());
       session.on('shell', (a) => {
         const shell = a();
@@ -219,7 +220,7 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
       session.on('exec', (accept, reject, info) => {
         if (info.command !== 'rz') { reject(); return; }
         const channel = accept();
-        const run = { cmd: 'rz', code: undefined, signal: undefined, diagnostic: '' };
+        const run = { cmd: 'rz', pty: sessionPty, code: undefined, signal: undefined, diagnostic: '' };
         execRuns.push(run);
         if (!rzAvailable) {
           run.code = 127;

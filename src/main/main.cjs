@@ -23,7 +23,7 @@ const tf = require('../core/transfer/coordinator.cjs');
 const { createSshZmodem } = require('../core/transfer/zmodem/ssh.cjs');
 const { validZPolicy, MAX_Z_FILES, MAX_Z_SIZE } = require('../core/transfer/zmodem/stream.cjs');
 const { pinDownloadFolder, createZDownload } = require('../core/transfer/zmodem/download.cjs');
-const { uploadZmodemExec } = require('../core/transfer/zmodem/exec.cjs');
+const { openZmodemRzChannel, uploadZmodemExec } = require('../core/transfer/zmodem/exec.cjs');
 const { planSftpDrop, uploadSftpDrop } = require('../core/transfer/sftp/drop.cjs');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -695,7 +695,7 @@ async function runZmodemDropUpload(event, id, entry, paths) {
       `${names}${prepared.files.length > 8 ? ', …' : ''}`)) return { canceled: true };
 
     st.update({ text: 'Starting remote rz...', bytes: 0, total: prepared.totalBytes });
-    const channel = await entry.pty.openExec('rz', st.abort.signal); // fixed command — no renderer input
+    const channel = await openZmodemRzChannel(entry, st.abort.signal); // fixed command — no renderer input
     // Register the cleanup before the cancellation check: an abort racing
     // the open must still destroy the freshly accepted exec channel.
     st.client = { disconnect: () => { try { channel.destroy(); } catch { /* gone */ } } };

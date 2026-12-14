@@ -238,7 +238,7 @@ function createSshTransport(remote, { term, home, localUser, agent, verifyHost, 
         mainClient.subsys('sftp', done);
       }, { signal: sig, dispose: (ch) => ch.destroy() });
     },
-    openExec(command, externalSignal) {
+    openExec(command, externalSignal, options = undefined) {
       if (!mainClient || !stream || stream.destroyed || closed) {
         return Promise.reject(new Error('SSH session not connected'));
       }
@@ -246,7 +246,7 @@ function createSshTransport(remote, { term, home, localUser, agent, verifyHost, 
       if (externalSignal) signals.push(externalSignal);
       const sig = AbortSignal.any(signals);
       return guarded((done) => {
-        mainClient.exec(command, done);
+        mainClient.exec(command, options || {}, done);
       }, { signal: sig, dispose: (ch) => ch.destroy() });
     },
   };

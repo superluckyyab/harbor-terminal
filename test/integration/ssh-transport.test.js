@@ -25,7 +25,7 @@ const HOST_KEY = crypto.generateKeyPairSync('rsa', {
 // One isolated server per test; records auth methods, shell bytes, and
 // window changes for assertions.
 function startServer(t, { password = 'testpass', onShell } = {}) {
-  const seen = { methods: [], windowChange: null, pty: null, echoed: [] };
+  const seen = { methods: [], windowChange: null, pty: null, echoed: [], execs: [] };
   const conns = new Set();
   const server = new Server({ hostKeys: [HOST_KEY] }, (client) => {
     conns.add(client);
@@ -40,7 +40,12 @@ function startServer(t, { password = 'testpass', onShell } = {}) {
     client.on('ready', () => {
       client.on('session', (accept) => {
         const session = accept();
-        session.on('pty', (a, _r, info) => { seen.pty = info; a(); });
+        let sessionPty = null;
+        session.on('pty', (a, _r, info) => {
+          sessionPty = info || true;
+          seen.pty = info;
+          a();
+        });
         session.on('window-change', (a, _r, info) => { seen.windowChange = info; if (a) a(); });
         session.on('shell', (a) => {
           const sh = a();
@@ -49,6 +54,7 @@ function startServer(t, { password = 'testpass', onShell } = {}) {
         });
         session.on('sftp', (a) => a()); // real ssh2 SFTP server subsystem
         session.on('exec', (a, _r, info) => {
+          seen.execs.push({ command: info.command, pty: sessionPty });
           const ch = a();
           ch.stderr.write(`exec:${info.command}\n`);
           ch.exit(0); ch.close();
@@ -152,6 +158,22 @@ test('openExec channel adapts via asChildChannel', async (t) => {
     proc.on('exit', () => resolve(Buffer.concat(parts).toString('utf8')));
   });
   assert.match(stderr, /exec:scp -t -- \/x/);
+});
+
+test('openExec forwards a PTY request for terminal-dependent remote commands', async (t) => {
+  const { port, seen } = await startServer(t);
+  const { deps } = depsFor(t);
+  const tr = createSshTransport({ host: '127.0.0.1', user: 'u', port }, deps);
+  await tr.start();
+  t.after(() => tr.kill());
+  const ch = await tr.openExec('rz', undefined, { pty: true });
+  t.after(() => ch.destroy());
+  for (let i = 0; i < 50 && seen.execs.length === 0; i += 1) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(seen.execs.length, 1);
+  assert.equal(seen.execs[0].command, 'rz');
+  assert.equal(seen.execs[0].pty?.term, 'vt100');
 });
 
 test('host verify rejection fails before any ask', async (t) => {

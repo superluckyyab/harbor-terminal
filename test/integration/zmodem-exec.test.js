@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
-const { uploadZmodemExec } = require('../../src/core/transfer/zmodem/exec.cjs');
+const { openZmodemRzChannel, uploadZmodemExec } = require('../../src/core/transfer/zmodem/exec.cjs');
 
 function fakeChannel() {
   const ch = new EventEmitter();
@@ -31,6 +31,39 @@ function fakeCodecFactory(handlers) {
   };
   return { createCodec, state };
 }
+
+test('openZmodemRzChannel prefers a PTY on the fixed rz exec command', async () => {
+  const ch = fakeChannel();
+  const calls = [];
+  const transport = {
+    async openExec(command, signal, options) {
+      calls.push({ command, signal, options });
+      return ch;
+    },
+  };
+  const ac = new AbortController();
+  const got = await openZmodemRzChannel(transport, ac.signal);
+  assert.equal(got, ch);
+  assert.deepEqual(calls, [{ command: 'rz', signal: ac.signal, options: { pty: true } }]);
+});
+
+test('openZmodemRzChannel falls back to plain exec only after PTY open fails', async () => {
+  const plain = fakeChannel();
+  const calls = [];
+  const transport = {
+    async openExec(command, signal, options) {
+      calls.push({ command, options });
+      if (options?.pty) throw new Error('Unable to request a pseudo-terminal');
+      return plain;
+    },
+  };
+  const got = await openZmodemRzChannel(transport, new AbortController().signal);
+  assert.equal(got, plain);
+  assert.deepEqual(calls, [
+    { command: 'rz', options: { pty: true } },
+    { command: 'rz', options: undefined },
+  ]);
+});
 
 test('uploadZmodemExec wires a dedicated channel into the streaming sender', async () => {
   const ch = fakeChannel();
