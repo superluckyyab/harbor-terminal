@@ -516,6 +516,14 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     const psRow = await sessionFromCli(psId);
     assert.equal(psRow.canExec, true, 'PowerShell takeover accepts direct input');
     assert.equal(psRow.canRun, true, 'PowerShell takeover accepts result execution');
+    assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(`${psPaneSelector} .agent-result-view`)}))`),
+      true, 'PowerShell pane has an Agent result view');
+    await evaluate(`(() => {
+      window.__psResultProbe = [];
+      window.__psResultProbeOff = window.harbor.onAgentResult(${JSON.stringify('__ps_id__')}, (payload) => {
+        window.__psResultProbe.push(JSON.parse(JSON.stringify(payload)));
+      });
+    })()`.replace('__ps_id__', psId));
 
     const inputCmd = `Write-Output ('ps' + '_in_ok')`;
     const sent = await agentCli('exec', psId, '--command', inputCmd);
@@ -531,13 +539,34 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     assert.equal(runResult.result.exitCode, 0);
     assert.match(runResult.result.stdout, /ps_out_ok/);
     assert.match(runResult.result.stderr, /ps_err_ok/);
-    await waitFor('PowerShell run output is visible in its pane', () => evaluate(`(() => {
-      const rows = [...document.querySelectorAll(${JSON.stringify(`${psPaneSelector} .xterm-rows > div`)})]
-        .map(row => row.textContent).join(' ');
-      const view = document.querySelector(${JSON.stringify(`${psPaneSelector} .agent-result-view`)});
-      return rows.includes('ps_out_ok') && rows.includes('ps_err_ok')
-        && Boolean(view && !view.hidden && view.textContent.includes('ps_out_ok'));
-    })()`), 15000);
+    try {
+      await waitFor('PowerShell run output is visible in its pane', () => evaluate(`(() => {
+        const rows = [...document.querySelectorAll(${JSON.stringify(`${psPaneSelector} .xterm-rows > div`)})]
+          .map(row => row.textContent).join(' ');
+        const view = document.querySelector(${JSON.stringify(`${psPaneSelector} .agent-result-view`)});
+        return rows.includes('ps_out_ok') && rows.includes('ps_err_ok')
+          && Boolean(view && !view.hidden && view.textContent.includes('ps_out_ok'));
+      })()`), 15000);
+    } catch (err) {
+      const diag = await evaluate(`JSON.stringify({
+        events: window.__psResultProbe || null,
+        rows: [...document.querySelectorAll(${JSON.stringify(`${psPaneSelector} .xterm-rows > div`)})]
+          .map(row => row.textContent).slice(-30),
+        view: (() => {
+          const v = document.querySelector(${JSON.stringify(`${psPaneSelector} .agent-result-view`)});
+          return v ? { hidden: v.hidden, text: v.textContent, open: v.open } : null;
+        })(),
+        paneActive: document.querySelector(${JSON.stringify(psPaneSelector)})?.className || null,
+        bottomHidden: document.getElementById('bottom-shell-view').hidden,
+      })`).catch((diagErr) => `diagnostic failed: ${diagErr.message}`);
+      throw new Error(`${err.message}; PowerShell result diagnostic ${diag}`);
+    } finally {
+      await evaluate(`(() => {
+        try { window.__psResultProbeOff?.(); } catch { /* noop */ }
+        delete window.__psResultProbeOff;
+        delete window.__psResultProbe;
+      })()`).catch(() => {});
+    }
 
     await trustedClick('#btn-bottom-takeover');
     await waitFor('PowerShell takeover stopped', async () =>
