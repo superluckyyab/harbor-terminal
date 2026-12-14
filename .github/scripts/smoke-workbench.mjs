@@ -539,6 +539,8 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     assert.equal(runResult.result.exitCode, 0);
     assert.match(runResult.result.stdout, /ps_out_ok/);
     assert.match(runResult.result.stderr, /ps_err_ok/);
+    assert.doesNotMatch(runResult.result.stderr, /CLIXML|Preparing modules/,
+      'PowerShell stderr stays readable on a fresh profile');
     try {
       await waitFor('PowerShell run output is visible in its pane', () => evaluate(`(() => {
         const rows = [...document.querySelectorAll(${JSON.stringify(`${psPaneSelector} .xterm-rows > div`)})]

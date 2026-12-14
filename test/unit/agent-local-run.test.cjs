@@ -26,8 +26,8 @@ function fakeChild() {
 test('PowerShell runner uses the fixed Windows path and exact encoded command', () => {
   const command = `Write-Output ('a' + 'b')`;
   const args = powerShellArgs(command);
-  assert.deepEqual(args.slice(0, 4), ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand']);
-  const decoded = Buffer.from(args[4], 'base64').toString('utf16le');
+  assert.deepEqual(args.slice(0, 6), ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand']);
+  const decoded = Buffer.from(args[6], 'base64').toString('utf16le');
   assert.equal(decoded, powerShellScript(command));
   assert.ok(decoded.includes('\r\n' + command + '\r\n'));
   assert.ok(decoded.includes('[Console]::OutputEncoding'));
@@ -53,7 +53,7 @@ test('PowerShell runner spawns without a shell and captures bounded stdout/stder
   });
   assert.equal(calls.length, 1);
   assert.match(calls[0][0].toLowerCase(), /windowspowershell\\v1\.0\\powershell\.exe$/);
-  assert.deepEqual(calls[0][1].slice(0, 4), ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand']);
+  assert.deepEqual(calls[0][1].slice(0, 6), ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand']);
   assert.equal(calls[0][2].windowsHide, true);
   assert.deepEqual(calls[0][2].stdio, ['ignore', 'pipe', 'pipe']);
   child.stdout.emit('data', Buffer.from('out-ok\n', 'utf8'));

@@ -44,7 +44,7 @@ function powerShellScript(command) {
 
 function powerShellArgs(command) {
   const encoded = Buffer.from(powerShellScript(command), 'utf16le').toString('base64');
-  return ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded];
+  return ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', encoded];
 }
 
 function decodeConsole(chunks) {
