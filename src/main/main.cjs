@@ -248,6 +248,7 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     encoding: runtime.encoding,
     canModem, kind: descriptor.kind, modem: null,
     builtinSsh: Boolean(descriptor.builtinSsh), sshStarting: Boolean(descriptor.builtinSsh),
+    sshRecovering: false,
     agentControl: descriptor.builtinSsh ? 'ssh'
       : (descriptor.kind === 'local' && isWindowsPowerShellExecutable(descriptor.executable)
         ? 'powershell'
@@ -327,12 +328,13 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
   // Automatic rz/sz detection: SSH sessions only (built-in ssh2 on both
   // platforms, raw OpenSSH elsewhere). Created while the entry is live and
   // registered; onOffer decides consent gating at detection time.
-  if (entry.canModem && entry.kind === 'ssh') {
+  const installAutoZ = () => {
+    if (!entry.canModem || entry.kind !== 'ssh' || entry.autoZ) return;
     const createEvent = event;
     entry.autoZ = createSshZmodem({
       write: (buf) => {
         const e = sessions.get(id);
-        if (e !== entry || e.modem?.automatic !== true) return false;
+        if (e !== entry || e.sshStarting || e.modem?.automatic !== true) return false;
         try {
           if (typeof e.pty.writeRaw === 'function') return e.pty.writeRaw(buf) !== false;
           e.pty.write(buf);
@@ -344,11 +346,32 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
         else child.resume?.();
       },
       onText: (b) => emitText(b),
-      onOffer: (direction) => offerAutoZ(createEvent, entry, id, direction),
+      onOffer: (direction) => entry.sshStarting
+        ? false : offerAutoZ(createEvent, entry, id, direction),
       onProgress: (ev) => progressAutoZ(entry, ev),
       onDone: (r) => doneAutoZ(entry, r),
     });
-  }
+  };
+  installAutoZ();
+
+  child.onRecovery?.((recovering) => {
+    if (sessions.get(id) !== entry) return;
+    entry.sshStarting = recovering;
+    entry.sshRecovering = recovering;
+    if (recovering) {
+      abortSftpTransfer(entry.webContentsId, id);
+      killScpForSession(id);
+      const st = modemStates.get(entry.webContentsId);
+      if (st?.entry === entry) cancelModem(entry.webContentsId, st, 'SSH reconnecting');
+      entry.autoZ?.dispose();
+      entry.autoZ = null;
+      entry.decoder = entry.encoding ? makeDecoder(entry.encoding) : null;
+      agentIpc.dropSession(id);
+      installAutoZ();
+    }
+    agentIpc.notifyChanged();
+    sendToOwner(IPC.SESSION_RECOVERY, id, recovering);
+  });
 
   child.onExit(({ exitCode, signal }) => {
     if (sessions.get(id) !== entry) return; // stale event; entry already replaced/closed
@@ -387,7 +410,7 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     try {
       await child.start();
       if (!sshAccess()) throw new Error('SSH connection no longer owned');
-      entry.sshStarting = false;
+      entry.sshStarting = child.recovering === true;
     } catch (err) {
       if (sessions.get(id) === entry) destroySession(id);
       throw err;
@@ -395,6 +418,7 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
   }
   return {
     id, label: descriptor.label, kind: descriptor.kind, pid: child.pid,
+    recovering: child.recovering === true,
     canModem, agentControl: entry.agentControl,
   };
 });
@@ -609,7 +633,7 @@ async function runSftpTransfer(event, id, entry, direction, run) {
   const endpoint = sshEndpoint(entry.remote);
   const check = () => {
     if (!isOwnFrame(event) || sessions.get(id) !== entry
-      || sftpTransfers.get(wcId) !== st || st.abort.signal.aborted) {
+      || sftpTransfers.get(wcId) !== st || st.abort.signal.aborted || entry.sshStarting) {
       throw new Error(`${verb} canceled`);
     }
   };
@@ -1015,6 +1039,7 @@ ipcMain.handle(IPC.SFTP_TRANSFER, async (event, sessionId, action, remotePath) =
     throw new Error('Not a live session of this window');
   }
   if (!entry.remote) throw new Error('SCP requires an SSH or SFTP session');
+  if (entry.sshStarting) throw new Error('SSH session is not connected');
   const remote = entry.remote; // normalized at session:create — never renderer input
   const wcId = event.sender.id;
   if (scpStates.has(wcId)) throw new Error('An SCP transfer is already in progress');
@@ -1022,6 +1047,7 @@ ipcMain.handle(IPC.SFTP_TRANSFER, async (event, sessionId, action, remotePath) =
   const state = { sessionId, kill: () => ac.abort() };
   scpStates.set(wcId, state);
   const stillMine = () => isOwnFrame(event)
+    && !ac.signal.aborted && !entry.sshStarting
     && scpStates.get(wcId) === state
     && sessions.get(sessionId) === entry;
   // Built-in SSH reuses the live connection's exec channel for the remote
@@ -1280,6 +1306,7 @@ ipcMain.handle(IPC.MODEM_START, async (event, id, protocol, direction) => {
   // Capability is checked BEFORE any native picker is shown.
   const entry = sessions.get(id);
   if (!entry || entry.webContentsId !== wcId) throw new Error('Session no longer owned');
+  if (entry.builtinSsh && entry.sshStarting) throw new Error('SSH session is not connected');
   if (!entry.canModem) {
     throw new Error(entry.kind === 'telnet'
       ? 'Modem transfer over Telnet is unsupported (NVT byte translation)'
@@ -1297,7 +1324,8 @@ ipcMain.handle(IPC.MODEM_START, async (event, id, protocol, direction) => {
   };
   modemStates.set(wcId, st);
   const stillMine = () => isOwnFrame(event)
-    && modemStates.get(wcId) === st && sessions.get(id) === entry;
+    && modemStates.get(wcId) === st && sessions.get(id) === entry
+    && !(entry.builtinSsh && entry.sshStarting);
 
   let data = null, leaf = null;
   try {
@@ -1462,6 +1490,7 @@ function offerOpen(st) {
     && win.webContents.mainFrame === st.owner
     && st.epoch === lockEpoch
     && sessions.get(st.sessionId) === st.entry
+    && !(st.entry.builtinSsh && st.entry.sshStarting)
     && modemStates.get(st.webContentsId) === st
     && !st.finished);
 }
@@ -1676,10 +1705,13 @@ function publishLockState(state) {
       killScpFor(wcId);
       abortSftpTransfer(wcId);
     }
-    // A pending built-in SSH auth prompt must not outlive the lock —
-    // established shells keep running (the terminal wire is not auth).
+    // Pending or recovering built-in SSH connections must not outlive the lock;
+    // already-established shells otherwise keep running.
     for (const [id2, entry2] of [...sessions.entries()]) {
-      if (entry2.builtinSsh && entry2.sshStarting) destroySession(id2);
+      if (entry2.builtinSsh && entry2.sshStarting) {
+        if (entry2.sshRecovering) entry2.pty.kill();
+        destroySession(id2);
+      }
     }
     if (sshPrompt) { try { sshPrompt.finish(null); } catch { /* gone */ } }
     // The agent bridge never outlives a lock: synchronous cut-off now,

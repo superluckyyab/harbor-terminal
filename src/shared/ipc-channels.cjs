@@ -13,6 +13,7 @@ module.exports = Object.freeze({
   SESSION_AUTO_LOG: 'session:auto-log',
   SESSION_DATA: 'session:data',
   SESSION_EXIT: 'session:exit',
+  SESSION_RECOVERY: 'session:recovery',
   SESSION_LOGSTATE: 'session:logstate',
 
   CLIPBOARD_COPY_SELECTION: 'clipboard:copy-selection',

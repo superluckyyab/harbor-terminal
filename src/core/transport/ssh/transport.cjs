@@ -69,8 +69,10 @@ function createSshTransport(remote, { term, home, localUser, agent, verifyHost, 
   let stream = null;
   let closed = false;
   let exited = false;
+  let sessionReady = false;
   let cols = 80, rows = 24;
   let mainClient = null;
+  let exitCode = null, exitSignal = null;
 
   function closeOnError(err) {
     if (closed) return;
@@ -80,6 +82,7 @@ function createSshTransport(remote, { term, home, localUser, agent, verifyHost, 
     }
     try { stream?.destroy(); } catch { /* gone */ }
     for (const c of clients) { try { c.destroy(); } catch { /* gone */ } }
+    if (sessionReady) emitExit(exitCode, exitSignal);
   }
 
   function sanitize(err) {
@@ -139,7 +142,10 @@ function createSshTransport(remote, { term, home, localUser, agent, verifyHost, 
       controller.abort(new Error('SSH login timed out'));
     }, LOGIN_MS);
     try {
-      return await startInner();
+      const started = await startInner();
+      sessionReady = true;
+      if (closed) emitExit(exitCode, exitSignal);
+      return started;
     } catch (err) {
       closeOnError(err);
       throw err;
@@ -171,7 +177,6 @@ function createSshTransport(remote, { term, home, localUser, agent, verifyHost, 
       if (err) emitter.emit('sshError', sanitize(err));
       closeOnError(err);
     });
-    let exitCode = null, exitSignal = null;
     stream.on('exit', (code, sig) => { exitCode = code; exitSignal = sig; });
     // A shell-only close still tears down the connection — SFTP/exec
     // channels must not leak past the terminal wire.

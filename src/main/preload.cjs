@@ -87,6 +87,7 @@ contextBridge.exposeInMainWorld('harbor', {
   close: (id) => ipcRenderer.invoke(IPC.SESSION_CLOSE, id),
   onData: (id, cb) => subscribe(IPC.SESSION_DATA, id, cb),
   onExit: (id, cb) => subscribe(IPC.SESSION_EXIT, id, cb),
+  onRecovery: (id, cb) => subscribe(IPC.SESSION_RECOVERY, id, cb),
   sessionLog: (id, action) => ipcRenderer.invoke(IPC.SESSION_LOG, id, action),
   autoLog: (action) => ipcRenderer.invoke(IPC.SESSION_AUTO_LOG, action),
   scpTransfer: (id, action, remotePath) => ipcRenderer.invoke(IPC.SFTP_TRANSFER, id, action, remotePath),

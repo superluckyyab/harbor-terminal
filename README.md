@@ -53,7 +53,7 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   Outline. Off by default, terminal screen contents are never shared with
   the CLI; see [docs/agent-cli.md](docs/agent-cli.md)
 - Focus Mode and per-dock View toggles
-- Disconnect banner with manual Enter/button reconnect per session
+- Built-in SSH automatically recovers unexpected network loss in the same tab, preserving scrollback; it opens a fresh remote shell and never replays input or commands. Explicit shell exit remains final, and other exited sessions use manual Enter/button reconnect.
 - Drop regular files directly onto built-in SSH terminals for ZMODEM upload;
   the fixed remote `rz` runs on a terminal-like dedicated channel of the
   existing authenticated connection (with a plain exec-channel fallback) and
@@ -198,7 +198,7 @@ This is **not** a WindTerm clone and does not claim parity. Notable gaps:
   binds (sshd `GatewayPorts` policy may override), and dynamic (`-D`)
   SOCKS on 127.0.0.1; `ssh_config` is bypassed so user-defined
   forwards/proxies do not apply
-- Workspace restore is manual and descriptors-only — no output/history/credential/PTY restoration, no startup auto-reconnect, no synchronized input
+- Workspace restore is manual and descriptors-only — no output/history/credential/PTY restoration or startup auto-reconnect. In-place automatic recovery applies only to an already-open built-in SSH session after an unexpected drop; it does not restore the lost remote shell or replay input.
 - No jump-hosts/ProxyJump UI, agent-forwarding controls, or SSH key
   management — all binds are loopback-local and bypass `ssh_config`
 - No tmux/screen integration, no session restore

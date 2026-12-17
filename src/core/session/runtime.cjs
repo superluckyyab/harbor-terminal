@@ -10,7 +10,7 @@ const { SerialPort } = require('serialport');
 const { makeDecoder } = require('../terminal/codec.cjs');
 const { defaultEnv, defaultCwd } = require('../storage/options.cjs');
 const { createSocketTransport, createSerialTransport } = require('../transport/registry.cjs');
-const { createSshTransport } = require('../transport/ssh/transport.cjs');
+const { createRecoveringSshTransport } = require('../transport/ssh/recovering-transport.cjs');
 
 const MODEM_PTY_KINDS = new Set(['local', 'ssh', 'tmux']);
 
@@ -40,7 +40,7 @@ async function createRuntime({
     // Built-in ssh2 transport: one authenticated connection carrying the
     // shell channel plus any later SFTP/exec channels. Auth prompts and
     // host-key confirmation route through the injected callbacks only.
-    transport = createSshTransport(descriptor.remote, {
+    transport = createRecoveringSshTransport(descriptor.remote, {
       term: descriptor.terminalType,
       home: defaultCwd(),
       localUser: localUserName(),
