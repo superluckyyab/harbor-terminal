@@ -76,11 +76,13 @@ test('list: only primitive safe fields, no request/credential paths', () => {
     [sid(4)]: liveEntry({ kind: 'ssh' }),                // System OpenSSH → false
     [sid(5)]: liveEntry({ kind: 'tunnel' }),
     [sid(6)]: liveEntry({ kind: 'ssh', builtinSsh: true, sshStarting: true }), // pre-login
+    [sid(7)]: liveEntry({ kind: 'serial', agentControl: 'serial',
+      serialEndpoint: 'COM5 @ 115200-8N1', label: null }),
   };
   const { ctl } = harness({ entries });
   ready(ctl, Object.keys(entries));
   const rows = ctl.list();
-  assert.equal(rows.length, 6);
+  assert.equal(rows.length, 7);
   for (const r of rows) {
     assert.deepEqual(Object.keys(r).sort(), ['canExec', 'canInspect', 'canPropose', 'canProposeResult', 'canRun', 'endpoint', 'id', 'kind', 'takeover', 'title']);
   }
@@ -88,6 +90,10 @@ test('list: only primitive safe fields, no request/credential paths', () => {
   assert.equal(byId[sid(1)].canPropose, true);
   assert.equal(byId[sid(2)].canPropose, true);
   assert.equal(byId[sid(2)].endpoint, 'u@[fe80::1]:2222');
+  assert.equal(byId[sid(7)].canPropose, true);
+  assert.equal(byId[sid(7)].endpoint, 'COM5 @ 115200-8N1');
+  assert.equal(byId[sid(7)].canProposeResult, false,
+    'serial has no separate exec channel for a reviewed pwd result');
   for (const k of [sid(3), sid(4), sid(5), sid(6)]) {
     assert.equal(byId[k].canPropose, false, k);
   }

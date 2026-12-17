@@ -1,6 +1,6 @@
 ---
 name: harbor-terminal
-description: Find open Harbor Terminal sessions, inspect user-authorized SSH or PowerShell terminals, execute commands directly on authorized terminals, and propose commands for review on other sessions.
+description: Find open Harbor Terminal sessions, inspect user-authorized SSH, PowerShell, or Serial terminals, execute commands directly on authorized terminals, and propose commands for review on other sessions.
 ---
 
 # Harbor Terminal
@@ -19,7 +19,7 @@ If no registrations are found, ask the user to enable Local CLI in Harbor. If re
 
 ## Authorize and control a terminal
 
-The connection bar above a built-in SSH pane, or the shell tab bar above a Windows PowerShell pane, carries the takeover controls. The user clicks **Start** to let dsh control that exact terminal and **Stop** to pause it; a red dot means takeover is active. While active the session reports `takeover: true` and `canRun: true` in `list`, covering connection/upload status, direct terminal writes, and unattended `run` commands whose output is shown in the pane and returned to you. After matching the exact terminal with `list`, use `inspect` if that session reports `canInspect: true`:
+The connection bar above a built-in SSH or Serial pane, or the shell tab bar above a Windows PowerShell pane, carries the takeover controls. The user clicks **Start** to let dsh control that exact terminal and **Stop** to pause it; a red dot means takeover is active. While active the session reports `takeover: true` and `canRun: true` in `list`, covering connection/upload status, direct terminal writes, and unattended `run` commands whose output is shown in the pane and returned to you. On a Serial pane, `canExec`/`canRun` are additionally false while an X/Y/ZMODEM transfer owns the wire. After matching the exact terminal with `list`, use `inspect` if that session reports `canInspect: true`:
 
 ```text
 node "<skill directory>/harbor-agent.cjs" inspect SESSION_ID
@@ -37,7 +37,7 @@ Only targets reporting `canExec: true` accept direct execution. Use the exact se
 node "<skill directory>/harbor-agent.cjs" exec SESSION_ID --command "pwd"
 ```
 
-`exec` immediately writes the command and Enter to the authorized SSH or PowerShell terminal. It does not create a proposal, open a dialog, or require further approval in Harbor. Multiple `exec` calls on the same live terminal need no additional authorization. Any shell command line is allowed, including pipelines, redirection, substitutions, and compound commands; Harbor does not maintain a command allowlist.
+`exec` immediately writes the command and Enter to the authorized SSH, PowerShell, or Serial terminal. It does not create a proposal, open a dialog, or require further approval in Harbor. Multiple `exec` calls on the same live terminal need no additional authorization. Any shell command line is allowed, including pipelines, redirection, substitutions, and compound commands; Harbor does not maintain a command allowlist.
 
 Pass the intended line as one literal argument, or use `--stdin` with that line as standard input. Do not interpolate the command into a local shell expression. Use one printable line, at most 4 KiB in UTF-8. Do not execute destructive or unauthorized actions. Do not include secrets; Harbor keeps no Agent send log, and the terminal's Outline panel records shell-echoed or marker-recognized lines on a best-effort basis.
 
@@ -73,13 +73,21 @@ node "<skill directory>/harbor-agent.cjs" run SESSION_ID --command "uname -a"
 ```
 
 `run` executes outside the interactive shell — on a separate SSH exec
-channel for built-in SSH, or in a fresh fixed-path `powershell.exe` process for
-Windows PowerShell. It does not type into the interactive shell and does not
+channel for built-in SSH, in a fresh fixed-path `powershell.exe` process for
+Windows PowerShell, or by writing the exact line to the authorized serial port
+and capturing the bounded decoded response for a Serial pane. For SSH and
+PowerShell it does not type into the interactive shell and does not
 read the screen, so the user can keep typing in the same pane. The command and its real output are
 displayed in that pane's scrollback and result view, and the same bounded
 result (stdout, stderr, exit code, truncation flag) is returned to you.
+On Serial there is no separate channel: `run` writes the line directly to the
+live UART after takeover authorization, and captures response text until the
+device goes idle, the byte cap, or the collection window ends; `exitCode` is
+always `null` because a serial stream has no process exit status. The returned
+stdout is the same response text the pane displays — it is not screen scraping.
+An X/Y/ZMODEM transfer aborts any in-flight serial run and blocks new ones.
 Without takeover, `run` behaves like `propose-result`: only `pwd` is
-accepted on a supported terminal and the user must approve it in Harbor first.
+accepted on a supported SSH or PowerShell terminal and the user must approve it in Harbor first.
 
 `propose-result` is the non-waiting form; keep the receipt from its initial
 response private and use `result PROPOSAL_ID --receipt TOKEN` to fetch

@@ -601,6 +601,123 @@ test('takeover: plain local and cmd panes never gain result execution', () => {
   ctl.destroy();
 });
 
+test('takeover: Serial pane accepts direct input and bounded response capture', async () => {
+  const id = 'session_ser0001';
+  const entry = {
+    kind: 'serial', label: 'COM5 @ 115200-8N1', remote: null, encoding: null,
+    modem: null, builtinSsh: false, sshStarting: false, agentControl: 'serial',
+    serialEndpoint: 'COM5 @ 115200-8N1',
+  };
+  const entries = new Map([[id, entry]]);
+  const writes = [];
+  const calls = [];
+  let granted = false;
+  const ctl = createAgentControl({
+    getEntry: (x) => entries.get(x),
+    entries: () => [...entries],
+    canInspect: () => granted,
+    writeLine: (...args) => { writes.push(args); return true; },
+    runResult: async (target, command) => {
+      calls.push([target, command]);
+      return { stdout: 'OK\r\n', stderr: '', exitCode: null, signal: null, truncated: false };
+    },
+  });
+  ctl.syncSessions([{ id, title: 'COM5', ready: true }]);
+  const row = ctl.list()[0];
+  assert.equal(row.endpoint, 'COM5 @ 115200-8N1');
+  assert.equal(row.canPropose, true);
+  assert.equal(row.canProposeResult, false,
+    'serial offers no reviewed out-of-band pwd result');
+  assert.equal(row.takeover, false);
+  assert.equal(ctl.exec(id, 'AT').ok, false);
+
+  granted = true;
+  assert.deepEqual(ctl.inspect(id), { ok: true, sessionId: id, connection: 'connected', upload: null });
+  assert.equal(ctl.list()[0].takeover, true);
+  assert.equal(ctl.list()[0].canExec, true);
+  assert.equal(ctl.list()[0].canRun, true);
+  assert.deepEqual(ctl.exec(id, 'AT+CGMR'), { ok: true, sessionId: id, status: 'sent' });
+  assert.deepEqual(writes.map(([, text]) => text), ['AT+CGMR\r']);
+
+  const started = ctl.proposeResult(id, 'AT+CGMR');
+  assert.equal(started.ok, true);
+  assert.equal(started.status, 'running');
+  await waitTurn();
+  assert.equal(calls.length, 1);
+  assert.strictEqual(calls[0][0], entry);
+  const fetched = ctl.result(started.id, started.receipt);
+  assert.equal(fetched.status, 'completed');
+  assert.deepEqual(fetched.result, {
+    stdout: 'OK\r\n', stderr: '', exitCode: null, signal: null, truncated: false,
+  });
+  ctl.destroy();
+});
+
+test('takeover: serial run is refused while a modem owns the wire', async () => {
+  const id = 'session_ser0002';
+  const entry = {
+    kind: 'serial', label: 'COM6 @ 9600-8N1', remote: null, encoding: null,
+    modem: null, builtinSsh: false, sshStarting: false, agentControl: 'serial',
+    serialEndpoint: 'COM6 @ 9600-8N1',
+  };
+  const entries = new Map([[id, entry]]);
+  let granted = true;
+  let ran = 0;
+  const ctl = createAgentControl({
+    getEntry: (x) => entries.get(x),
+    entries: () => [...entries],
+    canInspect: () => granted,
+    writeLine: () => true,
+    runResult: async () => { ran += 1; return { stdout: '', stderr: '', exitCode: null, signal: null, truncated: false }; },
+  });
+  ctl.syncSessions([{ id, title: 'COM6', ready: true }]);
+  entry.modem = { busy: true };
+  const row = ctl.list()[0];
+  assert.equal(row.canPropose, false);
+  assert.equal(row.canExec, false);
+  assert.equal(row.canRun, false);
+  assert.equal(ctl.exec(id, 'AT').ok, false);
+  const denied = ctl.proposeResult(id, 'AT');
+  assert.equal(denied.ok, false);
+  entry.modem = null;
+  assert.equal(ctl.list()[0].canRun, true);
+  assert.equal(ran, 0);
+  ctl.destroy();
+});
+
+test('takeover: abortRuns cancels an in-flight serial run but keeps the grant', async () => {
+  const id = 'session_ser0003';
+  const entry = {
+    kind: 'serial', label: 'COM7 @ 9600-8N1', remote: null, encoding: null,
+    modem: null, builtinSsh: false, sshStarting: false, agentControl: 'serial',
+    serialEndpoint: 'COM7 @ 9600-8N1',
+  };
+  const entries = new Map([[id, entry]]);
+  let granted = true;
+  let abortedSignal;
+  const ctl = createAgentControl({
+    getEntry: (x) => entries.get(x),
+    entries: () => [...entries],
+    canInspect: () => granted,
+    writeLine: () => true,
+    runResult: (_e, _c, signal) => {
+      abortedSignal = signal;
+      return new Promise(() => {});
+    },
+  });
+  ctl.syncSessions([{ id, title: 'COM7', ready: true }]);
+  const started = ctl.proposeResult(id, 'AT');
+  assert.equal(started.status, 'running');
+  await waitTurn();
+  ctl.abortRuns(id);
+  assert.equal(abortedSignal.aborted, true);
+  const st = ctl.status(started.id);
+  assert.equal(st.status, 'canceled');
+  assert.equal(ctl.result(started.id, started.receipt).ok, false);
+  assert.equal(ctl.list()[0].takeover, true, 'grant survives for post-transfer runs');
+  ctl.destroy();
+});
+
 test('takeover: stop aborts the run and wipes result access; start re-enables', async () => {
   let granted = true;
   let resolveRun;

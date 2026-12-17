@@ -69,7 +69,9 @@ export function createAgentResultView(document, { autoOpen = true } = {}) {
     element.hidden = false;
     summary.textContent = `dsh run · ${String(payload.command).slice(0, 80)} · ${String(payload.status || 'running')}`;
     status.textContent = payload.status === 'completed' && result
-      ? `Exit code: ${result.exitCode ?? 'unknown'}${result.signal ? ` · signal: ${result.signal}` : ''}${result.truncated ? ' · output truncated' : ''}`
+      ? (result.exitCode === null && !result.signal
+        ? `Output captured (no exit code)${result.truncated ? ' · output truncated' : ''}`
+        : `Exit code: ${result.exitCode ?? 'unknown'}${result.signal ? ` · signal: ${result.signal}` : ''}${result.truncated ? ' · output truncated' : ''}`)
       : `Status: ${String(payload.status || 'running')}`;
     stdout.textContent = typeof result?.stdout === 'string' ? result.stdout : '';
     stderr.textContent = typeof result?.stderr === 'string' ? result.stderr : '';

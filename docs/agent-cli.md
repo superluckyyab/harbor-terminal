@@ -1,7 +1,7 @@
 # Use Harbor Terminal with DeepSeek Harness
 
 DeepSeek Harness (dsh) can monitor and directly control an authorized Harbor
-built-in SSH or Windows PowerShell terminal without prompting for each command. Other open terminals can
+built-in SSH, Windows PowerShell, or Serial terminal without prompting for each command. Other open terminals can
 receive per-command proposals that still require review in Harbor.
 
 ## Set up the skill once
@@ -57,7 +57,7 @@ reports them and never deletes registrations.
 ## Authorize and inspect a terminal
 
 With **Local CLI** on, use the exact terminal's takeover controls. A built-in
-SSH pane shows them in its connection bar; a Windows PowerShell pane shows
+SSH or Serial pane shows them in its connection bar; a Windows PowerShell pane shows
 them in its shell tab bar. Choose **Start** to authorize that exact live
 terminal for status inspection, direct terminal input, and takeover `run`.
 PowerShell support applies only to Harbor's fixed-path Windows PowerShell
@@ -83,7 +83,7 @@ new terminal again to restore access.
 
 ## Execute commands without per-command review
 
-A ready, authorized built-in SSH or Windows PowerShell terminal reports `canExec: true` in `list`:
+A ready, authorized built-in SSH, Windows PowerShell, or Serial terminal reports `canExec: true` in `list`:
 
 ```sh
 node "<skill dir>/harbor-agent.cjs" exec SESSION_ID --command "pwd"
@@ -104,6 +104,8 @@ Do not interpolate a command into a local shell expression to invoke the
 CLI. On SSH, direct execution requires an authenticated, ready UTF-8 shell and
 is refused while a binary transfer owns its wire. On PowerShell it writes to
 the live local interactive shell; it does not use the separate output process.
+On Serial it writes the exact line plus Enter to the live port; `exec` and
+`run` are both refused while an X/Y/ZMODEM transfer owns the wire.
 
 The immediate JSON result contains `status`. `sent` confirms only that
 Harbor accepted the terminal write, not that the remote command succeeded.
@@ -143,7 +145,7 @@ or read-only target cannot be used to redirect a proposal to another session.
 
 ## Takeover `run` and reviewed results
 
-The connection bar above a built-in SSH pane, or the shell tab bar above a
+The connection bar above a built-in SSH or Serial pane, or the shell tab bar above a
 Windows PowerShell pane, carries the takeover controls: a status dot plus a
 **Stop**/**Start** button. **Start** grants dsh control of that exact
 terminal (status inspection, direct `exec` writes, and unattended `run`);
@@ -156,18 +158,29 @@ On a takeover-enabled session (`takeover: true`, `canRun: true`):
 node "<skill dir>/harbor-agent.cjs" run SESSION_ID --command "uname -a"
 ```
 
-`run` submits the single-line command. Harbor executes it once outside the
-interactive shell: on a separate SSH exec channel for built-in SSH, or in a
+`run` submits the single-line command. Harbor executes it once: on a
+separate SSH exec channel for built-in SSH, in a
 fresh fixed-path `powershell.exe -EncodedCommand` process for Windows
-PowerShell. The interactive shell keeps accepting the user's own input.
+PowerShell, or by writing the exact line to the live serial port and
+capturing the bounded decoded response for a Serial pane. For SSH and
+PowerShell the interactive shell keeps accepting the user's own input.
 Harbor displays the command and real output in that pane and returns the
 same bounded result (stdout, stderr, exit code, signal, truncation flag)
 once the command finishes or after 40 s of polling.
 
+On Serial the returned `stdout` is the decoded response text collected from
+the port until the device goes idle, the 4 KiB cap, or the collection
+window ends — the same bytes the pane already shows, not screen scraping.
+`exitCode` is always `null` because a UART stream has no process exit
+status; treat `completed` as "the line was written and the bounded capture
+finished". A modem transfer aborts the run (`canceled`) and blocks new ones.
+
 ## Reviewed `pwd` result
 
 Without takeover, `propose-result`/`run` accept only the exact command
-`pwd` on a supported session whose `list` row has `canProposeResult: true`:
+`pwd` on a supported built-in SSH or Windows PowerShell session whose `list` row has `canProposeResult: true`
+(Serial rows report `false` — a serial port has no separate channel for an
+out-of-band reviewed result):
 
 ```sh
 node "<skill dir>/harbor-agent.cjs" propose-result SESSION_ID --command pwd

@@ -361,6 +361,57 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   assert.equal(await evaluate(`${firstTabRows}.includes('sched_no__')`), false,
     'canceled scheduled send typed its command on the pinned tab');
 
+  // ---- Serial New Session layout: device+baud on Session, tree leaves ----
+  // The Serial page must match the reference chrome: device row with a
+  // refresh icon on the Session page, a Serial tree with Protocol and
+  // X/Y/Z Modem leaves, and a modem leaf gated by the framing fields.
+  await evaluate(`(() => {
+    document.getElementById('btn-new-tab').click();
+    document.querySelector('input[name="proto"][value="serial"]').click();
+  })()`);
+  await waitFor('serial session page rendered', () => evaluate(`(() => {
+    const dev = document.querySelector('.field[data-for="device"]');
+    return document.getElementById('modal-overlay').open && dev && !dev.hidden
+      && !document.querySelector('.field[data-for="baud"]').hidden
+      && document.getElementById('device').getClientRects().length > 0
+      && document.getElementById('baud').getClientRects().length > 0;
+  })()`));
+  assert.equal(await evaluate(`(() => {
+    const tree = document.getElementById('ns-serial-tree');
+    const leaves = [...tree.querySelectorAll('.ns-navbtn')].map((b) => b.textContent.trim());
+    return !tree.hidden && leaves.includes('Protocol') && leaves.includes('X/Y/Z Modem');
+  })()`), true, 'Serial tree shows Protocol and X/Y/Z Modem leaves');
+  assert.equal(await evaluate(`(() => {
+    const page = document.querySelector('.ns-page[data-nspage="session"]');
+    const active = document.querySelector('.ns-navbtn.active');
+    return page.classList.contains('active') && active?.dataset.nspage === 'session';
+  })()`), true, 'selecting Serial stays on the Session page');
+  const modemLeaf = `document.querySelector('.ns-navbtn[data-nspage="serialmodem"]')`;
+  await evaluate(`(() => {
+    document.querySelector('.ns-navbtn[data-nspage="serialproto"]').click();
+  })()`);
+  await waitFor('serial protocol page active', () => evaluate(
+    `document.querySelector('.ns-page[data-nspage="serialproto"]').classList.contains('active')`));
+  assert.equal(await evaluate(`!${modemLeaf}.disabled`), true,
+    'X/Y/Z Modem leaf is enabled at 8-N-1 no flow');
+  await evaluate(`(() => { const s = document.getElementById('ser-flow'); s.value = 'software'; s.dispatchEvent(new Event('change')); })()`);
+  assert.equal(await evaluate(`${modemLeaf}.disabled`), true,
+    'XON/XOFF flow control disables the X/Y/Z Modem leaf');
+  assert.match(await evaluate(`document.getElementById('serial-framing').textContent`),
+    /8-N-1/, 'framing summary tracks the current line settings');
+  await evaluate(`(() => { const s = document.getElementById('ser-flow'); s.value = 'none'; s.dispatchEvent(new Event('change')); })()`);
+  assert.equal(await evaluate(`!${modemLeaf}.disabled`), true);
+  await evaluate(`(() => {
+    document.querySelector('.ns-navbtn[data-nspage="serialmodem"]').click();
+  })()`);
+  await waitFor('serial modem page active', () => evaluate(
+    `document.querySelector('.ns-page[data-nspage="serialmodem"]').classList.contains('active')`));
+  assert.equal(await evaluate(`!document.getElementById('serial-modem-note').hidden
+    && document.getElementById('serial-modem-deny').hidden`), true,
+    'eligible line shows the modem availability note');
+  await evaluate(`document.getElementById('btn-modal-cancel').click()`);
+  await waitFor('serial dialog closed', () => evaluate(`!document.getElementById('modal-overlay').open`));
+
   // ---- Agent dock: CLI auto-discovery propose → Show terminal → approve ----
   // The second center tab is still focused; proposals for the first tab
   // must write only there. The marker is built at runtime from split

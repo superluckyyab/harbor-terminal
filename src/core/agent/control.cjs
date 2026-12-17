@@ -71,26 +71,28 @@ function remoteEndpoint(remote) {
   return `${remote.user ? `${remote.user}@` : ''}${host}${suffix}`;
 }
 
-// Sessions with a dedicated result executor. Built-in SSH keeps its
-// historical implicit kind; local PowerShell is marked explicitly by main
-// after resolving the fixed trusted executable — never by renderer state.
+// Sessions with a takeover-capable result executor. Built-in SSH keeps its
+// historical implicit kind; local PowerShell and Serial are marked explicitly
+// by main after resolving the trusted transport — never by renderer state.
 function controlKind(entry) {
   if (entry?.kind === 'ssh' && entry.builtinSsh === true) return 'ssh';
   if (entry?.kind === 'local' && entry.agentControl === 'powershell') return 'powershell';
+  if (entry?.kind === 'serial' && entry.agentControl === 'serial') return 'serial';
   return null;
 }
 
 // Can this exact main session entry accept an agent line right now?
 // `ready` comes from the renderer sync snapshot (live, shell up);
-// `locked` from the caller. Only local/tmux and authenticated built-in
-// SSH in UTF-8 — never OpenSSH pre-login, raw sockets, SFTP, tunnels, or
-// a session whose wire is owned by a modem/auto-Z transfer.
+// `locked` from the caller. Only local/tmux, authorized serial transports, and
+// authenticated built-in SSH in UTF-8 — never OpenSSH pre-login, raw sockets,
+// SFTP, tunnels, or a session whose wire is owned by a modem/auto-Z transfer.
 function entryCanPropose(entry, { ready, locked }) {
   if (!entry || locked || ready !== true) return false;
   if (entry.modem) return false;
   if (entry.encoding && entry.encoding !== 'utf8') return false;
   if (entry.kind === 'local' || entry.kind === 'tmux') return true;
   if (entry.kind === 'ssh' && entry.builtinSsh === true && !entry.sshStarting) return true;
+  if (entry.kind === 'serial' && entry.agentControl === 'serial') return true;
   return false;
 }
 
@@ -192,23 +194,29 @@ function createAgentControl({
       || sanitizeTitle(entry.label)
       || remoteEndpoint(entry.remote)
       || id;
+    const kind = controlKind(entry);
+    const endpoint = entry.remote
+      ? remoteEndpoint(entry.remote)
+      : (entry.kind === 'serial'
+        ? (sanitizeTitle(entry.serialEndpoint) || sanitizeTitle(entry.label) || '')
+        : '');
     const canPropose = entryCanPropose(entry, { ready, locked: locked() });
-    const canProposeResult = canPropose && controlKind(entry) !== null
+    const canProposeResult = canPropose && (kind === 'ssh' || kind === 'powershell')
       && typeof runResult === 'function';
     const granted = inspectable(entry);
     return {
       id,
       title,
       kind: typeof entry.kind === 'string' ? entry.kind : '',
-      endpoint: entry.remote ? remoteEndpoint(entry.remote) : '',
+      endpoint,
       ready,
       canPropose,
       canProposeResult,
       canInspect: granted,
       canExec: granted && canPropose,
       takeover: granted,
-      canRun: granted && controlKind(entry) !== null
-        && typeof runResult === 'function',
+      canRun: granted && kind !== null && typeof runResult === 'function'
+        && (kind !== 'serial' || canPropose),
     };
   };
 
@@ -297,8 +305,10 @@ function createAgentControl({
     }).then((result) => {
       let safe = null;
       try { safe = boundedResult(result); } catch { /* malformed runner output */ }
+      const isSerial = controlKind(run.entry) === 'serial';
       publishResult(run, safe
-        && (Number.isSafeInteger(safe.exitCode) || safe.signal) ? 'completed' : 'outcome-unknown', safe);
+        && (isSerial || Number.isSafeInteger(safe.exitCode) || safe.signal)
+        ? 'completed' : 'outcome-unknown', safe);
     }, () => publishResult(run, 'outcome-unknown')).finally(() => {
       if (active.get(run.id) === run) active.delete(run.id);
     });
@@ -425,7 +435,12 @@ function createAgentControl({
         const p = livePending(queued.id);
         if (!p) return { ok: false, error: 'proposal expired' };
         const started = startResult(p);
-        if (!started.ok) return started;
+        if (!started.ok) {
+          clearTimeout(p.timer);
+          pending.delete(p.id);
+          onChanged();
+          return started;
+        }
         return { ok: true, id: queued.id, sessionId, status: started.status, receipt };
       }
       // No takeover: only the fixed read-only pwd diagnostic, and only
@@ -577,6 +592,21 @@ function createAgentControl({
           publishResultClear(record);
           clearResultMaterial(record);
         }
+      }
+    },
+
+    // Abort in-flight result runs on a live session (e.g. when a binary modem
+    // transfer takes over a serial wire) without revoking the user's takeover
+    // grant for after the transfer finishes.
+    abortRuns(sessionId) {
+      for (const run of [...running.values()]) {
+        if (run.session.id !== sessionId) continue;
+        running.delete(run.id);
+        clearTimeout(run.runTimer);
+        run.controller.abort();
+        run.receipt = null;
+        publishResultClear({ resultOnly: true, id: run.id, sessionId, entry: run.entry });
+        rememberFinished({ id: run.id, sessionId, status: 'canceled' });
       }
     },
 

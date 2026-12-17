@@ -299,6 +299,12 @@
         <button type="button" class="ns-navbtn active" data-nspage="session">Session</button>
         <button type="button" class="ns-navbtn" data-nspage="connection">Connection</button>
         <button type="button" class="ns-navbtn" data-nspage="proxy">Proxy</button>
+        <details class="ns-tree" id="ns-serial-tree" hidden open>
+          <summary>Serial</summary>
+          <button type="button" class="ns-navbtn ns-treeleaf" data-nspage="serialproto">Protocol</button>
+          <button type="button" class="ns-navbtn ns-treeleaf" data-nspage="serialmodem" disabled
+            title="X/Y/ZMODEM transfers need 8 data bits and no XON/XOFF flow control">X/Y/Z Modem</button>
+        </details>
         <button type="button" class="ns-navbtn" data-nspage="profiles">Profiles</button>
         <div class="ns-more" role="radiogroup" aria-label="More protocols">
           <span class="ns-more-label">More</span>
@@ -308,19 +314,28 @@
       </nav>
       <div class="ns-pages">
         <div class="ns-page active" data-nspage="session">
+          <label class="field" data-for="device" hidden><span>Serial:</span>
+            <span class="device-row"><select id="device" name="device"></select>
+            <button type="button" id="btn-refresh-devices" class="pt-btn icon-btn" aria-label="Refresh serial device list" title="Refresh serial device list">
+              <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 0 1-9.6 3.7M2.5 8a5.5 5.5 0 0 1 9.6-3.7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M12.6 1.6v3h-3M3.4 14.4v-3h3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button></span></label>
           <label class="field" data-for="host"><span>Host:</span>
             <input id="host" name="host" type="text" placeholder="hostname, IPv4 or IPv6" spellcheck="false"></label>
           <label class="field field-port" data-for="port"><span>Port:</span>
             <input id="port" name="port" type="text" inputmode="numeric" placeholder="22"></label>
           <label class="field" data-for="onekey" hidden title="Optional — applies to the next connection only"><span>OneKey:</span>
             <span class="device-row"><select id="f-onekey" name="fOnekey" title="A saved SSH OneKey username and identity file take precedence over the fields above."><option value="">(none)</option></select>
-            <button type="button" id="btn-onekey-manager" class="pt-btn" title="OneKey Manager" aria-label="Open OneKey Manager">…</button></span></label>
+            <button type="button" id="btn-onekey-manager" class="pt-btn icon-btn" title="OneKey Manager" aria-label="Open OneKey Manager">
+              <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><circle cx="8" cy="8" r="1.6" fill="currentColor"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+            </button></span></label>
           <label class="field" title="Optional tab title"><span>Label:</span>
             <input id="f-label" name="fLabel" type="text" maxlength="64" spellcheck="false"></label>
           <label class="field" title="Optional group for saved profiles"><span>Group:</span>
             <input id="f-group" name="fGroup" type="text" maxlength="64" spellcheck="false"></label>
           <label class="field" data-for="shell"><span>Shell:</span>
             <select id="f-shell" name="fShell" title="Local shell from a fixed list of built-in paths — no arbitrary binaries. 'Auto' uses the platform default."></select></label>
+          <label class="field" data-for="baud" hidden><span>Baud:</span>
+            <select id="baud" name="baud"></select></label>
           <label class="field" data-for="term"><span>Term:</span>
             <select id="f-term" name="fTerm" title="Remote terminal type — PTY TERM for local/SSH/SFTP/tmux, TTYPE negotiation for Telnet. Advertises a TERM name only; raw TCP/serial have none."></select></label>
           <label class="field" data-for="system"><span>System:</span>
@@ -355,23 +370,21 @@
                 <option value="create-or-attach">Create or attach</option>
               </select></label>
           </div>
-          <div class="field-row">
-            <label class="field" data-for="device" hidden><span>Device</span>
-              <span class="device-row"><select id="device" name="device"></select>
-              <button type="button" id="btn-refresh-devices" class="pt-btn" aria-label="Refresh serial device list">R</button></span></label>
-            <label class="field" data-for="baud" hidden><span>Baud</span>
-              <select id="baud" name="baud"></select></label>
-          </div>
-          <div class="field-row" data-for="serialopts" id="serial-opts" hidden>
-            <label class="field"><span>Data bits</span>
-              <select id="ser-db"><option>8</option><option>7</option><option>6</option><option>5</option></select></label>
-            <label class="field"><span>Stop bits</span>
-              <select id="ser-sb"><option>1</option><option>2</option></select></label>
-            <label class="field"><span>Parity</span>
-              <select id="ser-par"><option value="none">None</option><option value="even">Even</option><option value="odd">Odd</option></select></label>
-            <label class="field"><span>Flow</span>
-              <select id="ser-flow"><option value="none">None</option><option value="hardware">RTS/CTS</option><option value="software">XON/XOFF</option></select></label>
-          </div>
+        </div>
+        <div class="ns-page" data-nspage="serialproto" id="serial-opts" data-for="serialopts" hidden>
+          <label class="field"><span>Data bits:</span>
+            <select id="ser-db"><option>8</option><option>7</option><option>6</option><option>5</option></select></label>
+          <label class="field"><span>Stop bits:</span>
+            <select id="ser-sb"><option>1</option><option>2</option></select></label>
+          <label class="field"><span>Parity:</span>
+            <select id="ser-par"><option value="none">None</option><option value="even">Even</option><option value="odd">Odd</option></select></label>
+          <label class="field"><span>Flow control:</span>
+            <select id="ser-flow"><option value="none">None</option><option value="hardware">RTS/CTS</option><option value="software">XON/XOFF</option></select></label>
+          <p class="quiet ns-note" id="serial-framing">Current framing: 8-N-1</p>
+        </div>
+        <div class="ns-page" data-nspage="serialmodem">
+          <p class="quiet ns-note" id="serial-modem-note">X/Y/ZMODEM is available on this line: drag a file onto the open Serial terminal to send it, or use the Modem toolbar.</p>
+          <p class="quiet ns-note" id="serial-modem-deny" hidden>X/Y/ZMODEM transfers need 8 data bits and no XON/XOFF flow control. Adjust Protocol settings to enable binary transfers.</p>
         </div>
         <div class="ns-page" data-nspage="proxy">
           <div class="field-row" data-for="jump" id="jump-row" hidden>

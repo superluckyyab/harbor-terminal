@@ -12,6 +12,7 @@ const { startAgentBridge, defaultAgentDiscoveryDir } = require('../../core/agent
 const { createAgentControl } = require('../../core/agent/control.cjs');
 const { captureExecResult } = require('../../core/agent/result.cjs');
 const { runPowerShellResult } = require('../../core/agent/local-run.cjs');
+const { runSerialResult } = require('../../core/agent/serial-run.cjs');
 
 function registerAgentIpc({
   isOwnFrame, sessions, getMainWindow, getScreenLock, sftpTransfers, entryTextWrite,
@@ -53,6 +54,16 @@ function agentCtl() {
       runResult: async (entry, command, signal) => {
         if (entry.agentControl === 'powershell') {
           return runPowerShellResult(command, signal);
+        }
+        if (entry.agentControl === 'serial') {
+          return runSerialResult(entry, command, signal, {
+            writeLine: (target, text) => entryTextWrite(target, text),
+            subscribe: (target, listener) => {
+              if (!target.serialTaps) return () => {};
+              target.serialTaps.add(listener);
+              return () => target.serialTaps?.delete(listener);
+            },
+          });
         }
         const channel = await entry.pty.openExec(command, signal);
         return captureExecResult(channel, signal);
@@ -297,6 +308,7 @@ ipcMain.handle(IPC.AGENT_TAKEOVER, (event, id, enable) => {
   }
   const entry = sessions.get(id);
   const controllable = entry && (entry.agentControl === 'powershell'
+    || entry.agentControl === 'serial'
     || (entry.kind === 'ssh' && entry.builtinSsh === true));
   if (!entry || entry.webContentsId !== event.sender.id || !controllable) {
     return { ok: false, error: 'no such controllable terminal session' };
@@ -318,6 +330,7 @@ ipcMain.handle(IPC.AGENT_TAKEOVER, (event, id, enable) => {
     disable: agentDisable,
     disableSync: agentDisableSync,
     dropSession: (id) => _agentCtl?.dropSession(id),
+    abortRuns: (id) => _agentCtl?.abortRuns(id),
     clearPending: () => _agentCtl?.clearPending(),
   };
 }

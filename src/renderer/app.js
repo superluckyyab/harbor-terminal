@@ -683,6 +683,21 @@ function rebuildEncodingOptions(proto) {
     ? prev : terminalSettings.DEFAULT_ENCODING;
 }
 
+function serialModemEligible() {
+  return $('ser-db').value === '8' && $('ser-flow').value !== 'software';
+}
+
+function refreshSerialChrome() {
+  const par = { none: 'N', even: 'E', odd: 'O' }[$('ser-par').value] || 'N';
+  $('serial-framing').textContent =
+    `Current framing: ${$('ser-db').value}-${par}-${$('ser-sb').value}`;
+  const ok = serialModemEligible();
+  const leaf = document.querySelector('.ns-navbtn[data-nspage="serialmodem"]');
+  if (leaf) leaf.disabled = !ok;
+  $('serial-modem-note').hidden = !ok;
+  $('serial-modem-deny').hidden = ok;
+}
+
 function applyProtocolVisibility() {
   const proto = protocolEl.value;
   const isSerial = proto === 'serial';
@@ -713,6 +728,11 @@ function applyProtocolVisibility() {
   $('jump-row2').hidden = proto !== 'ssh';
   $('tmux-row').hidden = !isTmux;
   $('serial-opts').hidden = !isSerial;
+  $('ns-serial-tree').hidden = !isSerial;
+  if (isSerial) refreshSerialChrome();
+  else if (document.querySelector('.ns-page.active[data-nspage^="serial"]')) {
+    switchNsPage('session');
+  }
   refreshOneKeySelect();
 }
 
@@ -746,8 +766,18 @@ function populateShellOptions() {
 }
 populateShellOptions();
 applyProtocolVisibility();
-  // Serial and tmux controls live on the Connection page — surface them.
-  if (modalOverlay.open && (val === 'serial' || val === 'tmux')) switchNsPage('connection');
+  // tmux controls live on the Connection page — surface them. Serial stays
+  // on Session (device + baud live there now) and refreshes its device list.
+  if (modalOverlay.open && val === 'tmux') switchNsPage('connection');
+  if (modalOverlay.open && val === 'serial') {
+    switchNsPage('session');
+    void refreshDevices();
+    try { deviceEl.focus(); } catch { /* not ready */ }
+  }
+}
+
+for (const el3 of [$('ser-db'), $('ser-sb'), $('ser-par'), $('ser-flow')]) {
+  el3.addEventListener('change', refreshSerialChrome);
 }
 
 for (const r of document.querySelectorAll('#connect-form input[name="proto"]')) {
@@ -865,7 +895,9 @@ function rebuildTunnelList() {
 let modalOpener = null;
 function focusModalDefault() {
   const hostField = document.querySelector('.field[data-for="host"]');
-  if (hostField && !hostField.hidden) hostInput.focus();
+  const deviceField = document.querySelector('.field[data-for="device"]');
+  if (deviceField && !deviceField.hidden) deviceEl.focus();
+  else if (hostField && !hostField.hidden) hostInput.focus();
   else modalOverlay.querySelector('input[name="proto"]:checked')?.focus();
 }
 function openModal(opener, profileSelection = null) {
@@ -1725,9 +1757,16 @@ function powerShellRequest(request) {
     && (!request.shell || request.shell === 'auto' || request.shell === 'powershell');
 }
 
+function requestAgentControl(request) {
+  if (request?.type === 'ssh' && request?.sshClient === 'builtin') return 'ssh';
+  if (powerShellRequest(request)) return 'powershell';
+  if (request?.type === 'serial') return 'serial';
+  return null;
+}
+
 function updateBottomTakeover() {
   const t = bottomActiveId !== null ? bottomTabs.get(bottomActiveId) : null;
-  const canTake = Boolean(t && !t.disposed && !t.exited && powerShellRequest(t.request));
+  const canTake = Boolean(t && !t.disposed && !t.exited && t.agentControl === 'powershell');
   bottomTakeover.hidden = !canTake;
   bottomTakeoverBtn.hidden = !canTake;
   if (!canTake) return;
@@ -1754,13 +1793,10 @@ function updateCtxRow() {
   ctxChip.className = `ctx-chip proto-${t.kind}`;
   ctxTarget.textContent = ctxLabel(t.request, t.nameSpan.textContent);
   reconnectBtn.disabled = !t.exited;
-  // dsh takeover controls live on this same row for built-in SSH sessions
-  // and Windows PowerShell panes. Main still re-verifies the exact resolved
-  // executable before accepting the grant, so an auto/cmd fallback cannot
-  // become controllable merely because this button was rendered.
-  const powerShellPane = powerShellRequest(t.request);
-  const canTake = ((t.request?.type === 'ssh' && t.request?.sshClient === 'builtin')
-    || powerShellPane) && !t.exited;
+  // dsh takeover controls live on this same row for built-in SSH, Windows
+  // PowerShell, and Serial panes. Main still re-verifies the exact resolved
+  // transport/executable before accepting the grant.
+  const canTake = Boolean(t.agentControl && !t.exited);
   ctxTakeover.hidden = !canTake;
   takeoverBtn.hidden = !canTake;
   if (canTake) {
@@ -2060,8 +2096,8 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   trigBanner.hidden = true;
   pane.appendChild(trigBanner);
   const agentSentView = request.type === 'tunnel' ? null : createAgentSentView(document);
-  const supportsAgentResults = (request.type === 'ssh' && request.sshClient === 'builtin')
-    || powerShellRequest(request);
+  const initialAgentControl = requestAgentControl(request);
+  const supportsAgentResults = initialAgentControl !== null;
   const agentResultView = supportsAgentResults
     ? createAgentResultView(document, { autoOpen: zone !== 'bottom' })
     : null;
@@ -2111,6 +2147,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     disposed: false, exited: false, sessionReady: false,
     cleanupFns: [], bookmarks: [], typedEntries: [], resizeObserver: null,
     shellOutline: null, typedOutline: null, agentSentView, agentResultView,
+    agentControl: initialAgentControl,
     takeoverActive: false,
   };
   if (['local', 'ssh', 'tmux'].includes(record.kind)) {
@@ -2168,10 +2205,12 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       }));
     } catch { /* preload without reviewed result events */ }
   }
-  if (agentResultView) {
+  if (agentResultView && record.kind !== 'serial') {
     // Echo takeover runs into the terminal scrollback so the user sees the
     // command and its real output in the owning pane — sanitized
     // to printable text, never fed to the shell, never parsed as escapes.
+    // Serial runs write directly to the live UART, whose response already
+    // streams into the terminal via onData (avoiding duplicated lines).
     const showInTerm = (line) => {
       if (record.disposed || record.exited || term.buffer.active.type !== 'normal') return;
       try {
@@ -2527,6 +2566,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     if (!record.exited) {
       record.sessionReady = true;
       record.modemCapable = result.canModem === true;
+      record.agentControl = result.agentControl || null;
       refreshDropTargets();
       if (record.accountFlush) record.accountFlush();
       record.spawnLabel = result.label || null;

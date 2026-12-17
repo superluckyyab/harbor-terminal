@@ -38,6 +38,8 @@ export const THEMES = {
       'sub-bg': '#1b1b1b', 'sub-tab': '#2d2d2d', 'sub-border': '#454545',
       'ns-bg': '#1f1f1f', 'ns-tab': '#343434', 'ns-active': '#292929',
       'ns-border': '#444444', 'ns-focus': '#007ac5',
+      'ns-dlg-bg': '#1d1d1d', 'ns-head': '#2b2b2b', 'ns-navbg': '#232323',
+      'ns-input': '#242424', 'ns-hover': '#2e2e2e',
     },
     term: {
       background: '#1c1c1c', foreground: '#c7c7c7',
@@ -68,6 +70,8 @@ export const THEMES = {
       'sub-bg': '#f4f4f4', 'sub-tab': '#dedede', 'sub-border': '#b5b5b5',
       'ns-bg': '#f9f9f9', 'ns-tab': '#e2e2e2', 'ns-active': '#ececec',
       'ns-border': '#c8c8c8', 'ns-focus': '#0060b8',
+      'ns-dlg-bg': '#fbfbfb', 'ns-head': '#e6e6e6', 'ns-navbg': '#f0f0f0',
+      'ns-input': '#ffffff', 'ns-hover': '#e8e8e8',
     },
     term: {
       background: '#fafafa', foreground: '#2b2b2b',
@@ -102,6 +106,8 @@ export const THEMES = {
       'sub-bg': '#000000', 'sub-tab': '#161616', 'sub-border': '#8a8a8a',
       'ns-bg': '#050505', 'ns-tab': '#202020', 'ns-active': '#141414',
       'ns-border': '#9a9a9a', 'ns-focus': '#ffd700',
+      'ns-dlg-bg': '#000000', 'ns-head': '#141414', 'ns-navbg': '#0a0a0a',
+      'ns-input': '#0d0d0d', 'ns-hover': '#1e1e1e',
     },
     term: {
       background: '#000000', foreground: '#ffffff',

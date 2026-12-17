@@ -45,11 +45,13 @@ const USAGE = `Usage:
   node harbor-agent.cjs [--connection FILE] result PROPOSAL_ID --receipt TOKEN
   node harbor-agent.cjs [--connection FILE] status PROPOSAL_ID
   node harbor-agent.cjs [--connection FILE] inspect SESSION_ID
-Prints JSON to stdout. exec immediately sends a command to a built-in SSH or Windows PowerShell
-terminal authorized for Local CLI control. propose queues a command
-for review in Harbor. run starts a command on a takeover-enabled pane (the
+Prints JSON to stdout. exec immediately sends a command to a built-in SSH, Windows
+PowerShell, or Serial terminal authorized for Local CLI control. propose queues a
+command for review in Harbor. run starts a command on a takeover-enabled pane (the
 user pressed Start in Harbor) and waits for its bounded result; without
-takeover it queues for user approval like propose-result. result retrieves
+takeover it queues for user approval like propose-result. On Serial, run
+writes the exact line to the authorized port and returns bounded captured
+response text — a UART stream has no exit code. result retrieves
 a bounded result with the receipt returned only by the initial response.
 inspect reads connection/upload status for authorized sessions.
 Without --connection, exactly one running bridge is auto-discovered

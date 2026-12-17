@@ -22,7 +22,8 @@ function recordEligible(t, hooks) {
 
 function resultRecordEligible(t, hooks) {
   return t && !t.disposed && !t.exited && t.sessionReady
-    && t.kind === 'ssh' && t.request?.sshClient === 'builtin'
+    && ((t.kind === 'ssh' && t.request?.sshClient === 'builtin')
+      || t.agentControl === 'powershell')
     && !hooks.anyDialogOpen() && !hooks.isLocked();
 }
 
@@ -83,7 +84,9 @@ export function initAgentDock({ $, api, hooks }) {
       if (p.resultOnly) {
         const disclosure = document.createElement('div');
         disclosure.className = 'agent-result-disclosure';
-        disclosure.textContent = 'This runs only the fixed read-only pwd diagnostic in a separate SSH channel after approval. It will not be typed into the terminal; pwd reports that shell’s working directory (often the login home), not the interactive pane’s cd state. Its bounded output is shown in the pinned pane and returned to the CLI.';
+        disclosure.textContent = p.session.kind === 'local'
+          ? 'This runs only the fixed read-only pwd diagnostic in a separate Windows PowerShell process after approval. It will not be typed into the terminal; pwd reports that process’s working directory, not the interactive pane’s cd state. Its bounded output is shown in the pinned pane and returned to the CLI.'
+          : 'This runs only the fixed read-only pwd diagnostic in a separate SSH channel after approval. It will not be typed into the terminal; pwd reports that shell’s working directory (often the login home), not the interactive pane’s cd state. Its bounded output is shown in the pinned pane and returned to the CLI.';
         row.append(meta, pre, disclosure);
       } else {
         row.append(meta, pre);
@@ -166,7 +169,9 @@ export function initAgentDock({ $, api, hooks }) {
       selectedId = pick.dataset.sid;
       const selectedProposal = state?.proposals.find((p) => p.id === pick.dataset.id);
       hooks.setStatus(selectedProposal?.resultOnly
-        ? 'The fixed pwd check runs in a separate SSH shell; it does not use the interactive prompt.'
+        ? (selectedProposal.session?.kind === 'local'
+          ? 'The fixed pwd check runs in a separate PowerShell process; it does not use the interactive prompt.'
+          : 'The fixed pwd check runs in a separate SSH shell; it does not use the interactive prompt.')
         : 'Check the pinned terminal is at an idle shell prompt before approving.');
       say('');
       render();
@@ -191,7 +196,7 @@ export function initAgentDock({ $, api, hooks }) {
         // Transient unavailability is a message, not a stale-disabled
         // button; send proposals can be retried once the target is idle.
         say(p.resultOnly
-          ? 'The pinned SSH session is unavailable or Harbor is locked.'
+          ? 'The pinned session is unavailable or Harbor is locked.'
           : 'Target is busy or unavailable — check it is at an idle prompt and retry.', true);
         render();
         return;

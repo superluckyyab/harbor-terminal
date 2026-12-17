@@ -105,6 +105,7 @@ function destroySession(id) {
   const entry = sessions.get(id);
   if (!entry) return;
   sessions.delete(id);
+  entry.serialTaps?.clear();
   agentIpc.dropSession(id);
   abortSftpTransfer(entry.webContentsId, id);
   stopLog(id, entry);
@@ -241,13 +242,16 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
   const { transport: child, canModem } = runtime;
   entry = { pty: child, webContentsId: senderId, remote: descriptor.remote || null, log: null,
     label: descriptor.label || null,
+    serialEndpoint: descriptor.kind === 'serial' ? descriptor.label : null,
+    serialTaps: descriptor.kind === 'serial' ? new Set() : null,
     decoder: runtime.decoder,
     encoding: runtime.encoding,
     canModem, kind: descriptor.kind, modem: null,
     builtinSsh: Boolean(descriptor.builtinSsh), sshStarting: Boolean(descriptor.builtinSsh),
     agentControl: descriptor.builtinSsh ? 'ssh'
       : (descriptor.kind === 'local' && isWindowsPowerShellExecutable(descriptor.executable)
-        ? 'powershell' : null) };
+        ? 'powershell'
+        : (descriptor.kind === 'serial' ? 'serial' : null)) };
   sessions.set(id, entry);
 
   const sendToOwner = (channel, ...args) => {
@@ -294,6 +298,11 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     const text = entry.decoder ? entry.decoder.write(data) : data;
     if (!text) return;
     sendToOwner(IPC.SESSION_DATA, id, text);
+    if (entry.serialTaps && entry.serialTaps.size > 0) {
+      for (const tap of [...entry.serialTaps]) {
+        try { tap(text); } catch { /* tap failure must not disrupt terminal output */ }
+      }
+    }
     // Output-only logging: capture what the child emits after logging was
     // enabled; typed input is never recorded here. Stop (never stall) on
     // cap/backpressure/error.
@@ -366,6 +375,7 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     abortSftpTransfer(entry.webContentsId, id);
     sendToOwner(IPC.SESSION_EXIT, id, exitCode, signal ?? null);
     sessions.delete(id);
+    entry.serialTaps?.clear();
     agentIpc.dropSession(id); // pending proposals die with their target
     stopLog(id, entry);
     killScpForSession(id);
@@ -383,7 +393,10 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
       throw err;
     }
   }
-  return { id, label: descriptor.label, kind: descriptor.kind, pid: child.pid, canModem };
+  return {
+    id, label: descriptor.label, kind: descriptor.kind, pid: child.pid,
+    canModem, agentControl: entry.agentControl,
+  };
 });
 
 // Shared final encode + pty.write for plain-text session input. Kept as
@@ -1380,6 +1393,7 @@ ipcMain.handle(IPC.MODEM_START, async (event, id, protocol, direction) => {
   st.phase = 'wire';
   entry.autoZ?.flush(); // release any held scanner bytes as normal text
   entry.modem = st;
+  agentIpc.abortRuns(id);
   resetModemDecoder(entry, (tail) => {
     modemSendToOwner(st, IPC.SESSION_DATA, id, tail);
     if (entry.log) entry.log.write(tail); // normal text tail only — never binary

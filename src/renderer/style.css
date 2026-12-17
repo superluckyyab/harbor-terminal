@@ -742,6 +742,88 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 }
 .connect-dlg .modal-actions .btn, .okm-footer .btn, .accdlg .modal-actions .btn { width: 80px; height: 24px; padding: 0; }
 
+/* Reference-style New Session: darker flat chrome, tighter tab strip,
+   tree-structured left nav, and calmer field rows. All changes are scoped
+   to .connect-dlg so other dialogs keep their chrome. */
+.connect-dlg { background: var(--ns-dlg-bg, var(--ns-bg)); }
+.connect-dlg .modal-head { background: var(--ns-head, var(--ns-tab)); }
+.proto-tabs { background: var(--ns-head, var(--ns-tab)); }
+.proto-opt { border-color: var(--ns-border); }
+.proto-opt:hover { color: var(--text); }
+.proto-opt:has(input:checked) {
+  background: var(--ns-dlg-bg, var(--ns-bg)); color: var(--text);
+  border-bottom-color: var(--ns-dlg-bg, var(--ns-bg));
+  box-shadow: inset 0 1px 0 var(--ns-focus);
+}
+.ns-body { margin: 6px 6px 0; gap: 6px; }
+.ns-nav {
+  flex: 0 0 208px; padding: 4px 0; border: none;
+  background: var(--ns-navbg, var(--ns-bg));
+}
+.ns-navbtn { padding: 4px 12px; color: var(--text); }
+.ns-navbtn:hover:not(:disabled):not(.active) { background: var(--ns-hover, var(--ns-tab)); }
+.ns-navbtn.active { background: var(--ns-active); }
+.ns-navbtn:disabled { color: var(--muted); opacity: .55; }
+.ns-tree { border: none; }
+.ns-tree > summary {
+  list-style: none; padding: 4px 10px 4px 8px; color: var(--text);
+  font: inherit; cursor: default; user-select: none;
+}
+.ns-tree > summary::-webkit-details-marker { display: none; }
+.ns-tree > summary::before {
+  content: ''; display: inline-block; width: 0; height: 0; margin: 0 5px 0 2px;
+  border: 4px solid transparent; border-left-color: var(--muted);
+  transition: transform .08s;
+}
+.ns-tree[open] > summary::before {
+  transform: rotate(90deg); transform-origin: 40% 50%;
+}
+.ns-treeleaf { padding-left: 26px; font-size: var(--ui-font-size); }
+.ns-treeleaf.active { background: var(--ns-active); }
+.ns-pages { padding: 6px 0 0; }
+.ns-page { gap: 7px; }
+.ns-page .field { grid-template-columns: 96px minmax(0, 1fr); column-gap: 8px; }
+.ns-page .field > span:first-child { color: var(--muted); }
+.ns-page .field input, .ns-page .field select, .ns-page .field textarea {
+  height: 27px; padding: 0 7px;
+  background: var(--ns-input, var(--ns-bg));
+  border: 1px solid var(--ns-border);
+}
+.ns-page .field textarea { height: 88px; padding: 5px 7px; }
+.ns-page .field input:focus, .ns-page .field select:focus,
+.ns-page .field textarea:focus {
+  outline: none; border-color: var(--ns-focus);
+  box-shadow: inset 0 0 0 1px var(--ns-focus);
+}
+.ns-page[data-nspage="session"] .field[data-for="onekey"] > span:first-child {
+  color: var(--warn);
+}
+.icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  flex: 0 0 24px; height: 24px; padding: 0;
+  border: 1px solid var(--ns-border); background: var(--ns-input, var(--ns-bg));
+  color: var(--muted);
+}
+.icon-btn:hover { color: var(--text); border-color: var(--ns-focus); }
+.icon-btn:focus-visible { outline: 1px solid var(--ns-focus); outline-offset: -1px; }
+.device-row { display: flex; gap: 5px; align-items: center; min-width: 0; }
+.device-row select { flex: 1; min-width: 0; }
+#serial-opts .field { grid-template-columns: 96px minmax(0, 1fr); }
+#serial-framing { margin: 2px 0 0; padding: 4px 8px;
+  border: 1px dashed var(--ns-border); color: var(--muted); }
+.ns-page[data-nspage="serialmodem"] .ns-note {
+  padding: 8px; border: 1px solid var(--ns-border); line-height: 1.5;
+}
+.connect-dlg .connect-form > .modal-actions,
+.connect-dlg .modal-actions {
+  justify-content: flex-end; padding-right: 9px;
+}
+.connect-dlg .modal-actions .btn-primary {
+  border-color: var(--ns-focus); color: var(--accent-text);
+  background: var(--ns-focus);
+}
+.connect-dlg .modal-actions .btn-primary:hover { filter: brightness(1.12); }
+
 /* OneKey Manager: 704x657 content origin — tabs 0..28, body 9px padding */
 .okm {
   width: min(704px, 96vw); height: min(657px, calc(100vh - 24px));
