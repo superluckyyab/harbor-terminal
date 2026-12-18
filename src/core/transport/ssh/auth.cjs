@@ -65,13 +65,16 @@ async function readPrivateKey(file, passphrase) {
 
 // Per-endpoint auth state machine fed through ssh2's authHandler.
 function createAuthHandler(peer, remote, {
-  home, localUser, agent, ask, oneKeyAnswers, signal, closeOnError,
+  home, localUser, agent, ask, oneKeyAnswers, oneKeyRejected, onPasswordChoice, onPasswordRejected,
+  signal, closeOnError,
 }) {
   const username = peer.user || localUser;
   const explicit = typeof peer.identityFile === 'string' && peer.identityFile !== '';
   let keyIndex = 0, agentTried = false, passwordAttempts = 0;
   let keyboardAttempts = 0, kiRounds = 0;
   let triedSavedPassword = false;
+  let passwordFromOneKey = false;
+  let passwordAttemptPending = false;
   const usedSavedPrompts = new Set();
   const keyFiles = explicit
     ? [peer.identityFile]
@@ -104,7 +107,15 @@ function createAuthHandler(peer, remote, {
     return null;
   }
 
-  async function chooseAuth(methods) {
+  async function chooseAuth(methods, partial) {
+    if (methods !== null && passwordAttemptPending) {
+      if (!partial) {
+        if (passwordFromOneKey) oneKeyRejected?.();
+        onPasswordRejected?.();
+      }
+      passwordFromOneKey = false;
+      passwordAttemptPending = false;
+    }
     if (methods.includes('publickey')) {
       if (!explicit && !agentTried && agent) {
         agentTried = true;
@@ -124,19 +135,27 @@ function createAuthHandler(peer, remote, {
         endpoint: endpoint(peer),
         instruction: 'Enter your SSH password.',
         prompts: [{ text: 'Password', echo: false }],
+        ...(peer === remote ? { passwordUsername: username } : {}),
       };
       let answers = null;
       if (peer === remote && !triedSavedPassword) {
         triedSavedPassword = true;
         answers = await oneKeyAnswers(username, null, signal);
+        passwordFromOneKey = Boolean(answers);
       }
-      if (!answers && !signal.aborted) answers = await ask(existingChallenge, signal);
+      if (!answers && !signal.aborted) {
+        answers = await ask(existingChallenge, signal, (choice) => {
+          passwordFromOneKey = choice?.kind === 'onekey';
+          onPasswordChoice?.(choice ? { ...choice, username } : choice);
+        });
+      }
       if (!answers || signal.aborted) {
         answers?.fill('');
         throw new Error('SSH authentication canceled');
       }
       const password = Buffer.from(answers[0]);
       answers.fill('');
+      passwordAttemptPending = true;
       return { type: 'password', username, password };
     }
     if (methods.includes('keyboard-interactive') && keyboardAttempts < 2) {
@@ -188,7 +207,7 @@ function createAuthHandler(peer, remote, {
 
   return function authHandler(methods, _partial, next) {
     if (methods === null) return { type: 'none', username };
-    chooseAuth(methods).then((method) => {
+    chooseAuth(methods, _partial).then((method) => {
       try { if (!signal.aborted) next(method); }
       finally { if (method?.type === 'password') method.password.fill(0); }
     }, closeOnError);

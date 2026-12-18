@@ -34,6 +34,7 @@ let snapshot = { revision: 0, store: loadOneKeys(), credentials: [] };
 let loaded = false;
 
 export function getOneKeys() { return snapshot.store; }
+export function getOneKeySnapshot() { return snapshot; }
 
 // Editing requires a successfully loaded vault snapshot plus the explicit
 // edit lock; a failed read never enables mutation.
@@ -476,9 +477,18 @@ function profileRows() {
       jumpHost: prof.jumpHost || '', jumpPort: prof.jumpPort || '',
     });
     const endpoint = proto === 'serial' ? (prof.path || '') : `${prof.host || ''}:${prof.port || ''}`;
-    rows.push({ name, proto, kind, fp, endpoint });
+    rows.push({ name, proto, kind, kinds: proto === 'serial' ? ['account', 'ssh'] : [kind], fp, endpoint });
   }
   return rows;
+}
+
+function canBindEntry(entry, rows) {
+  return rows.every((row) => {
+    if (!row.kinds.includes(entry.kind)) return false;
+    if (row.proto !== 'serial' || entry.kind !== 'ssh') return true;
+    const cred = credDraft.get(entry.id);
+    return Boolean(cred?.enabled && (cred.hasPassword || cred.password));
+  });
 }
 
 let sessionFilter = '';
@@ -511,17 +521,19 @@ function renderSessionsEditor(right) {
   const checkedRows = () => profileRows().filter((r) => sessionChecked.has(r.name));
   const rebuildBulk = () => {
     const picked = checkedRows();
-    const kinds = new Set(picked.map((r) => r.kind));
+    const kinds = picked.length
+      ? picked.map((r) => r.kinds).reduce((all, row) => all.filter((kind) => row.includes(kind)))
+      : [];
     bulkSel.innerHTML = '';
     const none = el('option', null, 'None'); none.value = '';
     bulkSel.appendChild(none);
-    if (kinds.size === 1) {
-      for (const e of draft.entries.filter((e2) => e2.kind === [...kinds][0])) {
+    if (kinds.length > 0) {
+      for (const e of draft.entries.filter((entry) => kinds.includes(entry.kind) && canBindEntry(entry, picked))) {
         const o = el('option', null, e.name); o.value = e.id;
         bulkSel.appendChild(o);
       }
     }
-    bulkSel.disabled = !canEdit() || picked.length === 0 || kinds.size > 1;
+    bulkSel.disabled = !canEdit() || picked.length === 0 || kinds.length === 0;
     bulkBtn.disabled = bulkSel.disabled;
   };
   const renderRows = () => {
@@ -552,12 +564,17 @@ function renderSessionsEditor(right) {
       sel.setAttribute('aria-label', `OneKey for ${row.name}`);
       const none = el('option', null, 'None'); none.value = '';
       sel.appendChild(none);
-      for (const e of draft.entries.filter((e2) => e2.kind === row.kind)) {
+      for (const e of draft.entries.filter((entry) => canBindEntry(entry, [row]))) {
         const o = el('option', null, e.name); o.value = e.id;
         sel.appendChild(o);
       }
       const bound = findBinding(draft, row.fp);
-      sel.value = bound || '';
+      const boundEntry = draft.entries.find((entry) => entry.id === bound);
+      const compatibleBound = boundEntry && canBindEntry(boundEntry, [row]) ? bound : '';
+      if (bound && !compatibleBound && canEdit()) {
+        try { setBinding(draft, row.fp, null); } catch { /* invalid legacy binding stays visibly unselected */ }
+      }
+      sel.value = compatibleBound;
       sel.addEventListener('change', () => {
         try {
           setBinding(draft, row.fp, sel.value === '' ? null : sel.value);
@@ -581,11 +598,14 @@ function renderSessionsEditor(right) {
   const bulkApply = () => {
     const picked = checkedRows();
     if (picked.length === 0) { okmError('Select one or more sessions first.'); return; }
-    const kinds = new Set(picked.map((r) => r.kind));
-    if (kinds.size > 1) { okmError('Selected sessions need different OneKey kinds — assign them separately.'); return; }
+    const kinds = picked.map((r) => r.kinds)
+      .reduce((all, row) => all.filter((kind) => row.includes(kind)));
+    if (kinds.length === 0) { okmError('Selected sessions need different OneKey kinds — assign them separately.'); return; }
     const id = bulkSel.value;
     const entry = id ? draft.entries.find((e) => e.id === id) : null;
-    if (entry && entry.kind !== [...kinds][0]) { okmError('That OneKey kind does not match the selected sessions.'); return; }
+    if (entry && !canBindEntry(entry, picked)) {
+      okmError('That OneKey is not compatible with every selected session.'); return;
+    }
     for (const row of picked) {
       try { setBinding(draft, row.fp, id === '' ? null : id); }
       catch (err) { okmError(err.message); return; }

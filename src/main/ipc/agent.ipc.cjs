@@ -16,6 +16,7 @@ const { runSerialResult } = require('../../core/agent/serial-run.cjs');
 
 function registerAgentIpc({
   isOwnFrame, sessions, getMainWindow, getScreenLock, sftpTransfers, entryTextWrite,
+  onSerialRunStart = () => {},
 }) {
   const getWin = getMainWindow;
 
@@ -56,6 +57,7 @@ function agentCtl() {
           return runPowerShellResult(command, signal);
         }
         if (entry.agentControl === 'serial') {
+          onSerialRunStart(entry, command);
           return runSerialResult(entry, command, signal, {
             writeLine: (target, text) => entryTextWrite(target, text),
             subscribe: (target, listener) => {
@@ -331,6 +333,7 @@ ipcMain.handle(IPC.AGENT_TAKEOVER, (event, id, enable) => {
     disableSync: agentDisableSync,
     dropSession: (id) => _agentCtl?.dropSession(id),
     abortRuns: (id) => _agentCtl?.abortRuns(id),
+    isRunning: (id) => _agentCtl?.isRunning(id) === true,
     clearPending: () => _agentCtl?.clearPending(),
   };
 }

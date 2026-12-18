@@ -27,6 +27,11 @@ module.exports = Object.freeze({
   LOCK_CHANGED: 'lock:changed',
 
   SERIAL_LIST: 'serial:list',
+  SERIAL_PASSWORD_STATE: 'serial-password:state',
+  SERIAL_PASSWORD_PROMPT: 'serial-password:prompt',
+  SERIAL_PASSWORD_REPLY: 'serial-password:reply',
+  SERIAL_PASSWORD_RESULT: 'serial-password:result',
+  ONEKEY_PASSWORD_STATUS: 'onekey:password-status',
   SSH_REPLY: 'ssh:reply',
   SSH_PROMPT: 'ssh:prompt',
   SSH_PROMPT_CLOSED: 'ssh:prompt-closed',

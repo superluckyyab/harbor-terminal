@@ -7,7 +7,7 @@ import {
 } from './session-profiles.mjs';
 import { THEMES, DEFAULT_THEME, THEME_STORAGE_KEY, resolveThemeKey } from './themes.mjs';
 import { entryKindFor, entryCompatible, bindingFingerprint, findBinding, setBinding, makeSshEntry, identityFor, createMatcher, ARM_TIMEOUT_MS, SCAN_BOUND } from './onekeys.mjs';
-import { initOneKeysUI, openManager, wireManagerControls, askAccountResponses, closeManager, refreshOneKeys, getOneKeys } from './onekeys-ui.mjs';
+import { initOneKeysUI, openManager, wireManagerControls, askAccountResponses, closeManager, refreshOneKeys, getOneKeys, getOneKeySnapshot } from './onekeys-ui.mjs';
 import terminalSettings from '../core/terminal/settings.cjs';
 import { createQuickBar } from './quickbar-ui.mjs';
 import { planSend, runSend, preparePaste, bracketWrap,
@@ -84,6 +84,15 @@ let splitDirection = 'columns'; // 'columns' side-by-side | 'rows' stacked
 let bottomActiveId = null;
 let senderTargetId = null; // last terminal the user explicitly focused
 let workbenchTargetId = null; // last selected terminal, for Outline
+function syncSerialPasswordStates() {
+  for (const record of centerTabs.values()) {
+    if (record.kind !== 'serial' || record.disposed) continue;
+    window.harbor.setSerialPasswordState(
+      record.id, record.id === activeId,
+      record.accountArmPending === true || record.accountArm?.done === false,
+    ).catch(() => {});
+  }
+}
 
 const BAUD_RATES = [110,300,600,1200,2400,4800,9600,14400,19200,38400,57600,115200,128000,230400,256000,460800,921600];
 const LEGACY_PROFILE_KEY = 'harbor.profiles';
@@ -512,8 +521,12 @@ function refreshOneKeySelect() {
   none.textContent = '(none)';
   sel.appendChild(none);
   if (kind) {
+    const snapshot = getOneKeySnapshot();
+    const savedPasswords = new Set((snapshot.credentials || [])
+      .filter((row) => row.hasPassword === true).map((row) => row.id));
     for (const e of getOneKeys().entries) {
-      if (e.kind !== kind) continue;
+      if (!entryCompatible(e, protocolEl.value)) continue;
+      if (protocolEl.value === 'serial' && e.kind === 'ssh' && !savedPasswords.has(e.id)) continue;
       const opt = document.createElement('option');
       opt.value = e.id;
       opt.textContent = e.name;
@@ -524,6 +537,8 @@ function refreshOneKeySelect() {
   if (sel.selectedIndex < 0) sel.value = '';
   sel.title = kind === 'ssh'
     ? 'An SSH OneKey can auto-answer password and keyboard-interactive prompts for the built-in SSH client only.'
+    : protocolEl.value === 'serial'
+      ? 'Serial can use Account OneKeys or saved SSH passwords; SSH passwords are sent only after confirmation.'
     : '';
 }
 
@@ -1013,6 +1028,7 @@ function buildRequest() {
     const request = { type: 'serial', path,
       dataBits: $('ser-db').value, stopBits: $('ser-sb').value,
       parity: $('ser-par').value, flow: $('ser-flow').value, encoding, system };
+    if (onekey?.kind === 'ssh') request.oneKeyId = onekey.id;
     if (baudEl.value) request.baudRate = baudEl.value;
     return { request, title: label || path, displayTitle, accountEntry, endpoint: ctxLabel(request, path) };
   }
@@ -1984,6 +2000,7 @@ function selectTab(id, { asSecondary = false } = {}) {
       splitSecondaryId = null;
     }
   }
+  syncSerialPasswordStates();
   layoutPanes();
   refreshDocks();
   requestAnimationFrame(() => {
@@ -2030,6 +2047,7 @@ function disposeTab(id, zone = 'center') {
       if (activeId === null && next !== undefined) activeId = next;
     }
   }
+  syncSerialPasswordStates();
   // Deliberately no selectTab(activeId) here: it would focus the next xterm
   // and silently retarget the Sender. layoutPanes/refreshDocks update the
   // visuals; senderTargetId keeps pointing at the closed tab (dead → disabled)
@@ -2148,6 +2166,8 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     cleanupFns: [], bookmarks: [], typedEntries: [], resizeObserver: null,
     shellOutline: null, typedOutline: null, agentSentView, agentResultView,
     agentControl: initialAgentControl,
+    accountArmPending: Boolean(uiOpts.account?.entryId
+      && Array.isArray(uiOpts.account?.rules) && uiOpts.account.rules.length > 0),
     takeoverActive: false,
   };
   if (['local', 'ssh', 'tmux'].includes(record.kind)) {
@@ -2366,9 +2386,13 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       if (responses) { responses.fill(''); responses = null; }
       backlog = ''; waitingRule = null;
     };
-    arm.stop = () => { if (!arm.done) { arm.done = true; free(); } };
+    arm.stop = () => {
+      if (!arm.done) { arm.done = true; free(); syncSerialPasswordStates(); }
+    };
     cancelSendTrigger(record, { silent: true }); // one input-automation per tab
     record.accountArm = arm;
+    record.accountArmPending = false;
+    syncSerialPasswordStates();
     const alive = () => !arm.done && !record.disposed && centerTabs.get(id) === record;
     const maybeFinish = () => {
       if (matcher.done && waitingRule === null && !busy && backlog === '') arm.stop();
@@ -2574,6 +2598,25 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     }),
     window.harbor.onSshPromptClosed(id, (token) => {
       sshAuth.close(id, token);
+    }),
+    window.harbor.onSerialPasswordPrompt(id, (challenge) => {
+      if (record.disposed || record.exited || id !== activeId
+          || record.request?.type !== 'serial' || record.accountArmPending
+          || record.accountArm?.done === false) {
+        window.harbor.replySerialPassword(id, challenge?.token, null).catch(() => {});
+        return;
+      }
+      sshAuth.showSerial(id, challenge);
+    }),
+    window.harbor.onSerialPasswordResult(id, (token, result) => {
+      sshAuth.close(id, token);
+      if (result?.ok === true) {
+        if (result.remembered === false) setStatus('Password sent; OneKey could not be saved.', true);
+        else setStatus(`Password sent to ${record.request.path}.`);
+        void refreshOneKeys();
+      } else if (result?.error === 'send-failed') {
+        setStatus('Serial password could not be sent.', true);
+      }
     }),
     () => sshAuth.close(id, null),
   );
@@ -5278,6 +5321,10 @@ initOneKeysUI({
     if (modalOverlay.open && !manualOneKey && loadedProfileName) applyBoundOneKey(loadedProfileName);
     else refreshOneKeySelect();
   },
+});
+window.harbor.onOneKeyPasswordStatus((_id, result) => {
+  void refreshOneKeys();
+  if (result?.saved === false) setStatus('Password was not saved to OneKey.', true);
 });
 wireManagerControls();
 $('btn-onekey-manager').addEventListener('click', (e) => openManager(e.currentTarget));

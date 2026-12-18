@@ -54,6 +54,7 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   the CLI; see [docs/agent-cli.md](docs/agent-cli.md)
 - Focus Mode and per-dock View toggles
 - Built-in SSH automatically recovers unexpected network loss in the same tab, preserving scrollback; it opens a fresh remote shell and never replays input or commands. Explicit shell exit remains final, and other exited sessions use manual Enter/button reconnect.
+- Manual built-in SSH password prompts can choose a saved OneKey by name for password-only reconnects on that tab, or optionally remember a manually entered password after successful authentication. Serial terminals can use the same saved SSH passwords, but always require explicit send confirmation; legacy Account OneKeys remain separate.
 - Drop regular files directly onto built-in SSH terminals for ZMODEM upload;
   the fixed remote `rz` runs on a terminal-like dedicated channel of the
   existing authenticated connection (with a plain exec-channel fallback) and

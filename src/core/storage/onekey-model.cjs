@@ -129,7 +129,8 @@ function entryKindFor(protocol) {
 }
 
 function entryCompatible(entry, protocol) {
-  return entry && entryKindFor(protocol) === entry.kind;
+  return entry && (entryKindFor(protocol) === entry.kind
+    || (protocol === 'serial' && entry.kind === 'ssh'));
 }
 
 // ---------- storage ----------

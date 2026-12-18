@@ -13,6 +13,10 @@ const { createScreenLock } = require('../core/terminal/screen-lock.cjs');
 const { makeSearchUrl } = require('../core/workspace/online-search.cjs');
 const { asChildChannel } = require('../core/transport/ssh/transport.cjs');
 const { createRuntime, createSessionManager } = require('../core/session/index.cjs');
+const { createSshPasswordChoice, choicesFor } = require('../core/transport/ssh/password-choice.cjs');
+const { createPasswordVault, findPasswordBinding } = require('../core/storage/onekey-password.cjs');
+const { createSerialPasswordPromptMatcher } = require('../core/terminal/serial-password-prompt.cjs');
+const { sendConfirmedSerialPassword } = require('../core/terminal/serial-password-flow.cjs');
 const { registerStorageIpc } = require('./ipc/storage.ipc.cjs');
 const { registerAgentIpc } = require('./ipc/agent.ipc.cjs');
 const { registerSessionIpc } = require('./ipc/session.ipc.cjs');
@@ -29,6 +33,7 @@ const { planSftpDrop, uploadSftpDrop } = require('../core/transfer/sftp/drop.cjs
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const crypto = require('node:crypto');
+const os = require('node:os');
 
 const MAX_SESSIONS = 16;
 const MAX_WRITE_BYTES = 64 * 1024;
@@ -104,6 +109,7 @@ function validateSessionId(id) {
 function destroySession(id) {
   const entry = sessions.get(id);
   if (!entry) return;
+  clearSerialPasswordPrompt(entry);
   sessions.delete(id);
   entry.serialTaps?.clear();
   agentIpc.dropSession(id);
@@ -218,6 +224,27 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
 
   let entry;
   const sshAccess = () => isOwnFrame(event) && sessions.get(id) === entry;
+  const sshPasswordChoice = descriptor.builtinSsh
+    ? createSshPasswordChoice({
+      snapshot: () => getOneKeyStore().snapshot(),
+      answers: (oneKeyId, username, prompts, owns) =>
+        getOneKeyStore().answers(oneKeyId, username, prompts, owns),
+      owns: (sig) => sshAccess() && !sig?.aborted,
+    })
+    : null;
+  const passwordVault = createPasswordVault({
+    store: getOneKeyStore(),
+    owns: () => isOwnFrame(event) && sessions.get(id) === entry,
+  });
+  const sshPasswordEndpoint = (remote, choice) => {
+    let localUser = '';
+    try { localUser = os.userInfo().username || ''; } catch { /* unavailable */ }
+    return {
+      protocol: 'ssh', host: remote.host, user: choice?.username || remote.user || localUser,
+      port: remote.port, jumpHost: remote.jump?.host || '',
+      jumpUser: remote.jump?.user || localUser, jumpPort: remote.jump?.port || '',
+    };
+  };
   const runtime = await createRuntime({
     descriptor,
     request,
@@ -225,12 +252,38 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
       sshHostsDir(), peer, key,
       (fingerprint, kind, previous) => confirmSshHost(event, id, peer, fingerprint, sig, kind, previous),
       () => sshAccess() && !sig.aborted),
-    ask: (challenge, sig) => askSsh(event, id, challenge, sig),
-    oneKeyAnswers: typeof request.oneKeyId === 'string'
-      ? (username, prompts, sig) => getOneKeyStore().answers(
-          request.oneKeyId, username, prompts,
-          () => sshAccess() && !sig.aborted)
-      : undefined,
+    ask: (challenge, sig, onOneKeySelected) => askSsh(event, id, challenge, sig,
+      sshPasswordChoice, sshAccess, onOneKeySelected),
+    oneKeyAnswers: async (username, prompts, sig) => {
+      if (prompts === null && sshPasswordChoice) {
+        const saved = await sshPasswordChoice.remembered(username, sig);
+        if (saved) return saved;
+      }
+      if (typeof request.oneKeyId === 'string') {
+        return getOneKeyStore().answers(request.oneKeyId, username, prompts,
+          () => sshAccess() && !sig.aborted);
+      }
+      if (prompts !== null) return null;
+      let snapshot;
+      try { snapshot = await getOneKeyStore().snapshot(); } catch { return null; }
+      if (!sshAccess() || sig.aborted) return null;
+      const oneKeyId = findPasswordBinding(snapshot, sshPasswordEndpoint(descriptor.remote, { username }));
+      return oneKeyId
+        ? getOneKeyStore().answers(oneKeyId, username, null, () => sshAccess() && !sig.aborted)
+        : null;
+    },
+    oneKeyRejected: () => sshPasswordChoice?.clear(),
+    onAuthSuccess: async (remote, choice) => {
+      let saved = null;
+      try {
+        if (choice?.kind === 'manual' && Buffer.isBuffer(choice.password)) {
+          saved = await passwordVault.save(sshPasswordEndpoint(remote, choice), choice.password.toString('utf8'));
+        } else if (choice?.kind === 'onekey' && typeof choice.oneKeyId === 'string') {
+          saved = await passwordVault.bind(sshPasswordEndpoint(remote, choice), choice.oneKeyId);
+        }
+      } catch { /* safeStorage failure must not affect authentication */ }
+      if (sessions.get(id) === entry) sendToOwner(IPC.ONEKEY_PASSWORD_STATUS, id, { saved: Boolean(saved) });
+    },
     revalidateSerial: async () => {
       if (!isOwnFrame(event)) throw new Error('Rejected sender');
       if (sessions.size >= MAX_SESSIONS) {
@@ -243,10 +296,16 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
   entry = { pty: child, webContentsId: senderId, remote: descriptor.remote || null, log: null,
     label: descriptor.label || null,
     serialEndpoint: descriptor.kind === 'serial' ? descriptor.label : null,
+    serialPath: descriptor.kind === 'serial' ? descriptor.path : null,
     serialTaps: descriptor.kind === 'serial' ? new Set() : null,
     decoder: runtime.decoder,
     encoding: runtime.encoding,
     canModem, kind: descriptor.kind, modem: null,
+    serialPasswordMatcher: descriptor.kind === 'serial' ? createSerialPasswordPromptMatcher() : null,
+    serialPasswordActive: false, serialPasswordStateReady: false, serialAccountArmed: false,
+    serialPasswordEpoch: 0, serialPasswordOffer: null,
+    serialPasswordPreferredId: descriptor.kind === 'serial' && typeof request.oneKeyId === 'string'
+      ? request.oneKeyId : null,
     builtinSsh: Boolean(descriptor.builtinSsh), sshStarting: Boolean(descriptor.builtinSsh),
     sshRecovering: false,
     agentControl: descriptor.builtinSsh ? 'ssh'
@@ -298,6 +357,15 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     // nothing downstream ever sees undecoded buffers.
     const text = entry.decoder ? entry.decoder.write(data) : data;
     if (!text) return;
+    if (entry.serialPasswordMatcher) {
+      entry.serialPasswordMatcher.feed(text);
+      const meaningful = entry.serialPasswordMatcher.consumeMeaningful();
+      if (meaningful) invalidateSerialPasswordTicket(entry, { canceled: true, error: 'stale-output' });
+      if (entry.serialPasswordStateReady) {
+        if (!serialPasswordAllowed(id, entry)) resetSerialPasswordMatcher(entry);
+        else scheduleSerialPasswordPrompt(event, id, entry);
+      }
+    }
     sendToOwner(IPC.SESSION_DATA, id, text);
     if (entry.serialTaps && entry.serialTaps.size > 0) {
       for (const tap of [...entry.serialTaps]) {
@@ -375,6 +443,7 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
 
   child.onExit(({ exitCode, signal }) => {
     if (sessions.get(id) !== entry) return; // stale event; entry already replaced/closed
+    clearSerialPasswordPrompt(entry, { canceled: true, error: 'session-closed' });
     entry.autoZ?.flush(); // release any held ambiguous bytes before decoder.end
     entry.autoZ?.dispose();
     entry.autoZ = null;
@@ -423,10 +492,112 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
   };
 });
 
+ipcMain.handle(IPC.SERIAL_PASSWORD_STATE, (event, id, active, accountArmed) => {
+  if (!isOwnFrame(event) || typeof active !== 'boolean' || typeof accountArmed !== 'boolean') return false;
+  const entry = sessions.get(id);
+  if (!entry || entry.webContentsId !== event.sender.id || entry.kind !== 'serial') return false;
+  entry.serialPasswordActive = active;
+  entry.serialPasswordStateReady = true;
+  entry.serialAccountArmed = accountArmed;
+  if (!serialPasswordAllowed(id, entry)) clearSerialPasswordPrompt(entry);
+  else if (entry.serialPasswordMatcher?.isCandidate()) scheduleSerialPasswordPrompt(event, id, entry);
+  return true;
+});
+
+ipcMain.handle(IPC.SERIAL_PASSWORD_REPLY, async (event, id, token, reply) => {
+  if (!isOwnFrame(event)) return false;
+  const prompt = serialPasswordPrompt;
+  const live = () => isOwnFrame(event) && prompt && prompt.id === id && prompt.token === token
+    && prompt.frame === event.senderFrame && sessions.get(id) === prompt.entry
+    && prompt.entry.serialPasswordPrompt === prompt
+    && serialPasswordAllowed(id, prompt.entry);
+  if (!live() || prompt.resolving) return false;
+  if (reply === null) {
+    clearSerialPasswordPrompt(prompt.entry, { canceled: true }, prompt);
+    return true;
+  }
+  if (!reply || typeof reply !== 'object' || Array.isArray(reply)) return false;
+  const keys = Object.keys(reply).sort().join(',');
+  const remember = reply.remember === true;
+  let oneKeyId = null;
+  let manualPassword = null;
+  if (keys === 'oneKeyId,remember' && typeof reply.oneKeyId === 'string'
+      && typeof reply.remember === 'boolean' && prompt.oneKeyIds.has(reply.oneKeyId)) {
+    oneKeyId = reply.oneKeyId;
+  } else if (keys === 'password,remember' && typeof reply.password === 'string'
+      && typeof reply.remember === 'boolean' && Buffer.byteLength(reply.password, 'utf8') <= 4096
+      && !/[\x00\r\n]/.test(reply.password)) {
+    manualPassword = reply.password;
+  } else return false;
+
+  prompt.resolving = true;
+  const entry = prompt.entry;
+  const owns = () => live() && prompt.resolving;
+  let answers = null;
+  let password = manualPassword;
+  let sent = false;
+  let saved = false;
+  try {
+    if (oneKeyId) {
+      const snapshot = await getOneKeyStore().snapshot();
+      if (!owns()) return false;
+      const savedEntry = snapshot.store?.entries.find((row) => row.id === oneKeyId && row.kind === 'ssh');
+      const credential = snapshot.credentials.find((row) => row.id === oneKeyId);
+      if (!savedEntry || !credential?.hasPassword) return false;
+      answers = await getOneKeyStore().answers(oneKeyId, savedEntry.user || '', null, owns);
+      if (!Array.isArray(answers) || answers.length !== 1 || typeof answers[0] !== 'string') return false;
+      password = answers[0];
+    }
+    if (!owns() || typeof password !== 'string') return false;
+    const vault = createPasswordVault({ store: getOneKeyStore(), owns });
+    const flow = await sendConfirmedSerialPassword({
+      password,
+      live: owns,
+      write: (line) => {
+        if (!owns()) return false;
+        clearTimeout(prompt.timer);
+        prompt.timer = null;
+        prompt.confirmedWriteStarted = true;
+        return entryTextWrite(entry, line);
+      },
+      remember,
+      save: () => oneKeyId
+        ? vault.bind({ protocol: 'serial', path: entry.serialPath }, oneKeyId)
+        : vault.save({ protocol: 'serial', path: entry.serialPath }, password),
+    });
+    sent = flow.sent === true || flow.ok === true;
+    if (!flow.ok) {
+      clearSerialPasswordPrompt(entry,
+        { ok: false, error: flow.reason === 'write-failed' ? 'send-failed' : 'stale' }, prompt);
+      return false;
+    }
+    saved = flow.remembered === true;
+    entry.serialPasswordPreferredId = oneKeyId;
+    entry.serialPasswordMatcher?.reset();
+    if (remember && owns()) {
+      try { event.sender.send(IPC.ONEKEY_PASSWORD_STATUS, id, { saved }); } catch {}
+    }
+    clearSerialPasswordPrompt(entry, { ok: true, remembered: flow.remembered }, prompt);
+    return true;
+  } finally {
+    answers?.fill('');
+    if (!sent && entry.serialPasswordPrompt === prompt) {
+      clearSerialPasswordPrompt(entry, { ok: false, error: 'send-failed' }, prompt);
+    }
+  }
+});
+
 // Shared final encode + pty.write for plain-text session input. Kept as
 // the single sink so scheduled/agent writes reuse the exact transport
 // path without any extra injection, mirroring, or second shell.
 function entryTextWrite(entry, data) {
+  if (entry.kind === 'serial') {
+    const prompt = entry.serialPasswordPrompt;
+    if (!prompt?.confirmedWriteStarted) {
+      invalidateSerialPasswordTicket(entry, { canceled: true, error: 'stale-input' });
+      resetSerialPasswordMatcher(entry);
+    }
+  }
   const payload = entry.encoding ? encodeText(data, entry.encoding) : data;
   return entry.pty.write(payload) !== false;
 }
@@ -515,26 +686,171 @@ ipcMain.handle(IPC.APP_VERSION, (event) => {
 // One active credential prompt per window, pinned to the exact session id,
 // sender frame, and reply token; answers never persist anywhere.
 let sshPrompt = null;
+let serialPasswordPrompt = null;
 
 function sshHostsDir() {
   return path.join(app.getPath('userData'), 'ssh-hosts.v1');
 }
 
-function askSsh(event, id, challenge, signal) {
-  if (!isOwnFrame(event) || !sessions.has(id) || signal.aborted || sshPrompt) return Promise.resolve(null);
+function serialPasswordAllowed(id, entry) {
+  const transfer = modemStates.get(entry.webContentsId);
+  return sessions.get(id) === entry && entry.kind === 'serial'
+    && entry.serialPasswordStateReady === true && entry.serialPasswordActive === true
+    && entry.serialAccountArmed !== true
+    && !entry.modem && !(transfer && transfer.entry === entry)
+    && !agentIpc.isRunning(id) && !screenLock?.locked;
+}
+
+function resetSerialPasswordMatcher(entry) {
+  if (!entry) return;
+  clearTimeout(entry.serialPasswordTimer);
+  entry.serialPasswordTimer = null;
+  entry.serialPasswordMatcher?.reset();
+}
+
+function invalidateSerialPasswordTicket(entry, result) {
+  if (!entry) return;
+  entry.serialPasswordEpoch = (entry.serialPasswordEpoch || 0) + 1;
+  entry.serialPasswordOffer = null;
+  const prompt = entry.serialPasswordPrompt;
+  if (prompt && !prompt.confirmedWriteStarted) {
+    clearSerialPasswordPrompt(entry, result, prompt);
+  }
+}
+
+function clearSerialPasswordPrompt(entry, result = { canceled: true }, expectedPrompt = null) {
+  const prompt = entry?.serialPasswordPrompt;
+  if (expectedPrompt && prompt !== expectedPrompt) return false;
+  if (entry) {
+    entry.serialPasswordEpoch = (entry.serialPasswordEpoch || 0) + 1;
+    entry.serialPasswordOffer = null;
+  }
+  resetSerialPasswordMatcher(entry);
+  if (!prompt) return;
+  clearTimeout(prompt.timer);
+  entry.serialPasswordPrompt = null;
+  if (serialPasswordPrompt === prompt) serialPasswordPrompt = null;
+  try { prompt.event.sender.send(IPC.SERIAL_PASSWORD_RESULT, prompt.id, prompt.token, result); } catch {}
+  return true;
+}
+
+function scheduleSerialPasswordPrompt(event, id, entry) {
+  clearTimeout(entry.serialPasswordTimer);
+  entry.serialPasswordTimer = null;
+  if (!entry.serialPasswordMatcher?.isCandidate()) return;
+  entry.serialPasswordTimer = setTimeout(() => {
+    entry.serialPasswordTimer = null;
+    if (!serialPasswordAllowed(id, entry)) {
+      resetSerialPasswordMatcher(entry);
+      return;
+    }
+    if (entry.serialPasswordMatcher.markReported()) {
+      void offerSerialPasswordPrompt(event, id, entry);
+    }
+  }, 180);
+  entry.serialPasswordTimer.unref?.();
+}
+
+async function offerSerialPasswordPrompt(event, id, entry) {
+  if (!serialPasswordAllowed(id, entry) || sshPrompt || serialPasswordPrompt
+      || entry.serialPasswordPrompt || entry.serialPasswordOffer) {
+    resetSerialPasswordMatcher(entry);
+    return;
+  }
+  const offer = { epoch: entry.serialPasswordEpoch, token: crypto.randomUUID() };
+  entry.serialPasswordOffer = offer;
+  let snapshot;
+  try { snapshot = await getOneKeyStore().snapshot(); } catch { snapshot = null; }
+  if (entry.serialPasswordOffer !== offer || entry.serialPasswordEpoch !== offer.epoch
+      || !serialPasswordAllowed(id, entry) || sshPrompt || serialPasswordPrompt) {
+    if (entry.serialPasswordOffer === offer) entry.serialPasswordOffer = null;
+    return;
+  }
+  entry.serialPasswordOffer = null;
+  const oneKeys = choicesFor(snapshot, null);
+  const offered = new Set(oneKeys.map((row) => row.id));
+  let selectedOneKeyId = offered.has(entry.serialPasswordPreferredId)
+    ? entry.serialPasswordPreferredId : null;
+  if (!selectedOneKeyId) {
+    selectedOneKeyId = findPasswordBinding(snapshot, { protocol: 'serial', path: entry.serialPath });
+  }
+  const prompt = {
+    id, entry, event, frame: event.senderFrame, token: crypto.randomUUID(),
+    oneKeys, oneKeyIds: offered, selectedOneKeyId, resolving: false, timer: null,
+  };
+  prompt.timer = setTimeout(() => clearSerialPasswordPrompt(entry, { canceled: true, error: 'expired' }, prompt), 45_000);
+  prompt.timer.unref?.();
+  entry.serialPasswordPrompt = prompt;
+  serialPasswordPrompt = prompt;
+  try {
+    event.sender.send(IPC.SERIAL_PASSWORD_PROMPT, id, {
+      token: prompt.token, device: entry.serialPath, oneKeys, selectedOneKeyId,
+    });
+  } catch { clearSerialPasswordPrompt(entry, { canceled: true, error: 'stale' }, prompt); }
+}
+
+async function askSsh(
+  event, id, challenge, signal, passwordChoice, ownsSession, onPasswordChoice, allowOneKeys = true,
+) {
+  const live = () => isOwnFrame(event) && ownsSession() && !signal.aborted;
+  if (!live() || sshPrompt || serialPasswordPrompt) return null;
+  const username = typeof challenge.passwordUsername === 'string'
+    ? challenge.passwordUsername : null;
+  const oneKeys = username !== null && allowOneKeys && passwordChoice
+    ? await passwordChoice.list(username, signal) : [];
+  if (!live() || sshPrompt) return null;
   return new Promise((resolve) => {
     const token = crypto.randomUUID();
-    const finish = (answers) => {
+    const oneKeyIds = new Set(oneKeys.map((key) => key.id));
+    const finish = (reply) => {
       if (sshPrompt?.token !== token) return;
       sshPrompt = null;
       signal.removeEventListener('abort', abort);
       if (ownsFrame(event)) { try { event.sender.send(IPC.SSH_PROMPT_CLOSED, id, token); } catch {} }
-      resolve(answers);
+      if (reply && username !== null && typeof reply.oneKeyId === 'string') {
+        passwordChoice.choose(reply.oneKeyId, username, [...oneKeyIds], signal)
+          .then((answers) => {
+            if (answers) {
+              onPasswordChoice?.({
+                kind: 'onekey', oneKeyId: reply.oneKeyId, remember: reply.remember === true,
+              });
+              resolve(answers);
+              return;
+            }
+            if (!live()) { resolve(null); return; }
+            passwordChoice.clear();
+            askSsh(event, id, challenge, signal, passwordChoice, ownsSession, onPasswordChoice, false)
+              .then(resolve, () => resolve(null));
+          }, () => {
+            passwordChoice.clear();
+            if (!live()) resolve(null);
+            else askSsh(event, id, challenge, signal, passwordChoice, ownsSession, onPasswordChoice, false)
+              .then(resolve, () => resolve(null));
+          });
+        return;
+      }
+      if (reply && username !== null && Array.isArray(reply.answers)) {
+        passwordChoice?.clear();
+        onPasswordChoice?.({
+          kind: 'manual', password: reply.answers[0], remember: reply.remember === true,
+        });
+        resolve(reply.answers);
+        return;
+      }
+      if (Array.isArray(reply) && username !== null) passwordChoice?.clear();
+      resolve(reply);
     };
     const abort = () => finish(null);
-    sshPrompt = { id, token, frame: event.senderFrame, count: challenge.prompts.length, finish };
+    sshPrompt = {
+      id, token, frame: event.senderFrame, count: challenge.prompts.length, finish,
+      oneKeyIds, passwordUsername: username,
+    };
     signal.addEventListener('abort', abort, { once: true });
-    try { event.sender.send(IPC.SSH_PROMPT, id, { token, ...challenge }); } catch { abort(); }
+    try {
+      event.sender.send(IPC.SSH_PROMPT, id, {
+        token, ...challenge, ...(oneKeys.length ? { oneKeys } : {}),
+      });
+    } catch { abort(); }
   });
 }
 
@@ -542,6 +858,23 @@ ipcMain.handle(IPC.SSH_REPLY, (event, id, token, answers) => {
   if (!isOwnFrame(event)) return false;
   const prompt = sshPrompt;
   if (!prompt || prompt.id !== id || prompt.token !== token || prompt.frame !== event.senderFrame) return false;
+  if (answers !== null && !Array.isArray(answers)) {
+    if (!answers || typeof answers !== 'object' || !prompt.passwordUsername) return false;
+    const keys = Object.keys(answers).sort().join(',');
+    if (keys === 'oneKeyId,remember' && typeof answers.oneKeyId === 'string'
+        && typeof answers.remember === 'boolean' && prompt.oneKeyIds.has(answers.oneKeyId)) {
+      prompt.finish({ oneKeyId: answers.oneKeyId, remember: answers.remember });
+      return true;
+    }
+    if (keys === 'answers,remember' && Array.isArray(answers.answers)
+        && answers.answers.length === prompt.count && typeof answers.remember === 'boolean'
+        && answers.answers.every((x) => typeof x === 'string'
+          && Buffer.byteLength(x, 'utf8') <= 4096 && !/[\x00\r\n]/.test(x))) {
+      prompt.finish(answers);
+      return true;
+    }
+    return false;
+  }
   if (answers !== null && (!Array.isArray(answers) || answers.length !== prompt.count
     || answers.some(x => typeof x !== 'string' || Buffer.byteLength(x, 'utf8') > 4096 || /[\x00\r\n]/.test(x)))) return false;
   prompt.finish(answers);
@@ -586,6 +919,7 @@ const agentIpc = registerAgentIpc({
   getScreenLock: () => screenLock,
   sftpTransfers,
   entryTextWrite,
+  onSerialRunStart: (entry) => clearSerialPasswordPrompt(entry),
 });
 
 function abortSftpTransfer(wcId, sessionId = null) {
@@ -1323,6 +1657,7 @@ ipcMain.handle(IPC.MODEM_START, async (event, id, protocol, direction) => {
     finished: false, notified: false, direction, protocol,
   };
   modemStates.set(wcId, st);
+  if (entry.kind === 'serial') clearSerialPasswordPrompt(entry);
   const stillMine = () => isOwnFrame(event)
     && modemStates.get(wcId) === st && sessions.get(id) === entry
     && !(entry.builtinSsh && entry.sshStarting);
@@ -1708,6 +2043,7 @@ function publishLockState(state) {
     // Pending or recovering built-in SSH connections must not outlive the lock;
     // already-established shells otherwise keep running.
     for (const [id2, entry2] of [...sessions.entries()]) {
+      if (entry2.kind === 'serial') clearSerialPasswordPrompt(entry2);
       if (entry2.builtinSsh && entry2.sshStarting) {
         if (entry2.sshRecovering) entry2.pty.kill();
         destroySession(id2);

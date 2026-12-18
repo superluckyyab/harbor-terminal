@@ -19,7 +19,7 @@ function localUserName() {
 }
 
 async function createRuntime({
-  descriptor, request, verifyHost, ask, oneKeyAnswers, revalidateSerial,
+  descriptor, request, verifyHost, ask, oneKeyAnswers, oneKeyRejected, onAuthSuccess, revalidateSerial,
 }) {
   // Legacy (non-UTF-8) encodings are only honored for PTY kinds on
   // platforms with raw PTY bytes (validated in resolveSession); ConPTY is
@@ -48,7 +48,9 @@ async function createRuntime({
         || (process.platform === 'win32' ? '\\\\.\\pipe\\openssh-ssh-agent' : undefined),
       verifyHost,
       ask,
-      oneKeyAnswers: typeof request.oneKeyId === 'string' ? oneKeyAnswers : undefined,
+      oneKeyAnswers,
+      oneKeyRejected,
+      onAuthSuccess,
     });
   } else if (descriptor.executable) {
     // local / ssh / sftp / tmux / tunnel: PTY-backed interactive process;

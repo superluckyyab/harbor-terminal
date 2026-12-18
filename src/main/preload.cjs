@@ -147,6 +147,23 @@ contextBridge.exposeInMainWorld('harbor', {
   onSshPrompt: (id, cb) => subscribe(IPC.SSH_PROMPT, id, cb),
   onSshPromptClosed: (id, cb) => subscribe(IPC.SSH_PROMPT_CLOSED, id, cb),
   replySsh: (id, token, answers) => ipcRenderer.invoke(IPC.SSH_REPLY, id, token, answers),
+  setSerialPasswordState: (id, active, accountArmed) =>
+    ipcRenderer.invoke(IPC.SERIAL_PASSWORD_STATE, id, active === true, accountArmed === true),
+  onSerialPasswordPrompt: (id, cb) => subscribe(IPC.SERIAL_PASSWORD_PROMPT, id, cb),
+  replySerialPassword: (id, token, reply) => {
+    if (reply !== null && typeof navigator !== 'undefined'
+        && navigator.userActivation?.isActive === false) {
+      return Promise.reject(new Error('Sending a Serial password requires a user gesture'));
+    }
+    return ipcRenderer.invoke(IPC.SERIAL_PASSWORD_REPLY, id, token, reply);
+  },
+  onSerialPasswordResult: (id, cb) => subscribe(IPC.SERIAL_PASSWORD_RESULT, id, cb),
+  onOneKeyPasswordStatus: (cb) => {
+    if (typeof cb !== 'function') throw new Error('callback required');
+    const receive = (_event, id, result) => cb(id, result);
+    ipcRenderer.on(IPC.ONEKEY_PASSWORD_STATUS, receive);
+    return () => ipcRenderer.removeListener(IPC.ONEKEY_PASSWORD_STATUS, receive);
+  },
   // SFTP transfer dock events and cancel (token-scoped, one job per window).
   onSftpTransfer: (cb) => {
     if (typeof cb !== 'function') throw new Error('callback required');

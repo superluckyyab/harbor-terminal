@@ -657,6 +657,10 @@ function createAgentControl({
       return [...pending.values()].map(publicRow);
     },
 
+    isRunning(sessionId) {
+      return [...active.values()].some((run) => run.session.id === sessionId);
+    },
+
     destroy() {
       for (const p of pending.values()) {
         clearTimeout(p.timer);

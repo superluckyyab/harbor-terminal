@@ -197,6 +197,9 @@ test('entry kind/protocol compatibility map', () => {
   assert.equal(entryKindFor('local'), null);
   assert.equal(entryKindFor('sftp'), null);
   assert.ok(entryCompatible(sshEntry, 'ssh'));
+  assert.ok(entryCompatible(sshEntry, 'serial'));
+  assert.ok(entryCompatible(accEntry, 'serial'));
+  assert.ok(!entryCompatible(sshEntry, 'telnet'));
   assert.ok(!entryCompatible(sshEntry, 'tcp'));
 });
 

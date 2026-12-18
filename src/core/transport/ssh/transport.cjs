@@ -7,6 +7,7 @@
 // 'openssh' session choice still spawns the system client.
 const { Client } = require('ssh2');
 const { cleanText, createAuthHandler, endpoint } = require('./auth.cjs');
+const { createPasswordChoiceAttempt } = require('../../storage/onekey-password.cjs');
 const { EventEmitter } = require('node:events');
 const { Readable } = require('node:stream');
 
@@ -61,7 +62,10 @@ function asChildChannel(stream) {
 
 // remote: normalized {host,user,port,identityFile?,jump:{host,user,port}}
 // deps:  {term, home, localUser, agent, verifyHost(peer,key,signal), ask(challenge,signal)}
-function createSshTransport(remote, { term, home, localUser, agent, verifyHost, ask, oneKeyAnswers = async () => null }) {
+function createSshTransport(remote, {
+  term, home, localUser, agent, verifyHost, ask,
+  oneKeyAnswers = async () => null, oneKeyRejected = () => {}, onAuthSuccess = () => {},
+}) {
   const controller = new AbortController();
   const signal = controller.signal;
   const emitter = new EventEmitter();
@@ -73,10 +77,12 @@ function createSshTransport(remote, { term, home, localUser, agent, verifyHost, 
   let cols = 80, rows = 24;
   let mainClient = null;
   let exitCode = null, exitSignal = null;
+  const passwordAttempt = createPasswordChoiceAttempt((choice) => onAuthSuccess(remote, choice));
 
   function closeOnError(err) {
     if (closed) return;
     closed = true;
+    passwordAttempt.clear();
     if (!controller.signal.aborted) {
       controller.abort(err instanceof Error ? err : new Error('SSH session closed'));
     }
@@ -98,7 +104,9 @@ function createSshTransport(remote, { term, home, localUser, agent, verifyHost, 
 
   function makeAuth(peer) {
     return createAuthHandler(peer, remote, {
-      home, localUser, agent, ask, oneKeyAnswers, signal, closeOnError,
+      home, localUser, agent, ask, oneKeyAnswers, oneKeyRejected, signal, closeOnError,
+      onPasswordChoice: peer === remote ? (choice) => passwordAttempt.select(choice) : undefined,
+      onPasswordRejected: peer === remote ? passwordAttempt.reject : undefined,
     });
   }
 
@@ -107,6 +115,9 @@ function createSshTransport(remote, { term, home, localUser, agent, verifyHost, 
     const client = new Client();
     clients.push(client);
     const authHandler = makeAuth(peer);
+    client.once('ready', () => {
+      if (peer === remote) passwordAttempt.ready().catch(() => {});
+    });
     client.on('error', (err) => {
       if (err && err.level === 'agent') return; // missing/dead agent is nonfatal
       closeOnError(err);
