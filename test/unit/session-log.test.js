@@ -63,6 +63,20 @@ test('compact local log timestamps follow lines across chunks and midnight', asy
   assert.equal(log.bytesWritten, Buffer.byteLength(expected));
 });
 
+test('timestamped logs accept a burst of short lines and continue logging', async (t) => {
+  const { createTimestampedLog } = require('../../src/core/terminal/log.cjs');
+  const dir = await tmpdir();
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const log = createTimestampedLog(path.join(dir, 'burst.log'));
+  assert.equal(log.write('x\n'.repeat(32768)), true);
+  assert.equal(log.write('done'), true);
+  log.close();
+  await log.settled;
+  const lines = fs.readFileSync(log.path, 'utf8').split('\n');
+  assert.equal(lines.length, 32769);
+  assert.match(lines.at(-1), / done$/);
+});
+
 test('written bytes land exactly, in order', async () => {
   const dir = await tmpdir();
   try {

@@ -23,7 +23,7 @@ const fs = require('node:fs');
 const MAX_LOG_BYTES = 16 * 1024 * 1024;
 const MAX_PENDING_BYTES = 256 * 1024;
 
-function createSessionLog(filePath, deps = {}) {
+function createSessionLog(filePath, deps = {}, pendingLimit = MAX_PENDING_BYTES) {
   const openSync = deps.openSync || fs.openSync;
   const writeAsync = deps.write || fs.write;
   const closeSync = deps.closeSync || fs.closeSync;
@@ -110,7 +110,7 @@ function createSessionLog(filePath, deps = {}) {
       if (closing || closed || failed) return false;
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
       if (buf.length === 0) return true;
-      if (accepted + buf.length > MAX_LOG_BYTES || pending + buf.length > MAX_PENDING_BYTES) {
+      if (accepted + buf.length > MAX_LOG_BYTES || pending + buf.length > pendingLimit) {
         return false;
       }
       accepted += buf.length;
@@ -131,7 +131,9 @@ function createSessionLog(filePath, deps = {}) {
 // Terminal callbacks deliver decoded text in arbitrary chunks. Stamp only
 // the first text on a line, before the byte limits are applied.
 function createTimestampedLog(filePath, deps = {}) {
-  const log = createSessionLog(filePath, deps);
+  // Worst sustained expansion: "x\n" becomes "HH:mm:ss x\n".
+  // Reserve space for prefixes while keeping the file cap in actual bytes.
+  const log = createSessionLog(filePath, deps, 6 * MAX_PENDING_BYTES);
   const write = log.write;
   const now = deps.now || (() => new Date());
   let lineStart = true;
