@@ -2355,6 +2355,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       if (record.accountArm) record.accountArm.stop();
       record.exited = true;
       record.sessionReady = false;
+      record.logActive = false;
       record.serialToken = null;
       record.typedOutline?.altScreen();
       hints.reset();
