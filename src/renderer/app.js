@@ -2056,14 +2056,14 @@ function reconnectTab(id) {
   createTab(request, title, 'center', { displayTitle: t.displayTitle || t.title, color: t.color });
 }
 
-async function offerSerialPassword(record) {
+async function offerSerialPassword(record, afterSave = false) {
   const token = record.serialToken;
   const current = () => record.serialToken === token && !record.disposed && record.sessionReady
     && record === workbenchTargetRecord() && record.pane.matches('.active, .split-secondary')
     && !record.exited && !record.localMode && !record.readOnly
     && !record.takeoverActive && (!record.accountArm || record.accountArm.done)
     && !document.body.classList.contains('screen-is-locked');
-  if (!token || token === record.offeredToken || !current() || anyDialogOpen()) return;
+  if (!token || (!afterSave && token === record.offeredToken) || !current() || anyDialogOpen()) return;
   record.offeredToken = token;
   try {
     const { revision, store, credentials } = await window.harbor.readOneKeys();
@@ -2073,6 +2073,7 @@ async function offerSerialPassword(record) {
       .map(e => [e.id, e.user ? e.name + ' (' + e.user + ')' : e.name]);
     const device = record.request.path;
     if (!choices.length) {
+      if (afterSave) return;
       const manage = await promptDialog({ title: 'Serial password · OneKeys',
         note: device + ' requested a password. Save a password in an SSH OneKey or cancel to type it manually.',
         okLabel: 'Open OneKeys' });
@@ -5458,6 +5459,8 @@ initOneKeysUI({
   // A Manager save while New Session is open re-resolves the exact binding
   // unless the user already made an explicit manual choice.
   onSaved: () => {
+    const target = workbenchTargetRecord();
+    if (target?.serialToken) void offerSerialPassword(target, true);
     if (modalOverlay.open && !manualOneKey && loadedProfileName) applyBoundOneKey(loadedProfileName);
     else refreshOneKeySelect();
   },
