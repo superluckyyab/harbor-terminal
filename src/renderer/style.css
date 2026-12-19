@@ -196,9 +196,11 @@ body {
 #search-regex { font: bold 15px monospace; }
 #search-count { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 #search-input[aria-invalid="true"] { outline: 1px solid #ed7066; }
+/* FitAddon subtracts terminal padding. Keep the search track beside the scrollbar. */
+.terminal-host.searching .xterm { padding-right: 15px; }
+.terminal-host.searching .xterm-viewport { right: 15px; }
 .terminal-host:not(.search-hits) .xterm-decoration-overview-ruler { visibility: hidden; }
 .terminal-host.search-hits .xterm-decoration-overview-ruler {
-  z-index: 12; /* xterm raises its scrollbar to 11 while scrolling. */
   pointer-events: auto;
   cursor: pointer;
   background: rgba(128, 128, 128, .12);

@@ -2702,7 +2702,15 @@ function syncSearchTarget() {
   if (target && !target.pane.matches('.active, .split-secondary')) target = centerTabs.get(activeId) ?? null;
   if (target === searchTarget) return;
   clearSearch();
+  if (searchTarget && !searchTarget.disposed) {
+    searchTarget.termHost.classList.remove('searching');
+    if (searchTarget.termHost.clientWidth) searchTarget.fit.fit();
+  }
   searchTarget = target;
+  if (target) {
+    target.termHost.classList.add('searching');
+    if (target.termHost.clientWidth) target.fit.fit();
+  }
   if (target && searchInput.value) doSearch('refresh');
 }
 
