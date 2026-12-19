@@ -903,20 +903,27 @@ async function startLog(event, id, entry) {
   return { canceled: false, started: true };
 }
 
+function openAutoLog(id, entry, settings) {
+  verifyLogDirectory(settings);
+  const file = path.join(settings.directory, autoLogFileName(new Date(), crypto.randomUUID()));
+  const log = createSessionLog(file, {
+    onError: (err) => { if (entry.log === log) stopLog(id, entry, `auto-log failed: ${err.message}`); },
+  });
+  return log;
+}
+
+function attachAutoLog(id, entry, log) {
+  entry.log = log;
+  entry.autoLogging = true;
+  notifyLog(id, entry, { state: 'started', auto: true });
+}
+
 function startAutoLog(id, entry) {
   if (!autoLog.enabled || entry.autoShell || entry.log || entry.logStarting) return;
   try {
-    verifyLogDirectory(autoLog);
-    const file = path.join(autoLog.directory, autoLogFileName(new Date(), crypto.randomUUID()));
-    const log = createSessionLog(file, {
-      onError: (err) => { if (entry.log === log) stopLog(id, entry, `auto-log failed: ${err.message}`); },
-    });
-    entry.log = log;
-    entry.autoLogging = true;
-    notifyLog(id, entry, { state: 'started', auto: true });
+    attachAutoLog(id, entry, openAutoLog(id, entry, autoLog));
   } catch (err) {
     notifyLog(id, entry, { state: 'stopped', reason: `auto-log file could not be created: ${err.message}` });
-    return err.message;
   }
 }
 
@@ -948,23 +955,29 @@ ipcMain.handle(IPC.SESSION_AUTO_LOG, async (event, action) => {
       if (!isOwnFrame(event) || pick.canceled || !pick.filePaths?.length) return { canceled: true };
       next = { enabled: true, ...pinLogDirectory(pick.filePaths[0]) };
     }
-    if (next.enabled) {
-      verifyLogDirectory(next);
-      // Test exclusive creation before retiring any active log, including on Windows ACLs.
-      const probe = path.join(next.directory, autoLogFileName(new Date(), crypto.randomUUID()));
-      fs.writeFileSync(probe, '', { flag: 'wx', mode: 0o600 });
-      fs.unlinkSync(probe);
+    // Open the actual replacement logs before releasing any current files.
+    const replacements = [];
+    try {
+      if (next.enabled) {
+        verifyLogDirectory(next);
+        fs.accessSync(next.directory, fs.constants.W_OK);
+      }
+      for (const [id, entry] of sessions.entries()) {
+        if (entry.webContentsId !== event.sender.id || entry.autoShell || entry.logStarting) continue;
+        if (entry.log && !entry.autoLogging) continue;
+        const log = next.enabled ? openAutoLog(id, entry, next) : null;
+        replacements.push({ id, entry, log });
+      }
+      saveAutoLog(autoLogFile, next);
+    } catch (err) {
+      for (const { log } of replacements) log?.close();
+      throw err;
     }
-    saveAutoLog(autoLogFile, next);
     autoLog = next;
-    let failure;
-    for (const [id, entry] of sessions.entries()) {
-      if (entry.webContentsId !== event.sender.id) continue;
+    for (const { id, entry, log } of replacements) {
       if (entry.autoLogging) stopLog(id, entry, 'auto-logging settings changed');
-      const error = startAutoLog(id, entry);
-      if (error) failure = error;
+      if (log) attachAutoLog(id, entry, log);
     }
-    if (failure) throw new Error(`Some session logs could not start: ${failure}`);
     return { enabled: next.enabled, directory: next.directory };
   } finally {
     autoLogBusy = false;
