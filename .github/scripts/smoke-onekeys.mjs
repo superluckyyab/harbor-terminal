@@ -125,4 +125,46 @@ export async function smokeOnekeys({ cdp, evaluate, waitFor, capture, fixture, p
   })()`));
   await waitFor('one additional fixture authentication', () => fixture.authentications === expectedAuthentications);
   assert.equal(fixture.authentications, expectedAuthentications, 'saved password logged in without manual auth');
+  const pane = '#terminal-area .pane.active';
+  const sessionId = await evaluate(`document.querySelector('${pane}').dataset.sessionId`);
+  fixture.disconnectLatest();
+  await waitFor('disconnected SSH tab retained', () => evaluate(
+    `document.querySelector('${pane} .reconnect-banner')?.hidden === false`));
+  await evaluate(`document.querySelector('${pane} .xterm textarea').focus()`);
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
+  await waitFor('Enter reconnects in place with original scrollback', () => evaluate(`(() => {
+    const tab = document.querySelector('${pane}');
+    return tab.dataset.sessionId === ${JSON.stringify(sessionId)}
+      && tab.querySelector('.reconnect-banner').hidden
+      && tab.querySelector('.xterm-rows').textContent.split('__fixture_ssh_ready__').length === 3;
+  })()`));
+  assert.equal(fixture.authentications, expectedAuthentications + 1);
+
+  const terminal = `document.querySelector('${pane}')`;
+  const enter = async () => {
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
+  };
+  await evaluate(`${terminal}.querySelector('textarea').focus()`);
+  for (const command of ['hint first', 'hint second']) {
+    await cdp('Input.insertText', { text: command });
+    await enter();
+    await waitFor('echoed ' + command, () => evaluate(
+      `${terminal}.querySelector('.xterm-rows').textContent.includes('${command}')`));
+  }
+  await cdp('Input.insertText', { text: 'hint' });
+  await waitFor('two per-tab history options', () => evaluate(
+    `${terminal}.querySelectorAll('.command-hints button').length === 2`));
+  await trustedClick(pane + ' .command-hints button');
+  await waitFor('selected suffix echoed without submitting', () => evaluate(
+    `${terminal}.querySelector('.xterm-rows').textContent.split('hint second').length === 3`));
+  const stamp = await evaluate(`(() => {
+    const row = [...${terminal}.querySelectorAll('.xterm-rows > div')].find(r => r.textContent.includes('1700000000'));
+    const rect = row.getBoundingClientRect();
+    return { x: rect.left + 20, y: rect.top + rect.height / 2 };
+  })()`);
+  await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...stamp });
+  await waitFor('timestamp hover shows local date', () => evaluate(
+    `${terminal}.querySelector('.timestamp-hint:not([hidden])')?.textContent.startsWith('2023-11-')`));
 }

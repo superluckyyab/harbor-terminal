@@ -20,6 +20,7 @@ import { initScreenLockUI } from './screen-lock-ui.mjs';
 import { initSshAuth } from './ssh-auth-ui.mjs';
 import { attachShellOutline } from './shell-outline.mjs';
 import { createTypedCommandRecorder } from './typed-outline.mjs';
+import { wireTerminalHints } from './terminal-hints.mjs';
 import { createAgentSentView } from './agent-sent-view.mjs';
 import { createAgentResultView } from './agent-result-view.mjs';
 import { installDockResizers, fontShortcut, normalizeFontSize, DEFAULT_FONT_SIZE, TERMINAL_FONT_KEY, cleanDockTabs, DOCK_TAB_KEY } from './workbench.mjs';
@@ -50,6 +51,11 @@ const profileSelect = $('profile-select');
 const profileNameInput = $('profile-name');
 const searchBar = $('search-bar');
 const searchInput = $('search-input');
+const searchRegex = $('search-regex');
+const searchCount = $('search-count');
+const searchLimit = 5000;
+let searchTarget = null;
+let searchTimer;
 const splitBtn = $('btn-split');
 const modalOverlay = $('modal-overlay');
 const emptyState = $('empty-state');
@@ -1605,6 +1611,7 @@ function workbenchTargetRecord() {
 function setWorkbenchTarget(id) {
   if (workbenchTargetId === id) return;
   workbenchTargetId = id;
+  syncSearchTarget();
   rebuildOutline();
 }
 
@@ -1899,9 +1906,7 @@ function refreshDropTargets() {
       t.termHost.dataset.dropSession = t.id;
       t.termHost.title = t.kind === 'sftp'
         ? 'Drop files or folders to upload via SFTP'
-        : t.request?.sshClient === 'builtin'
-          ? 'Drop regular files to upload via ZMODEM to the remote login directory; run rz first to use the shell directory'
-          : 'System OpenSSH: run rz in this terminal before dropping files, or choose Built-in SSH';
+        : 'Drop regular files at an empty shell prompt to run rz in the current directory';
     } else if (t.termHost.dataset.fileDrop) {
       delete t.termHost.dataset.fileDrop;
       delete t.termHost.dataset.dropSession;
@@ -1964,6 +1969,7 @@ function layoutPanes() {
       });
     }
   }
+  syncSearchTarget();
   quickBar?.updateTarget(); // after bottom .active classes settle
   refreshDropTargets();
   updateBottomTakeover();
@@ -2041,9 +2047,52 @@ function disposeTab(id, zone = 'center') {
 function reconnectTab(id) {
   const t = centerTabs.get(id);
   if (!t || t.disposed || !t.exited || !t.request) return;
+  if (t.retryConnection) {
+    void t.retryConnection();
+    return;
+  }
   const { request, title } = { request: t.request, title: t.title };
   disposeTab(id); // frees the slot so the bound is respected
   createTab(request, title, 'center', { displayTitle: t.displayTitle || t.title, color: t.color });
+}
+
+async function offerSerialPassword(record, afterSave = false) {
+  const token = record.serialToken;
+  const current = () => record.serialToken === token && !record.disposed && record.sessionReady
+    && record === workbenchTargetRecord() && record.pane.matches('.active, .split-secondary')
+    && !record.exited && !record.localMode && !record.readOnly
+    && !record.takeoverActive && (!record.accountArm || record.accountArm.done)
+    && !document.body.classList.contains('screen-is-locked');
+  if (!token || (!afterSave && token === record.offeredToken) || !current() || anyDialogOpen()) return;
+  record.offeredToken = token;
+  try {
+    const { revision, store, credentials } = await window.harbor.readOneKeys();
+    if (!current() || anyDialogOpen()) return;
+    const saved = new Set(credentials.filter(c => c.hasPassword).map(c => c.id));
+    const choices = (store?.entries ?? []).filter(e => saved.has(e.id))
+      .map(e => [e.id, e.user ? e.name + ' (' + e.user + ')' : e.name]);
+    const device = record.request.path;
+    if (!choices.length) {
+      if (afterSave) return;
+      const manage = await promptDialog({ title: 'Serial password · OneKeys',
+        note: device + ' requested a password. Save a password in an SSH OneKey or cancel to type it manually.',
+        okLabel: 'Open OneKeys' });
+      if (manage && current()) openManager();
+      return;
+    }
+    const entryId = await promptDialog({
+      title: 'Serial password · OneKeys',
+      note: 'Send the selected password and Enter once to ' + device + '. Cancel to type manually.',
+      choices: [['', 'Choose a saved password…'], ...choices], okLabel: 'Send password',
+    });
+    if (!entryId || !current()) return;
+    const sent = await window.harbor.sendSerialPassword(record.id, token, revision, entryId);
+    if (!sent) setStatus('Serial password was not sent. Check the current prompt.', true);
+  } catch {
+    setStatus('OneKey unavailable. Check the serial prompt and type the password manually.', true);
+  } finally {
+    if (current() && !anyDialogOpen()) record.term.focus();
+  }
 }
 
 async function createTab(request, title, zone = 'center', uiOpts = {}) {
@@ -2057,6 +2106,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     return null;
   }
   const id = crypto.randomUUID().replace(/-/g, '');
+  const networkTab = zone === 'center' && ['ssh', 'sftp', 'tcp', 'telnet'].includes(request.type);
   const parentEl = zone === 'bottom' ? bottomAreaEl : areaEl;
   const listEl = zone === 'bottom' ? bottomTabsEl : tabsEl;
 
@@ -2127,6 +2177,8 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   listEl.appendChild(li);
 
   const term = new Terminal({
+    allowProposedApi: true, // SearchAddon uses registerDecoration for highlighted matches.
+    overviewRuler: { width: 15 },
     fontFamily: 'Menlo, Consolas, "SF Mono", monospace',
     fontSize: terminalFontSize,
     lineHeight: 1.25,
@@ -2134,7 +2186,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     theme: THEMES[currentTheme].term,
   });
   const fit = new FitAddon();
-  const search = new SearchAddon();
+  const search = new SearchAddon({ highlightLimit: searchLimit });
   term.loadAddon(fit);
   term.loadAddon(search);
   term.open(termHost);
@@ -2150,6 +2202,8 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     agentControl: initialAgentControl,
     takeoverActive: false,
   };
+  wireSearch(record);
+  const hints = wireTerminalHints(record);
   if (['local', 'ssh', 'tmux'].includes(record.kind)) {
     try {
       record.shellOutline = attachShellOutline(term, () => {
@@ -2267,16 +2321,24 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   record.cleanupFns.push(
     window.harbor.onLogState(id, (state) => {
       if (record.disposed) return;
-      if (state.state === 'stopped') {
+      if (state.state === 'started') {
+        record.logActive = true;
+        refreshDocks();
+      } else if (state.state === 'stopped') {
         record.logActive = false;
         setStatus(`Session output log stopped — ${state.reason || 'closed'}.`);
         refreshDocks();
       }
     }),
-    window.harbor.onData(id, (data) => {
+    window.harbor.onData(id, (data, serialToken) => {
       if (record.disposed) return;
+      // xterm can fire onWriteParsed synchronously after keyboard input.
+      record.typedOutline?.output(data);
       term.write(data);
-      if (record.typedOutline) record.typedOutline.output(data);
+      if (record.kind === 'serial') {
+        record.serialToken = serialToken;
+        if (serialToken) void offerSerialPassword(record);
+      }
       // An armed trigger sees decoded output only — never screen content,
       // never input, never another session.
       const trig = record.sendTrigger;
@@ -2296,6 +2358,14 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       if (record.accountArm) record.accountArm.stop();
       record.exited = true;
       record.sessionReady = false;
+      record.logActive = false;
+      record.serialToken = null;
+      record.typedOutline?.altScreen();
+      hints.reset();
+      if (networkTab) {
+        // A dead full-screen program cannot restore the normal buffer itself.
+        term.write('\x1b[?47l\x1b[!p\x1b[?2004l');
+      }
       record.agentResultView?.clear();
       record.takeoverActive = false;
       if (id === activeId) updateCtxRow();
@@ -2397,6 +2467,8 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   term.onData((data) => {
     if (!record.disposed && record.sessionReady && !record.exited
         && !record.localMode && !record.readOnly) {
+      hints.reset();
+      record.serialToken = null;
       // Keyboard input is never recorded while a full-screen program owns
       // the alternate buffer (its own screen updates would echo garbage).
       if (record.typedOutline && term.buffer.active.type === 'normal') {
@@ -2432,10 +2504,13 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     }
   });
   term.attachCustomKeyEventHandler((e) => {
+    if (hints.handleKey(e)) return false;
+    if ((e.ctrlKey || e.metaKey) && e.key?.toLowerCase() === 'f') return false;
     // Enter on a disconnected center session triggers reconnect; swallow it
     // so it can't leak into the dead PTY.
     if (zone === 'center' && record.exited && e.type === 'keydown' && e.key === 'Enter') {
-      reconnectTab(id);
+      e.preventDefault();
+      if (!e.repeat) reconnectTab(id);
       return false;
     }
     if (record.localMode) {
@@ -2506,6 +2581,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     if (!record.disposed) {
       senderTargetId = id;
       setWorkbenchTarget(id);
+      if (record.serialToken) void offerSerialPassword(record);
       updateSenderTarget();
       rebuildOutline();
     }
@@ -2557,7 +2633,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     }),
     () => sshAuth.close(id, null),
   );
-  try {
+  async function startConnection() {
     const result = await window.harbor.createSession(id, request);
     if (record.disposed) {
       window.harbor.close(id).catch(() => {});
@@ -2588,6 +2664,47 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     } else {
       window.harbor.close(id).catch(() => {});
     }
+  }
+
+  function showConnectionError(err) {
+    if (record.disposed) return;
+    record.accountArm?.stop();
+    record.exited = true;
+    record.sessionReady = false;
+    record.typedOutline?.altScreen();
+    nameSpan.textContent = record.title + ' (disconnected)';
+    banner.querySelector('.banner-title').textContent = 'Connection failed';
+    banner.hidden = false;
+    setStatus('Failed to connect to ' + record.title + ': ' + (err.message || err), true);
+    refreshDocks();
+  }
+
+  // Keep the xterm instance, its scrollback and tab position. Main retires
+  // the previous transport before the renderer can request another one.
+  if (networkTab) record.retryConnection = async () => {
+    if (record.connecting || record.disposed || !record.exited) return;
+    record.connecting = true;
+    record.exited = false;
+    banner.hidden = true;
+    nameSpan.textContent = record.title + ' (connecting)';
+    term.write('\r\n\x1b[90m[reconnecting…]\x1b[0m\r\n');
+    refreshDocks();
+    try {
+      await startConnection();
+      if (record.disposed) return;
+      if (record.sessionReady) window.harbor.resize(id, term.cols, term.rows).catch(() => {});
+      refreshDocks();
+    } catch (err) {
+      showConnectionError(err);
+    } finally {
+      record.connecting = false;
+      if (!record.disposed && activeId === id && !anyDialogOpen()) term.focus();
+    }
+  };
+
+  try {
+    await startConnection();
+    if (record.disposed) return null;
     if (zone === 'bottom') {
       bottomActiveId = id;
       senderTargetId = id;
@@ -2618,6 +2735,11 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     refreshDocks();
     return id;
   } catch (err) {
+    if (networkTab && !record.disposed) {
+      showConnectionError(err);
+      selectTab(id);
+      return null;
+    }
     setStatus(`Failed to start ${title}: ${err.message || err}`, true);
     window.harbor.close(id).catch(() => {});
     disposeTab(id, zone);
@@ -2627,30 +2749,105 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
 
 // ---------- search ----------
 
-function activeSearch() {
-  const t = centerTabs.get(activeId);
-  return t && !t.disposed ? t.search : null;
+const searchDecorations = {
+  matchBackground: '#966500',
+  matchBorder: '#ffce51',
+  matchOverviewRuler: '#ffce51',
+  activeMatchBackground: '#007b82',
+  activeMatchBorder: '#52f5ff',
+  activeMatchColorOverviewRuler: '#52f5ff',
+};
+
+function wireSearch(record) {
+  const { term, search, termHost } = record;
+  search.onDidChangeResults(({ resultIndex, resultCount }) => {
+    if (record !== searchTarget || !searchInput.value || searchInput.hasAttribute('aria-invalid')) return;
+    termHost.classList.toggle('search-hits', resultCount > 0);
+    const total = resultCount === searchLimit ? searchLimit + '+' : String(resultCount);
+    searchCount.textContent = resultIndex < 0 ? total : (resultIndex + 1) + ' / ' + total;
+  });
+  const ruler = termHost.querySelector('.xterm-decoration-overview-ruler');
+  ruler.title = 'Click or drag to jump through terminal history';
+  const jump = (e) => {
+    const rect = ruler.getBoundingClientRect();
+    const length = term.buffer.active.length;
+    const row = (e.clientY - rect.top) / rect.height * length;
+    let line = Math.floor(row);
+    // The ruler paints 6–12px tall marks, often much taller than a row.
+    // SearchAddon 0.16 exposes counts publicly but only its decorations
+    // retain the live marker lines as the buffer scrolls.
+    let distance = 7 * length / rect.height;
+    for (const { decoration } of search._decorationManager?._highlightDecorations ?? []) {
+      const candidate = decoration.marker.line;
+      if (candidate >= 0 && Math.abs(candidate - row) < distance) {
+        distance = Math.abs(candidate - row);
+        line = candidate;
+      }
+    }
+    term.scrollToLine(Math.max(0, line - Math.floor(term.rows / 2)));
+  };
+  ruler.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    ruler.setPointerCapture(e.pointerId);
+    jump(e);
+  });
+  ruler.addEventListener('pointermove', (e) => {
+    if (ruler.hasPointerCapture(e.pointerId)) jump(e);
+  });
+}
+
+function clearSearch() {
+  clearTimeout(searchTimer);
+  searchCount.textContent = '';
+  searchInput.removeAttribute('aria-invalid');
+  if (!searchTarget || searchTarget.disposed) return;
+  searchTarget.search.clearDecorations();
+  if (searchTarget.termHost.classList.contains('search-hits')) searchTarget.term.clearSelection();
+  searchTarget.termHost.classList.remove('search-hits');
+}
+
+function syncSearchTarget() {
+  let target = searchBar.hidden ? null : workbenchTargetRecord();
+  if (target && !target.pane.matches('.active, .split-secondary')) target = centerTabs.get(activeId) ?? null;
+  if (target === searchTarget) return;
+  clearSearch();
+  searchTarget = target;
+  if (target && searchInput.value) doSearch('refresh');
 }
 
 function toggleSearch(show) {
   const visible = show ?? searchBar.hidden;
   searchBar.hidden = !visible;
+  const previous = searchTarget;
+  syncSearchTarget();
   if (visible) {
     searchInput.focus();
     searchInput.select();
   } else {
-    const t = centerTabs.get(activeId);
-    if (t && !t.disposed) t.term.focus();
+    clearSearch();
+    if (previous && !previous.disposed) previous.term.focus();
   }
 }
 
 function doSearch(direction) {
-  const s = activeSearch();
+  clearTimeout(searchTimer);
   const q = searchInput.value;
-  if (!s || !q) return;
-  try {
-    if (direction === 'next') s.findNext(q); else s.findPrevious(q);
-  } catch { /* no match */ }
+  if (!searchTarget || !q) return clearSearch();
+  const regex = searchRegex.getAttribute('aria-pressed') === 'true';
+  if (regex) {
+    try { new RegExp(q, 'gi'); } catch {
+      clearSearch();
+      searchInput.setAttribute('aria-invalid', 'true');
+      searchCount.textContent = 'Invalid regex';
+      return;
+    }
+  }
+  searchInput.removeAttribute('aria-invalid');
+  const options = { regex, incremental: direction === 'refresh', decorations: searchDecorations };
+  const { search } = searchTarget;
+  if (direction === 'prev') search.findPrevious(q, options);
+  else search.findNext(q, options);
 }
 
 // ---------- menus ----------
@@ -2671,7 +2868,7 @@ function setLocalMode(record, on) {
     // Entering read-only browsing leaves any sync channel and disarms the
     // account arm — input paths are shut, not just hidden.
     if (record.syncChannel) { record.syncChannel = null; updateSyncBadge(record); }
-    if (record.accountArm) record.accountArm.stop();
+      if (record.accountArm) record.accountArm.stop();
     cancelSendTrigger(record);
     cancelSenderJobFor(record.id);
     if (autoZState?.sessionId === record.id) {
@@ -3945,17 +4142,9 @@ const menuActions = {
   closeTabsRight: () => closeTabsRight(),
   toggleAutoLog: async () => {
     try {
-      const st = await window.harbor.autoLog('status');
-      if (st.enabled) {
-        const r = await window.harbor.autoLog('disable');
-        setStatus(r.disabled
-          ? 'Auto-logging off — files already recording keep going until the session ends or you stop their log.'
-          : 'Auto-logging was already off.');
-      } else {
-        const r = await window.harbor.autoLog('enable');
-        if (r.canceled) return;
-        setStatus(`Auto-logging on — new sessions record to ${r.directory}.`);
-      }
+      const r = await window.harbor.autoLog('configure');
+      if (r.canceled) return;
+      setStatus(r.enabled ? `Auto-logging on — folder: ${r.directory}` : 'Auto-logging off.');
     } catch (err) {
       setStatus(`Auto-logging: ${err.message}`, true);
     }
@@ -4397,7 +4586,19 @@ $('btn-find2').addEventListener('click', () => toggleSearch());
 $('search-close').addEventListener('click', () => toggleSearch(false));
 $('search-next').addEventListener('click', () => doSearch('next'));
 $('search-prev').addEventListener('click', () => doSearch('prev'));
+searchInput.addEventListener('input', () => {
+  clearTimeout(searchTimer);
+  if (!searchInput.value) return clearSearch();
+  searchTimer = setTimeout(() => doSearch('refresh'), 100);
+});
+searchRegex.addEventListener('click', () => {
+  searchRegex.setAttribute('aria-pressed', String(searchRegex.getAttribute('aria-pressed') !== 'true'));
+  clearSearch();
+  doSearch('refresh');
+  searchInput.focus();
+});
 searchInput.addEventListener('keydown', (e) => {
+  if (e.isComposing) return;
   if (e.key === 'Enter') doSearch(e.shiftKey ? 'prev' : 'next');
   if (e.key === 'Escape') toggleSearch(false);
 });
@@ -4560,6 +4761,10 @@ zBarDismiss.addEventListener('click', clearAutoZBar);
 window.harbor.onAutoZ((m) => {
   if (!m || typeof m !== 'object') return;
   if (autoZState && !isAutoZEventCurrent(autoZState, m)) return;
+  if (m.phase === 'done' && autoZState?.directDrop) {
+    autoZState = null;
+    return;
+  }
   if (m.phase === 'offer') {
     const t = autoZOfferable(m.sessionId);
     if (!t) return; // no eligible live pane — leave the offer to expire quietly
@@ -4568,7 +4773,8 @@ window.harbor.onAutoZ((m) => {
     if (t.accountArm && !t.accountArm.done) t.accountArm.stop();
     if (senderJob && senderJob.targetId === t.id) cancelSenderJobFor(t.id);
     if (t.syncChannel) { t.syncChannel = null; updateSyncBadge(t); }
-    autoZState = { token: m.token, sessionId: m.sessionId, direction: m.direction };
+    autoZState = { token: m.token, sessionId: m.sessionId, direction: m.direction, directDrop: m.directDrop };
+    if (m.directDrop) return; // The Transfer dock owns direct-drop progress and cancellation.
     transferDock.dismissFinished(); // a completed SFTP row yields to this bar
     zBarText.textContent = m.direction === 'send'
       ? `${m.endpoint} requests a ZMODEM upload: drop files (Skip) or choose files.`
@@ -4819,6 +5025,7 @@ $('dock-tab-sender').addEventListener('click', () => {
   $('dock-tab-shell').classList.remove('active');
   $('sender-view').hidden = false;
   $('bottom-shell-view').hidden = true;
+  layoutPanes();
   updateSenderTarget();
 });
 $('dock-tab-shell').addEventListener('click', () => {
@@ -5253,6 +5460,8 @@ initOneKeysUI({
   // A Manager save while New Session is open re-resolves the exact binding
   // unless the user already made an explicit manual choice.
   onSaved: () => {
+    const target = workbenchTargetRecord();
+    if (target?.serialToken) void offerSerialPassword(target, true);
     if (modalOverlay.open && !manualOneKey && loadedProfileName) applyBoundOneKey(loadedProfileName);
     else refreshOneKeySelect();
   },
@@ -5363,6 +5572,7 @@ const screenLockUI = initScreenLockUI({
     senderInput.value = '';
     senderFromPaste = false;
     for (const rec of [...centerTabs.values(), ...bottomTabs.values()]) {
+      rec.serialToken = null;
       rec.agentSentView?.clear();
       rec.agentResultView?.clear();
       rec.takeoverActive = false;

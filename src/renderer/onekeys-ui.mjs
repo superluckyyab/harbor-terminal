@@ -84,7 +84,8 @@ function okmError(msg) {
 }
 
 const CRED_TIP = 'Saved credentials are encrypted by the OS credential store '
-  + 'and auto-answered by the built-in SSH client only. The selected identity '
+  + 'and auto-answered by the built-in SSH client only. At a serial password prompt, '
+  + 'you can select a saved password to send once. The selected identity '
   + 'file is read by SSH itself at connect time — Harbor stores just its path.';
 
 const OS_LABEL = { linux: '⌥ Linux', macos: '⌘ macOS', windows: '⊞ Windows' };

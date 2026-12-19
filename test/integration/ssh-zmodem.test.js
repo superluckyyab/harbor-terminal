@@ -164,6 +164,8 @@ test('arbiter: rz (ZRINIT) → no writes before consent; send 2 files incl empty
   assert.deepEqual(store['a.bin'], payload);
   assert.deepEqual(store['empty.bin'], Buffer.alloc(0));
   assert.ok(h.done.ok && h.done.sent === payload.length, JSON.stringify(h.done));
+  h.peerWrite(Buffer.from('prompt$ '));
+  assert.equal(Buffer.concat(h.texts).toString(), 'prompt$ ');
   assert.ok(!h.writes.some((w) => w.includes('rz', 0, 'latin1')));
   h.arb.dispose();
 });

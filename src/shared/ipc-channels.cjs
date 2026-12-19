@@ -6,6 +6,7 @@
 module.exports = Object.freeze({
   SESSION_CREATE: 'session:create',
   SESSION_WRITE: 'session:write',
+  SERIAL_PASSWORD: 'serial:password',
   SESSION_SCHEDULED_WRITE: 'session:scheduled-write',
   SESSION_RESIZE: 'session:resize',
   SESSION_CLOSE: 'session:close',

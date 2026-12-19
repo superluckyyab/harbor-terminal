@@ -28,6 +28,7 @@ function createSocketTransport(descriptor) {
 
   const socket = net.connect({ host: descriptor.host, port: descriptor.port });
   socket.setNoDelay(true);
+  socket.setKeepAlive(true, 15000);
   timer = setTimeout(() => {
     finish(1, null, `\r\n\x1b[31m[connect timed out after ${CONNECT_TIMEOUT_MS / 1000}s]\x1b[0m\r\n`);
   }, CONNECT_TIMEOUT_MS);

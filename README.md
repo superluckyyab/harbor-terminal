@@ -22,7 +22,9 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   duplicate, and properties actions. Successful center sessions are saved
   automatically, including manually opened local shells (up to 50 profiles);
   profiles contain endpoints only, never secrets.
-- In-terminal search (Ctrl/Cmd+F, previous/next)
+- In-terminal search (Ctrl/Cmd+F). Toggle `.*` for regular expressions,
+  use Enter / Shift+Enter to move between matches, or click the bright
+  marks on the right to jump through scrollback. Up to 5,000 hits are highlighted.
 - Outline bookmarks: mark the active buffer line and jump back to it.
   Commands typed in each terminal are kept in that terminal's own Outline,
   isolated from other tabs and published only after matching terminal echo
@@ -53,15 +55,18 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   Outline. Off by default, terminal screen contents are never shared with
   the CLI; see [docs/agent-cli.md](docs/agent-cli.md)
 - Focus Mode and per-dock View toggles
-- Disconnect banner with manual Enter/button reconnect per session
-- Drop regular files directly onto built-in SSH terminals for ZMODEM upload;
-  the fixed remote `rz` runs on a terminal-like dedicated channel of the
-  existing authenticated connection (with a plain exec-channel fallback) and
-  writes to the remote login directory. Start `rz` in the terminal first to
-  use its current directory. Explicit SFTP sessions support file and folder
-  uploads, including nested and empty folders; existing files are not
-  overwritten. System OpenSSH requires running `rz` in its terminal or
-  choosing Built-in SSH for direct drops.
+- SSH, SFTP, TCP and Telnet tabs retain scrollback on disconnect.
+  Press Enter or Reconnect to try again in the same tab, even after a failed retry.
+- Type two or more echoed characters to see up to six matching commands
+  from that tab. Select with ↑/↓ and Tab or click to complete, then Enter
+  to run. Esc dismisses suggestions.
+- Hover over a 10-, 13-, 16- or 19-digit Unix timestamp to see local time and UTC offset.
+- At a serial password prompt, choose a saved OneKey password and confirm
+  to send it once to the displayed port. Cancel to enter it manually.
+- Drop regular files onto an SSH terminal at an empty shell prompt.
+  After confirmation, Harbor sends `rz` to that terminal and uploads to
+  its current directory. Use Built-in SSH on Windows. Explicit SFTP
+  sessions support file and folder uploads, including empty folders.
 - Session management: endpoint-only saved sessions and bounded Recent history
   persist in `userData/sessions.v1.json` beside — but separate from — the
   OneKey vault; double-click/Enter open, group/rename/actions,
@@ -133,9 +138,12 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
 - Serial line settings: data bits 5-8, stop bits 1-2, parity none/even/odd,
   flow none/RTS-CTS/XON-XOFF (defaults 8-N-1); saved in serial profiles and
   workspaces (hardware itself untested in CI)
-- Manual session output logging: native pickers + warning, exclusive `wx`
-  file, output-only capture after enable (never typed input), 16 MiB cap,
-  stops on backpressure instead of stalling the terminal
+- Session → Auto-Logging… is off by default. Choose a folder to start
+  recording open and future sessions (except the startup shell). Harbor
+  remembers the setting and folder across restarts. Disable stops automatic
+  logs and retains the folder. Session Output Log… controls one session.
+  Logs capture output, including echoed input, up to 16 MiB per file.
+  Each nonempty line starts with a fixed-width local timestamp (`MM-DD HH:mm:ss`).
 - Separate native packages per platform (ZIP artifacts)
 
 Harbor Terminal is an original implementation. Its docked workbench layout
@@ -162,15 +170,14 @@ listed above.
   not guess the shell's current directory. Drop limits are 256 selected
   paths, 4,096 total entries, 32 nested levels, and just under 4 GiB of
   file data. Links and special files are not uploaded.
-- **ZMODEM upload:** Run `rz` (or `lrz`) on the SSH host. Drop regular
-  files onto a built-in SSH terminal for the default **Skip** policy, or
-  set a policy and select **Choose files...**. Direct drops run the fixed
-  remote command `rz` on a separate channel and use the remote account's
-  login directory, not the interactive shell's current directory. To target
-  the current directory, run `rz` in the terminal before dropping files.
-  The remote host must have `lrzsz`/`rz`; folders and unsafe/non-ASCII
-  ZMODEM leaf names are not supported. System OpenSSH requires starting `rz`
-  in that terminal before dropping files, or choosing Built-in SSH.
+- **ZMODEM upload:** At an empty SSH shell prompt, change to the
+  destination directory, drop regular files and confirm **Run rz and upload**.
+  Progress appears in the Transfer dock. Harbor waits for the remote
+  `rz` handshake and requests **Skip** for existing
+  files. You can also start `rz` manually and drop files or select a policy
+  and **Choose files…**. The host needs `lrzsz`. Use filenames containing
+  ASCII letters, numbers, dots, underscores and hyphens. Use Built-in SSH
+  on Windows and SFTP for folders.
 - **ZMODEM download:** Run `sz filename` (or `lsz filename`) on the SSH
   host, select a conflict policy, and choose a local folder. To continue
   an interrupted download, start `sz` with the same file again, select
