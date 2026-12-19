@@ -5571,6 +5571,7 @@ const screenLockUI = initScreenLockUI({
     senderInput.value = '';
     senderFromPaste = false;
     for (const rec of [...centerTabs.values(), ...bottomTabs.values()]) {
+      rec.serialToken = null;
       rec.agentSentView?.clear();
       rec.agentResultView?.clear();
       rec.takeoverActive = false;

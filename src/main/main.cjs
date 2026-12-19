@@ -264,7 +264,8 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     // nothing downstream ever sees undecoded buffers.
     const text = entry.decoder ? entry.decoder.write(data) : data;
     if (!text) return;
-    sendToOwner(IPC.SESSION_DATA, id, text, entry.serialPrompt?.feed(text));
+    const serialToken = screenLock?.locked ? null : entry.serialPrompt?.feed(text);
+    sendToOwner(IPC.SESSION_DATA, id, text, serialToken);
     if (entry.serialTaps && entry.serialTaps.size > 0) {
       for (const tap of [...entry.serialTaps]) {
         try { tap(text); } catch { /* tap failure must not disrupt terminal output */ }
