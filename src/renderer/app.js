@@ -2059,7 +2059,8 @@ function reconnectTab(id) {
 async function offerSerialPassword(record) {
   const token = record.serialToken;
   const current = () => record.serialToken === token && !record.disposed && record.sessionReady
-    && record.id === activeId && !record.exited && !record.localMode && !record.readOnly
+    && record === workbenchTargetRecord() && record.pane.matches('.active, .split-secondary')
+    && !record.exited && !record.localMode && !record.readOnly
     && !record.takeoverActive && (!record.accountArm || record.accountArm.done)
     && !document.body.classList.contains('screen-is-locked');
   if (!token || token === record.offeredToken || !current() || anyDialogOpen()) return;
@@ -2576,9 +2577,9 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   // pane or focus entering the terminal's input both count.
   const chooseAsTarget = () => {
     if (!record.disposed) {
-      if (record.serialToken) void offerSerialPassword(record);
       senderTargetId = id;
       setWorkbenchTarget(id);
+      if (record.serialToken) void offerSerialPassword(record);
       updateSenderTarget();
       rebuildOutline();
     }
