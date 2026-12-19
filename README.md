@@ -22,7 +22,9 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   duplicate, and properties actions. Successful center sessions are saved
   automatically, including manually opened local shells (up to 50 profiles);
   profiles contain endpoints only, never secrets.
-- In-terminal search (Ctrl/Cmd+F, previous/next)
+- In-terminal search (Ctrl/Cmd+F). Toggle `.*` for regular expressions,
+  use Enter / Shift+Enter to move between matches, or click the bright
+  marks on the right to jump through scrollback. Up to 5,000 hits are highlighted.
 - Outline bookmarks: mark the active buffer line and jump back to it.
   Commands typed in each terminal are kept in that terminal's own Outline,
   isolated from other tabs and published only after matching terminal echo

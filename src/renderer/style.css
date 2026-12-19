@@ -191,7 +191,17 @@ body {
   flex: 1; max-width: 320px; height: 24px; background: var(--bg);
   border: 1px solid var(--border); color: var(--text); padding: 0 8px; font-size: var(--ui-font-size);
 }
+.search-bar input { min-width: 0; }
 .search-bar input:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
+#search-regex { font: bold 15px monospace; }
+#search-count { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+#search-input[aria-invalid="true"] { outline: 1px solid #ed7066; }
+.terminal-host:not(.search-hits) .xterm-decoration-overview-ruler { visibility: hidden; }
+.terminal-host.search-hits .xterm-decoration-overview-ruler {
+  pointer-events: auto;
+  cursor: pointer;
+  background: rgba(128, 128, 128, .12);
+}
 .terminal-area { flex: 1; display: flex; position: relative; min-height: 0; }
 .terminal-area.split .pane.active { flex: 1 1 50%; }
 .terminal-area.split .pane.split-secondary { display: flex; flex-direction: column; flex: 1 1 50%; border-left: 1px solid var(--sep-right); }

@@ -50,6 +50,11 @@ const profileSelect = $('profile-select');
 const profileNameInput = $('profile-name');
 const searchBar = $('search-bar');
 const searchInput = $('search-input');
+const searchRegex = $('search-regex');
+const searchCount = $('search-count');
+const searchLimit = 5000;
+let searchTarget = null;
+let searchTimer;
 const splitBtn = $('btn-split');
 const modalOverlay = $('modal-overlay');
 const emptyState = $('empty-state');
@@ -1605,6 +1610,7 @@ function workbenchTargetRecord() {
 function setWorkbenchTarget(id) {
   if (workbenchTargetId === id) return;
   workbenchTargetId = id;
+  syncSearchTarget();
   rebuildOutline();
 }
 
@@ -1962,6 +1968,7 @@ function layoutPanes() {
       });
     }
   }
+  syncSearchTarget();
   quickBar?.updateTarget(); // after bottom .active classes settle
   refreshDropTargets();
   updateBottomTakeover();
@@ -2125,6 +2132,8 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   listEl.appendChild(li);
 
   const term = new Terminal({
+    allowProposedApi: true, // SearchAddon uses registerDecoration for highlighted matches.
+    overviewRuler: { width: 15 },
     fontFamily: 'Menlo, Consolas, "SF Mono", monospace',
     fontSize: terminalFontSize,
     lineHeight: 1.25,
@@ -2132,7 +2141,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     theme: THEMES[currentTheme].term,
   });
   const fit = new FitAddon();
-  const search = new SearchAddon();
+  const search = new SearchAddon({ highlightLimit: searchLimit });
   term.loadAddon(fit);
   term.loadAddon(search);
   term.open(termHost);
@@ -2148,6 +2157,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     agentControl: initialAgentControl,
     takeoverActive: false,
   };
+  wireSearch(record);
   if (['local', 'ssh', 'tmux'].includes(record.kind)) {
     try {
       record.shellOutline = attachShellOutline(term, () => {
@@ -2433,6 +2443,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     }
   });
   term.attachCustomKeyEventHandler((e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key?.toLowerCase() === 'f') return false;
     // Enter on a disconnected center session triggers reconnect; swallow it
     // so it can't leak into the dead PTY.
     if (zone === 'center' && record.exited && e.type === 'keydown' && e.key === 'Enter') {
@@ -2628,30 +2639,92 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
 
 // ---------- search ----------
 
-function activeSearch() {
-  const t = centerTabs.get(activeId);
-  return t && !t.disposed ? t.search : null;
+const searchDecorations = {
+  matchBackground: '#966500',
+  matchBorder: '#ffce51',
+  matchOverviewRuler: '#ffce51',
+  activeMatchBackground: '#007b82',
+  activeMatchBorder: '#52f5ff',
+  activeMatchColorOverviewRuler: '#52f5ff',
+};
+
+function wireSearch(record) {
+  const { term, search, termHost } = record;
+  search.onDidChangeResults(({ resultIndex, resultCount }) => {
+    if (record !== searchTarget || !searchInput.value || searchInput.hasAttribute('aria-invalid')) return;
+    termHost.classList.toggle('search-hits', resultCount > 0);
+    const total = resultCount === searchLimit ? searchLimit + '+' : String(resultCount);
+    searchCount.textContent = resultIndex < 0 ? total : (resultIndex + 1) + ' / ' + total;
+  });
+  const ruler = termHost.querySelector('.xterm-decoration-overview-ruler');
+  ruler.title = 'Click or drag to jump through terminal history';
+  const jump = (e) => {
+    const rect = ruler.getBoundingClientRect();
+    const line = Math.floor((e.clientY - rect.top) / rect.height * term.buffer.active.length);
+    term.scrollToLine(Math.max(0, line - Math.floor(term.rows / 2)));
+  };
+  ruler.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    ruler.setPointerCapture(e.pointerId);
+    jump(e);
+  });
+  ruler.addEventListener('pointermove', (e) => {
+    if (ruler.hasPointerCapture(e.pointerId)) jump(e);
+  });
+}
+
+function clearSearch() {
+  clearTimeout(searchTimer);
+  searchCount.textContent = '';
+  searchInput.removeAttribute('aria-invalid');
+  if (!searchTarget || searchTarget.disposed) return;
+  searchTarget.search.clearDecorations();
+  if (searchTarget.termHost.classList.contains('search-hits')) searchTarget.term.clearSelection();
+  searchTarget.termHost.classList.remove('search-hits');
+}
+
+function syncSearchTarget() {
+  let target = searchBar.hidden ? null : workbenchTargetRecord();
+  if (target && !target.pane.matches('.active, .split-secondary')) target = centerTabs.get(activeId) ?? null;
+  if (target === searchTarget) return;
+  clearSearch();
+  searchTarget = target;
+  if (target && searchInput.value) doSearch('refresh');
 }
 
 function toggleSearch(show) {
   const visible = show ?? searchBar.hidden;
   searchBar.hidden = !visible;
+  const previous = searchTarget;
+  syncSearchTarget();
   if (visible) {
     searchInput.focus();
     searchInput.select();
   } else {
-    const t = centerTabs.get(activeId);
-    if (t && !t.disposed) t.term.focus();
+    clearSearch();
+    if (previous && !previous.disposed) previous.term.focus();
   }
 }
 
 function doSearch(direction) {
-  const s = activeSearch();
+  clearTimeout(searchTimer);
   const q = searchInput.value;
-  if (!s || !q) return;
-  try {
-    if (direction === 'next') s.findNext(q); else s.findPrevious(q);
-  } catch { /* no match */ }
+  if (!searchTarget || !q) return clearSearch();
+  const regex = searchRegex.getAttribute('aria-pressed') === 'true';
+  if (regex) {
+    try { new RegExp(q, 'gi'); } catch {
+      clearSearch();
+      searchInput.setAttribute('aria-invalid', 'true');
+      searchCount.textContent = 'Invalid regex';
+      return;
+    }
+  }
+  searchInput.removeAttribute('aria-invalid');
+  const options = { regex, incremental: direction === 'refresh', decorations: searchDecorations };
+  const { search } = searchTarget;
+  if (direction === 'prev') search.findPrevious(q, options);
+  else search.findNext(q, options);
 }
 
 // ---------- menus ----------
@@ -4390,7 +4463,19 @@ $('btn-find2').addEventListener('click', () => toggleSearch());
 $('search-close').addEventListener('click', () => toggleSearch(false));
 $('search-next').addEventListener('click', () => doSearch('next'));
 $('search-prev').addEventListener('click', () => doSearch('prev'));
+searchInput.addEventListener('input', () => {
+  clearTimeout(searchTimer);
+  if (!searchInput.value) return clearSearch();
+  searchTimer = setTimeout(() => doSearch('refresh'), 100);
+});
+searchRegex.addEventListener('click', () => {
+  searchRegex.setAttribute('aria-pressed', String(searchRegex.getAttribute('aria-pressed') !== 'true'));
+  clearSearch();
+  doSearch('refresh');
+  searchInput.focus();
+});
 searchInput.addEventListener('keydown', (e) => {
+  if (e.isComposing) return;
   if (e.key === 'Enter') doSearch(e.shiftKey ? 'prev' : 'next');
   if (e.key === 'Escape') toggleSearch(false);
 });
