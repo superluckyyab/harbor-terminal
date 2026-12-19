@@ -198,6 +198,7 @@ body {
 #search-input[aria-invalid="true"] { outline: 1px solid #ed7066; }
 .terminal-host:not(.search-hits) .xterm-decoration-overview-ruler { visibility: hidden; }
 .terminal-host.search-hits .xterm-decoration-overview-ruler {
+  z-index: 12; /* xterm raises its scrollbar to 11 while scrolling. */
   pointer-events: auto;
   cursor: pointer;
   background: rgba(128, 128, 128, .12);
