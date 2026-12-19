@@ -916,6 +916,7 @@ function startAutoLog(id, entry) {
     notifyLog(id, entry, { state: 'started', auto: true });
   } catch (err) {
     notifyLog(id, entry, { state: 'stopped', reason: `auto-log file could not be created: ${err.message}` });
+    return err.message;
   }
 }
 
@@ -946,16 +947,24 @@ ipcMain.handle(IPC.SESSION_AUTO_LOG, async (event, action) => {
       });
       if (!isOwnFrame(event) || pick.canceled || !pick.filePaths?.length) return { canceled: true };
       next = { enabled: true, ...pinLogDirectory(pick.filePaths[0]) };
-    } else if (next.enabled) {
+    }
+    if (next.enabled) {
       verifyLogDirectory(next);
+      // Test exclusive creation before retiring any active log, including on Windows ACLs.
+      const probe = path.join(next.directory, autoLogFileName(new Date(), crypto.randomUUID()));
+      fs.writeFileSync(probe, '', { flag: 'wx', mode: 0o600 });
+      fs.unlinkSync(probe);
     }
     saveAutoLog(autoLogFile, next);
     autoLog = next;
+    let failure;
     for (const [id, entry] of sessions.entries()) {
       if (entry.webContentsId !== event.sender.id) continue;
       if (entry.autoLogging) stopLog(id, entry, 'auto-logging settings changed');
-      startAutoLog(id, entry);
+      const error = startAutoLog(id, entry);
+      if (error) failure = error;
     }
+    if (failure) throw new Error(`Some session logs could not start: ${failure}`);
     return { enabled: next.enabled, directory: next.directory };
   } finally {
     autoLogBusy = false;
