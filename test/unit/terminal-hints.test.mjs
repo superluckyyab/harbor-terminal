@@ -44,6 +44,9 @@ test('command candidates require echo, ignore uncertain edits and prefer recent 
   recorder.output('\x1b[32mgit\x1b[0m');
   const entries = ['git log', 'ls', 'git status', 'git log', 'git', 'git bad\r'].map(label => ({ label }));
   assert.deepEqual(matchingCommands(entries, recorder.echoedPrefix()), ['git log', 'git status']);
+  recorder.input(' ');
+  recorder.output(' ');
+  assert.equal(recorder.echoedPrefix(), 'git ');
   recorder.input('\x1b[D');
   assert.equal(recorder.echoedPrefix(), '');
   recorder.input('\x1b[A');

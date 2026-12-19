@@ -404,7 +404,9 @@ export function createTypedCommandRecorder({
   // Only expose a suffix-completable line once its echo has reached us.
   function echoedPrefix() {
     if (disposed || !editing || uncertain || pasteMode || cursor !== line.length) return '';
-    return echoCurrent.endsWith(line) ? line : '';
+    // The wrap normalizer holds a final space until the next chunk.
+    const visible = wrapTail === ' ' ? echoCurrent + ' ' : echoCurrent;
+    return visible.endsWith(line) ? line : '';
   }
 
   return { input, output, altScreen, approvedCommand, echoedPrefix, dispose };
