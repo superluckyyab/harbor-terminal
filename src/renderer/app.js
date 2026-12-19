@@ -2332,12 +2332,13 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     }),
     window.harbor.onData(id, (data, serialToken) => {
       if (record.disposed) return;
+      // xterm can fire onWriteParsed synchronously after keyboard input.
+      record.typedOutline?.output(data);
       term.write(data);
       if (record.kind === 'serial') {
         record.serialToken = serialToken;
         if (serialToken) void offerSerialPassword(record);
       }
-      if (record.typedOutline) record.typedOutline.output(data);
       // An armed trigger sees decoded output only — never screen content,
       // never input, never another session.
       const trig = record.sendTrigger;
