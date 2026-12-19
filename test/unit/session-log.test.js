@@ -7,10 +7,31 @@ const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { createSessionLog, MAX_LOG_BYTES, MAX_PENDING_BYTES } = require('../../src/core/terminal/log.cjs');
+const { readAutoLog, saveAutoLog, pinLogDirectory, verifyLogDirectory } = require('../../src/core/storage/auto-log.cjs');
 
 async function tmpdir() {
   return fsp.mkdtemp(path.join(os.tmpdir(), 'ht-log-'));
 }
+
+test('auto-log defaults off, remembers its folder across toggles and rejects a replaced folder', async (t) => {
+  const dir = await tmpdir();
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'prefs.json');
+  const folder = path.join(dir, 'logs');
+  fs.mkdirSync(folder);
+  assert.equal(readAutoLog(file).enabled, false);
+  const settings = { enabled: true, ...pinLogDirectory(folder) };
+  saveAutoLog(file, settings);
+  assert.deepEqual(readAutoLog(file), settings);
+  verifyLogDirectory(readAutoLog(file));
+  saveAutoLog(file, { ...settings, enabled: false });
+  assert.deepEqual(readAutoLog(file), { ...settings, enabled: false });
+  fs.renameSync(folder, folder + '-old');
+  fs.mkdirSync(folder);
+  assert.throws(() => verifyLogDirectory(readAutoLog(file)), /changed/);
+  fs.writeFileSync(file, '{');
+  assert.equal(readAutoLog(file).enabled, false);
+});
 
 test('exclusive create: existing path is refused before any write', async () => {
   const dir = await tmpdir();

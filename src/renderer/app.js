@@ -1899,9 +1899,7 @@ function refreshDropTargets() {
       t.termHost.dataset.dropSession = t.id;
       t.termHost.title = t.kind === 'sftp'
         ? 'Drop files or folders to upload via SFTP'
-        : t.request?.sshClient === 'builtin'
-          ? 'Drop regular files to upload via ZMODEM to the remote login directory; run rz first to use the shell directory'
-          : 'System OpenSSH: run rz in this terminal before dropping files, or choose Built-in SSH';
+        : 'Drop regular files at an empty shell prompt to run rz in the current directory';
     } else if (t.termHost.dataset.fileDrop) {
       delete t.termHost.dataset.fileDrop;
       delete t.termHost.dataset.dropSession;
@@ -2267,7 +2265,10 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   record.cleanupFns.push(
     window.harbor.onLogState(id, (state) => {
       if (record.disposed) return;
-      if (state.state === 'stopped') {
+      if (state.state === 'started') {
+        record.logActive = true;
+        refreshDocks();
+      } else if (state.state === 'stopped') {
         record.logActive = false;
         setStatus(`Session output log stopped — ${state.reason || 'closed'}.`);
         refreshDocks();
@@ -3945,17 +3946,9 @@ const menuActions = {
   closeTabsRight: () => closeTabsRight(),
   toggleAutoLog: async () => {
     try {
-      const st = await window.harbor.autoLog('status');
-      if (st.enabled) {
-        const r = await window.harbor.autoLog('disable');
-        setStatus(r.disabled
-          ? 'Auto-logging off — files already recording keep going until the session ends or you stop their log.'
-          : 'Auto-logging was already off.');
-      } else {
-        const r = await window.harbor.autoLog('enable');
-        if (r.canceled) return;
-        setStatus(`Auto-logging on — new sessions record to ${r.directory}.`);
-      }
+      const r = await window.harbor.autoLog('configure');
+      if (r.canceled) return;
+      setStatus(r.enabled ? `Auto-logging on — folder: ${r.directory}` : 'Auto-logging off.');
     } catch (err) {
       setStatus(`Auto-logging: ${err.message}`, true);
     }
@@ -4574,13 +4567,14 @@ window.harbor.onAutoZ((m) => {
       ? `${m.endpoint} requests a ZMODEM upload: drop files (Skip) or choose files.`
       : `${m.endpoint} offers a ZMODEM download: choose a folder.`;
     setZProgress(0, undefined);
-    zBarChoose.hidden = false;
+    if (m.waitingForRz) zBarText.textContent = `Waiting for rz on ${m.endpoint}…`;
+    zBarChoose.hidden = Boolean(m.waitingForRz);
     zBarChoose.disabled = false;
     zBarChoose.textContent = m.direction === 'send' ? 'Choose files…' : 'Choose folder…';
     zBarCancel.hidden = false;
     zBarCancel.disabled = false;
     zBarDismiss.hidden = true;
-    zBarPolicyRow.hidden = false;
+    zBarPolicyRow.hidden = Boolean(m.waitingForRz);
     zBarPolicy.value = 'skip';
     // 'newer-or-larger' is a wire (send) policy; 'newer-and-larger' is a
     // local receive-only policy — the other direction never sees it.
