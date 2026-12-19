@@ -141,18 +141,23 @@ function createTimestampedLog(filePath, deps = {}) {
 
   log.write = (text) => {
     if (!text) return write(text);
-    if (!lineStart && !/[\r\n]/.test(text)) return write(text);
+    if (!lineStart && !text.includes('\n')) return write(text);
     const date = now();
     const day = date.toDateString();
     const time = date.toTimeString().slice(0, 8) + ' ';
-    const output = text.replace(/[^\r\n]+/g, (content, offset) => {
-      if (offset === 0 && !lineStart) return content;
+    // A bare CR redraws the current line. Only LF starts a new one.
+    const output = text.replace(/[^\r\n]+|\n/g, (content) => {
+      if (content === '\n') {
+        lineStart = true;
+        return content;
+      }
+      if (!lineStart) return content;
+      lineStart = false;
       if (day === previousDate) return time + content;
       previousDate = day;
       const month = String(date.getMonth() + 1).padStart(2, '0');
       return month + '-' + String(date.getDate()).padStart(2, '0') + ' ' + time + content;
     });
-    lineStart = text.endsWith('\n') || text.endsWith('\r');
     return write(output);
   };
   return log;

@@ -51,13 +51,14 @@ test('compact local log timestamps follow lines across chunks and midnight', asy
   t.after(() => fsp.rm(dir, { recursive: true, force: true }));
   let now = new Date(2026, 0, 9, 23, 59, 59);
   const log = createTimestampedLog(path.join(dir, 'time.log'), { now: () => now });
-  log.write('第一行\r');
+  log.write('第一行\r20%\r');
+  log.write('100%\r');
   log.write('\n\nsecond\nthi');
   now = new Date(2026, 0, 10, 0, 0, 1);
   log.write('rd\r\nnext\nlast\n');
   log.close();
   await log.settled;
-  const expected = '01-09 23:59:59 第一行\r\n\n23:59:59 second\n23:59:59 third\r\n'
+  const expected = '01-09 23:59:59 第一行\r20%\r100%\r\n\n23:59:59 second\n23:59:59 third\r\n'
     + '01-10 00:00:01 next\n00:00:01 last\n';
   assert.equal(fs.readFileSync(log.path, 'utf8'), expected);
   assert.equal(log.bytesWritten, Buffer.byteLength(expected));
