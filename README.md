@@ -145,7 +145,7 @@ listed above.
 
 ### SSH file transfers
 
-- **Transfer dock:** SFTP file drops open the bottom
+- **Transfer dock:** File drops open the bottom
   Transfer dock. It shows progress, rate and time remaining when known,
   and the SSH target. One drop job can be active per window. Only the current
   job or its result is shown; the next transfer replaces the result. Successful
@@ -162,7 +162,7 @@ listed above.
   file data. Links and special files are not uploaded.
 - **ZMODEM upload:** At an empty SSH shell prompt, change to the
   destination directory, drop regular files and confirm **Run rz and upload**.
-  Progress appears in the target pane. Harbor waits for the remote
+  Progress appears in the Transfer dock. Harbor waits for the remote
   `rz` handshake and requests **Skip** for existing
   files. You can also start `rz` manually and drop files or select a policy
   and **Choose files…**. The host needs `lrzsz`. Use filenames containing

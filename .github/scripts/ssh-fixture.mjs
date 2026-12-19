@@ -94,7 +94,7 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
   const files = new Map();
   const directories = new Set([REMOTE_HOME]);
   const writeGate = { reached: false };
-  const execWriteGate = { enabled: false, reached: false, threshold: 32 * 1024 };
+  const rzWriteGate = { enabled: false, reached: false, threshold: 32 * 1024 };
   const connections = new Set();
   const peers = new Set();
   const execPeers = new Set();
@@ -127,6 +127,7 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
         let peer = null;
         let gone = false;
         let resumeRuns = 0;
+        let received = 0;
         let held = null; // { child, canRun } while a resume peer is paused
         shell.on('error', () => {});
         shell.on('close', () => {
@@ -137,9 +138,7 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
         shell.write('__fixture_ssh_ready__\r\n');
         shell.on('data', (chunk) => {
           if (peer) {
-            // While a resume peer's stdout is held, watch inbound bytes for
-            // the receiver's CAN burst and release the pipe once it lands —
-            // mirrors a real canceled lsz draining its pending output.
+            // Resume a gated peer once the client cancels on this shell.
             if (held?.child === peer) {
               for (const b of chunk) {
                 held.canRun = b === 0x18 ? held.canRun + 1 : 0;
@@ -150,6 +149,12 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
                   break;
                 }
               }
+            }
+            received += chunk.length;
+            if (rzWriteGate.enabled && !rzWriteGate.reached && received >= rzWriteGate.threshold) {
+              rzWriteGate.reached = true;
+              held = { child: peer, canRun: 0 };
+              peer.stdout.pause();
             }
             peer.stdin.write(chunk);
             return;
@@ -164,6 +169,12 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
             return;
           }
           if (cmd !== 'rz' && cmd !== 'sz' && cmd !== 'sz-resume') return;
+          received = 0;
+          if (cmd === 'rz' && !rzAvailable) {
+            peerRuns.push({ cmd, code: 127, diagnostic: 'rz: command not found' });
+            shell.write('rz: command not found\r\n');
+            return;
+          }
           if (cmd === 'sz-resume' && typeof resumeName !== 'string') return;
           // rz/lrz and sz/lsz default to ZMODEM; older sz lacks -Z.
           const isResume = cmd === 'sz-resume';
@@ -174,7 +185,7 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
             { cwd: serverDir, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
           const child = peer;
           peers.add(child);
-          const run = { cmd, code: undefined, signal: undefined, diagnostic: '' };
+          const run = { cmd, pty: sessionPty, code: undefined, signal: undefined, diagnostic: '' };
           peerRuns.push(run);
           resumeRuns += isResume ? 1 : 0;
           // The first 'sz-resume' run holds its stdout once ≥512 KiB has
@@ -234,7 +245,6 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
           { cwd: serverDir, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
         execPeers.add(child);
         let closed = false;
-        let received = 0;
         const finish = (code, signal) => {
           if (run.code !== undefined) return;
           run.code = code;
@@ -246,13 +256,7 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
         };
         channel.on('error', () => {});
         channel.on('data', (chunk) => {
-          received += chunk.length;
           child.stdin.write(chunk);
-          if (execWriteGate.enabled && !execWriteGate.reached
-              && received >= execWriteGate.threshold) {
-            execWriteGate.reached = true;
-            channel.pause();
-          }
         });
         channel.on('end', () => child.stdin.end());
         channel.on('close', () => {
@@ -294,7 +298,7 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
     files,
     directories,
     writeGate,
-    execWriteGate,
+    rzWriteGate,
     peerRuns,
     execRuns,
     get sftpRequests() { return sftpRequests; },

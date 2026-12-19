@@ -645,37 +645,53 @@ async function confirmSftpUpload(event, st, message, names) {
 
 async function runZmodemDropUpload(event, id, entry, paths) {
   const wcId = event.sender.id;
-  let transfer;
-  function check() {
-    if (!isOwnFrame(event) || sessions.get(id) !== entry) throw new Error('Session changed');
-    if (transfer) {
-      if (!offerOpen(transfer)) throw new Error('Upload expired');
-    } else if (entry.modem || modemStates.has(wcId)) {
-      throw new Error('A transfer is already active');
+  return runSftpTransfer(event, id, entry, 'upload', async (job) => {
+    const { files, totalBytes } = await prepareZmodemFiles(paths, job.check);
+    job.check();
+    const names = files.slice(0, 8).map((file) => file.name).join(', ');
+    const res = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
+      type: 'question', buttons: ['Cancel', 'Run rz and upload'], defaultId: 0, cancelId: 0,
+      title: 'ZMODEM upload', noLink: true, signal: job.abort.signal,
+      message: `Upload ${files.length} file(s) to ${sshEndpoint(entry.remote)}?`,
+      detail: `${names}${files.length > 8 ? ', …' : ''}\n\nHarbor will type "rz" and press Enter in this terminal. Confirm only at an empty shell prompt in the destination directory. Existing files are skipped.`,
+    });
+    job.check();
+    if (res.response !== 1) return { canceled: true };
+    if (entry.modem || modemStates.has(wcId)) throw new Error('A transfer is already active');
+
+    const offsets = [];
+    let offset = 0;
+    for (const file of files) {
+      offsets.push(offset);
+      offset += file.size;
     }
-  }
-
-  const { files } = await prepareZmodemFiles(paths, check);
-  const names = files.slice(0, 8).map((file) => file.name).join(', ');
-  const res = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
-    type: 'question', buttons: ['Cancel', 'Run rz and upload'], defaultId: 0, cancelId: 0,
-    title: 'ZMODEM upload', noLink: true,
-    message: `Upload ${files.length} file(s) to ${sshEndpoint(entry.remote)}?`,
-    detail: `${names}${files.length > 8 ? ', …' : ''}\n\nHarbor will type "rz" and press Enter in this terminal. Confirm only at an empty shell prompt in the destination directory. Existing files are skipped.`,
+    const completion = Promise.withResolvers();
+    const drop = { files, resolve: completion.resolve, progress(ev) {
+      if (!Number.isFinite(ev.sent)) return;
+      job.mayLeavePartial = true;
+      job.progress(`Uploading ${ev.file} via ZMODEM...`, offsets[ev.index] + ev.sent, totalBytes);
+    } };
+    // Reserve the same modem slot as a manual rz before sending any input.
+    const transfer = startAutoZ(event, entry, id, 'send', drop);
+    job.update({ text: 'Waiting for rz in the terminal...', bytes: 0, total: totalBytes });
+    job.abort.signal.addEventListener('abort', () => cancelModem(wcId, transfer, 'canceled'), { once: true });
+    transfer.timer = setTimeout(() => {
+      cancelModem(wcId, transfer, 'No ZMODEM response. Check that rz is installed and the shell is ready.');
+    }, 15000);
+    try {
+      if (!entryTextWrite(entry, 'rz\r')) throw new Error('Could not start rz');
+    } catch (err) {
+      cancelModem(wcId, transfer, zReason(err));
+    }
+    const result = await completion.promise;
+    if (!result.ok) {
+      if (result.error === 'canceled') return { canceled: true };
+      throw new Error(result.error || 'ZMODEM transfer failed');
+    }
+    const skipped = result.skipped ? `, ${result.skipped} skipped` : '';
+    return { text: `Uploaded ${result.count}/${files.length} file(s)${skipped}, ${result.sent} bytes via ZMODEM.`,
+      bytes: result.sent, warning: result.warning };
   });
-  if (res.response !== 1) return;
-  check();
-
-  // Reserve the same modem slot as a manual rz before sending any input.
-  transfer = startAutoZ(event, entry, id, 'send', files);
-  transfer.timer = setTimeout(() => {
-    cancelModem(wcId, transfer, 'No ZMODEM response. Check that rz is installed and the shell is ready.');
-  }, 15000);
-  try {
-    if (!entryTextWrite(entry, 'rz\r')) throw new Error('Could not start rz');
-  } catch (err) {
-    cancelModem(wcId, transfer, zReason(err));
-  }
 }
 
 async function handleFileDrop(event, surface, id, paths) {
@@ -727,7 +743,7 @@ async function handleFileDrop(event, surface, id, paths) {
           zs.busy = false;
         }
       } else {
-        report({ text: 'ZMODEM transfer is not accepting a drop.' });
+        report({ text: zs.drop ? 'A file transfer is already in progress' : 'ZMODEM transfer is not accepting a drop.' });
       }
       return;
     }
@@ -1087,6 +1103,7 @@ function releaseModemWire(st) {
 function finishModem(wcId, st, result) {
   if (st.finished) return;
   st.finished = true;
+  st.drop?.resolve(result);
   if (st.timer) clearInterval(st.timer);
   releaseModemWire(st);
   if (modemStates.get(wcId) === st) modemStates.delete(wcId);
@@ -1423,7 +1440,7 @@ function offerAutoZ(createEvent, entry, id, direction) {
     // The scanner installs its wire after onOffer returns.
     queueMicrotask(() => {
       if (!offerOpen(pending)) return;
-      if (!entry.autoZ?.send(pending.files, 'skip')) {
+      if (!entry.autoZ?.send(pending.drop.files, 'skip')) {
         cancelModem(entry.webContentsId, pending, 'ZMODEM offer expired');
       }
     });
@@ -1434,13 +1451,13 @@ function offerAutoZ(createEvent, entry, id, direction) {
   return true;
 }
 
-function startAutoZ(createEvent, entry, id, direction, files) {
+function startAutoZ(createEvent, entry, id, direction, drop) {
   const wcId = createEvent.sender.id;
   const st = {
     automatic: true, protocol: 'zmodem', entry, sessionId: id,
     webContentsId: wcId, token: crypto.randomUUID(), epoch: lockEpoch,
-    owner: createEvent.senderFrame, direction, files,
-    phase: files ? 'waiting-rz' : 'offer', busy: false,
+    owner: createEvent.senderFrame, direction, drop,
+    phase: drop ? 'waiting-rz' : 'offer', busy: false,
     lastProgress: -Infinity, lastCancelKey: 0,
     finished: false, notified: false, cancelReason: null,
     codec: null, timer: null,
@@ -1453,7 +1470,7 @@ function startAutoZ(createEvent, entry, id, direction, files) {
   });
   modemSendToOwner(st, IPC.ZMODEM_STATE, {
     token: st.token, sessionId: id, direction, phase: 'offer',
-    endpoint: sshEndpoint(entry.remote), waitingForRz: Boolean(files),
+    endpoint: sshEndpoint(entry.remote), directDrop: Boolean(drop),
   });
   return st;
 }
@@ -1461,6 +1478,7 @@ function startAutoZ(createEvent, entry, id, direction, files) {
 function progressAutoZ(entry, ev) {
   const st = modemStates.get(entry.webContentsId);
   if (!st?.automatic || st.entry !== entry) return;
+  if (st.drop) return st.drop.progress(ev);
   const now = performance.now();
   const hasBytes = Number.isFinite(ev?.sent ?? ev?.received);
   const firstBytes = hasBytes && st.progressFile !== ev.file;

@@ -4553,6 +4553,10 @@ zBarDismiss.addEventListener('click', clearAutoZBar);
 window.harbor.onAutoZ((m) => {
   if (!m || typeof m !== 'object') return;
   if (autoZState && !isAutoZEventCurrent(autoZState, m)) return;
+  if (m.phase === 'done' && autoZState?.directDrop) {
+    autoZState = null;
+    return;
+  }
   if (m.phase === 'offer') {
     const t = autoZOfferable(m.sessionId);
     if (!t) return; // no eligible live pane — leave the offer to expire quietly
@@ -4561,20 +4565,20 @@ window.harbor.onAutoZ((m) => {
     if (t.accountArm && !t.accountArm.done) t.accountArm.stop();
     if (senderJob && senderJob.targetId === t.id) cancelSenderJobFor(t.id);
     if (t.syncChannel) { t.syncChannel = null; updateSyncBadge(t); }
-    autoZState = { token: m.token, sessionId: m.sessionId, direction: m.direction };
+    autoZState = { token: m.token, sessionId: m.sessionId, direction: m.direction, directDrop: m.directDrop };
+    if (m.directDrop) return; // The Transfer dock owns direct-drop progress and cancellation.
     transferDock.dismissFinished(); // a completed SFTP row yields to this bar
     zBarText.textContent = m.direction === 'send'
       ? `${m.endpoint} requests a ZMODEM upload: drop files (Skip) or choose files.`
       : `${m.endpoint} offers a ZMODEM download: choose a folder.`;
     setZProgress(0, undefined);
-    if (m.waitingForRz) zBarText.textContent = `Waiting for rz on ${m.endpoint}…`;
-    zBarChoose.hidden = Boolean(m.waitingForRz);
+    zBarChoose.hidden = false;
     zBarChoose.disabled = false;
     zBarChoose.textContent = m.direction === 'send' ? 'Choose files…' : 'Choose folder…';
     zBarCancel.hidden = false;
     zBarCancel.disabled = false;
     zBarDismiss.hidden = true;
-    zBarPolicyRow.hidden = Boolean(m.waitingForRz);
+    zBarPolicyRow.hidden = false;
     zBarPolicy.value = 'skip';
     // 'newer-or-larger' is a wire (send) policy; 'newer-and-larger' is a
     // local receive-only policy — the other direction never sees it.
