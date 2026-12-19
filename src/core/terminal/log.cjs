@@ -128,7 +128,35 @@ function createSessionLog(filePath, deps = {}) {
   };
 }
 
-module.exports = { createSessionLog, MAX_LOG_BYTES, MAX_PENDING_BYTES };
+// Terminal callbacks deliver decoded text in arbitrary chunks. Stamp only
+// the first text on a line, before the byte limits are applied.
+function createTimestampedLog(filePath, deps = {}) {
+  const log = createSessionLog(filePath, deps);
+  const write = log.write;
+  const now = deps.now || (() => new Date());
+  let lineStart = true;
+  let previousDate = '';
+
+  log.write = (text) => {
+    if (!text) return write(text);
+    if (!lineStart && !/[\r\n]/.test(text)) return write(text);
+    const date = now();
+    const day = date.toDateString();
+    const time = date.toTimeString().slice(0, 8) + ' ';
+    const output = text.replace(/[^\r\n]+/g, (content, offset) => {
+      if (offset === 0 && !lineStart) return content;
+      if (day === previousDate) return time + content;
+      previousDate = day;
+      const month = String(date.getMonth() + 1).padStart(2, '0');
+      return month + '-' + String(date.getDate()).padStart(2, '0') + ' ' + time + content;
+    });
+    lineStart = text.endsWith('\n') || text.endsWith('\r');
+    return write(output);
+  };
+  return log;
+}
+
+module.exports = { createSessionLog, createTimestampedLog, MAX_LOG_BYTES, MAX_PENDING_BYTES };
 
 // App-owned auto-log file name: UTC-safe timestamp + random suffix; the
 // directory is always chosen and canonicalized by the main process — this

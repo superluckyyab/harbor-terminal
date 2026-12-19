@@ -134,6 +134,8 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   remembers the setting and folder across restarts. Disable stops automatic
   logs and retains the folder. Session Output Log… controls one session.
   Logs capture output, including echoed input, up to 16 MiB per file.
+  Each nonempty line starts with local time (`HH:mm:ss`). The first line
+  of each day also includes the date (`MM-DD`).
 - Separate native packages per platform (ZIP artifacts)
 
 Harbor Terminal is an original implementation. Its docked workbench layout

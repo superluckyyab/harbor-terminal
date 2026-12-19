@@ -45,6 +45,24 @@ test('exclusive create: existing path is refused before any write', async () => 
   }
 });
 
+test('compact local log timestamps follow lines across chunks and midnight', async (t) => {
+  const { createTimestampedLog } = require('../../src/core/terminal/log.cjs');
+  const dir = await tmpdir();
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  let now = new Date(2026, 0, 9, 23, 59, 59);
+  const log = createTimestampedLog(path.join(dir, 'time.log'), { now: () => now });
+  log.write('第一行\r');
+  log.write('\n\nsecond\nthi');
+  now = new Date(2026, 0, 10, 0, 0, 1);
+  log.write('rd\r\nnext\nlast\n');
+  log.close();
+  await log.settled;
+  const expected = '01-09 23:59:59 第一行\r\n\n23:59:59 second\n23:59:59 third\r\n'
+    + '01-10 00:00:01 next\n00:00:01 last\n';
+  assert.equal(fs.readFileSync(log.path, 'utf8'), expected);
+  assert.equal(log.bytesWritten, Buffer.byteLength(expected));
+});
+
 test('written bytes land exactly, in order', async () => {
   const dir = await tmpdir();
   try {

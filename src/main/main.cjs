@@ -6,7 +6,7 @@ const path = require('node:path');
 const { resolveSession, validateSerialPath } = require('../core/storage/options.cjs');
 const { makeDecoder, encodeText } = require('../core/terminal/codec.cjs');
 const sftp = require('../core/transfer/sftp/client.cjs');
-const { createSessionLog, autoLogFileName } = require('../core/terminal/log.cjs');
+const { createTimestampedLog, autoLogFileName } = require('../core/terminal/log.cjs');
 const { pinLogDirectory, verifyLogDirectory, readAutoLog, saveAutoLog } = require('../core/storage/auto-log.cjs');
 const scp = require('../core/transfer/scp/client.cjs');
 const modemLib = require('../core/transfer/modem/protocol.cjs');
@@ -895,7 +895,7 @@ async function startLog(event, id, entry) {
   if (!isOwnFrame(event) || sessions.get(id) !== entry) {
     throw new Error('Session changed while choosing the log file');
   }
-  const log = createSessionLog(pick.filePath, {
+  const log = createTimestampedLog(pick.filePath, {
     onError: (err) => { if (entry.log === log) stopLog(id, entry, `write failed: ${err.message}`); },
   });
   entry.log = log;
@@ -906,7 +906,7 @@ async function startLog(event, id, entry) {
 function openAutoLog(id, entry, settings) {
   verifyLogDirectory(settings);
   const file = path.join(settings.directory, autoLogFileName(new Date(), crypto.randomUUID()));
-  const log = createSessionLog(file, {
+  const log = createTimestampedLog(file, {
     onError: (err) => { if (entry.log === log) stopLog(id, entry, `auto-log failed: ${err.message}`); },
   });
   return log;
