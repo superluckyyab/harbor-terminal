@@ -131,20 +131,20 @@ function createSessionLog(filePath, deps = {}, pendingLimit = MAX_PENDING_BYTES)
 // Terminal callbacks deliver decoded text in arbitrary chunks. Stamp only
 // the first text on a line, before the byte limits are applied.
 function createTimestampedLog(filePath, deps = {}) {
-  // Worst sustained expansion: "x\n" becomes "HH:mm:ss x\n".
+  // Worst sustained expansion: "x\n" becomes "MM-DD HH:mm:ss x\n".
   // Reserve space for prefixes while keeping the file cap in actual bytes.
-  const log = createSessionLog(filePath, deps, 6 * MAX_PENDING_BYTES);
+  const log = createSessionLog(filePath, deps, 9 * MAX_PENDING_BYTES);
   const write = log.write;
   const now = deps.now || (() => new Date());
   let lineStart = true;
-  let previousDate = '';
 
   log.write = (text) => {
     if (!text) return write(text);
     if (!lineStart && !text.includes('\n')) return write(text);
     const date = now();
-    const day = date.toDateString();
-    const time = date.toTimeString().slice(0, 8) + ' ';
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    const prefix = month + '-' + day + ' ' + date.toTimeString().slice(0, 8) + ' ';
     // A bare CR redraws the current line. Only LF starts a new one.
     const output = text.replace(/[^\r\n]+|\n/g, (content) => {
       if (content === '\n') {
@@ -153,10 +153,7 @@ function createTimestampedLog(filePath, deps = {}) {
       }
       if (!lineStart) return content;
       lineStart = false;
-      if (day === previousDate) return time + content;
-      previousDate = day;
-      const month = String(date.getMonth() + 1).padStart(2, '0');
-      return month + '-' + String(date.getDate()).padStart(2, '0') + ' ' + time + content;
+      return prefix + content;
     });
     return write(output);
   };

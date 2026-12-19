@@ -58,8 +58,9 @@ test('compact local log timestamps follow lines across chunks and midnight', asy
   log.write('rd\r\nnext\nlast\n');
   log.close();
   await log.settled;
-  const expected = '01-09 23:59:59 第一行\r20%\r100%\r\n\n23:59:59 second\n23:59:59 third\r\n'
-    + '01-10 00:00:01 next\n00:00:01 last\n';
+  const expected = '01-09 23:59:59 第一行\r20%\r100%\r\n\n'
+    + '01-09 23:59:59 second\n01-09 23:59:59 third\r\n'
+    + '01-10 00:00:01 next\n01-10 00:00:01 last\n';
   assert.equal(fs.readFileSync(log.path, 'utf8'), expected);
   assert.equal(log.bytesWritten, Buffer.byteLength(expected));
 });
