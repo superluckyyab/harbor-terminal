@@ -20,6 +20,7 @@ import { initScreenLockUI } from './screen-lock-ui.mjs';
 import { initSshAuth } from './ssh-auth-ui.mjs';
 import { attachShellOutline } from './shell-outline.mjs';
 import { createTypedCommandRecorder } from './typed-outline.mjs';
+import { wireTerminalHints } from './terminal-hints.mjs';
 import { createAgentSentView } from './agent-sent-view.mjs';
 import { createAgentResultView } from './agent-result-view.mjs';
 import { installDockResizers, fontShortcut, normalizeFontSize, DEFAULT_FONT_SIZE, TERMINAL_FONT_KEY, cleanDockTabs, DOCK_TAB_KEY } from './workbench.mjs';
@@ -2046,9 +2047,50 @@ function disposeTab(id, zone = 'center') {
 function reconnectTab(id) {
   const t = centerTabs.get(id);
   if (!t || t.disposed || !t.exited || !t.request) return;
+  if (t.retryConnection) {
+    void t.retryConnection();
+    return;
+  }
   const { request, title } = { request: t.request, title: t.title };
   disposeTab(id); // frees the slot so the bound is respected
   createTab(request, title, 'center', { displayTitle: t.displayTitle || t.title, color: t.color });
+}
+
+async function offerSerialPassword(record) {
+  const token = record.serialToken;
+  const current = () => record.serialToken === token && !record.disposed && record.sessionReady
+    && record.id === activeId && !record.exited && !record.localMode && !record.readOnly
+    && !record.takeoverActive && (!record.accountArm || record.accountArm.done)
+    && !document.body.classList.contains('screen-is-locked');
+  if (!token || token === record.offeredToken || !current() || anyDialogOpen()) return;
+  record.offeredToken = token;
+  try {
+    const { revision, store, credentials } = await window.harbor.readOneKeys();
+    if (!current() || anyDialogOpen()) return;
+    const saved = new Set(credentials.filter(c => c.hasPassword).map(c => c.id));
+    const choices = (store?.entries ?? []).filter(e => saved.has(e.id))
+      .map(e => [e.id, e.user ? e.name + ' (' + e.user + ')' : e.name]);
+    const device = record.request.path;
+    if (!choices.length) {
+      const manage = await promptDialog({ title: 'Serial password · OneKeys',
+        note: device + ' requested a password. Save a password in an SSH OneKey or cancel to type it manually.',
+        okLabel: 'Open OneKeys' });
+      if (manage && current()) openManager();
+      return;
+    }
+    const entryId = await promptDialog({
+      title: 'Serial password · OneKeys',
+      note: 'Send the selected password and Enter once to ' + device + '. Cancel to type manually.',
+      choices: [['', 'Choose a saved password…'], ...choices], okLabel: 'Send password',
+    });
+    if (!entryId || !current()) return;
+    const sent = await window.harbor.sendSerialPassword(record.id, token, revision, entryId);
+    if (!sent) setStatus('Serial password was not sent. Check the current prompt.', true);
+  } catch {
+    setStatus('OneKey unavailable. Check the serial prompt and type the password manually.', true);
+  } finally {
+    if (current() && !anyDialogOpen()) record.term.focus();
+  }
 }
 
 async function createTab(request, title, zone = 'center', uiOpts = {}) {
@@ -2062,6 +2104,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     return null;
   }
   const id = crypto.randomUUID().replace(/-/g, '');
+  const networkTab = zone === 'center' && ['ssh', 'sftp', 'tcp', 'telnet'].includes(request.type);
   const parentEl = zone === 'bottom' ? bottomAreaEl : areaEl;
   const listEl = zone === 'bottom' ? bottomTabsEl : tabsEl;
 
@@ -2158,6 +2201,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     takeoverActive: false,
   };
   wireSearch(record);
+  const hints = wireTerminalHints(record);
   if (['local', 'ssh', 'tmux'].includes(record.kind)) {
     try {
       record.shellOutline = attachShellOutline(term, () => {
@@ -2284,9 +2328,13 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
         refreshDocks();
       }
     }),
-    window.harbor.onData(id, (data) => {
+    window.harbor.onData(id, (data, serialToken) => {
       if (record.disposed) return;
       term.write(data);
+      if (record.kind === 'serial') {
+        record.serialToken = serialToken;
+        if (serialToken) void offerSerialPassword(record);
+      }
       if (record.typedOutline) record.typedOutline.output(data);
       // An armed trigger sees decoded output only — never screen content,
       // never input, never another session.
@@ -2307,6 +2355,17 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       if (record.accountArm) record.accountArm.stop();
       record.exited = true;
       record.sessionReady = false;
+      record.serialToken = null;
+      record.typedOutline?.altScreen();
+      hints.reset();
+      if (networkTab) {
+        // A dead full-screen program cannot restore the normal buffer itself.
+        term.write('\x1b[?47l\x1b[!p\x1b[?2004l');
+        if (stagedSender?.targetId === id) {
+          stagedSender = null;
+          senderInput.value = '';
+        }
+      }
       record.agentResultView?.clear();
       record.takeoverActive = false;
       if (id === activeId) updateCtxRow();
@@ -2408,6 +2467,8 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   term.onData((data) => {
     if (!record.disposed && record.sessionReady && !record.exited
         && !record.localMode && !record.readOnly) {
+      hints.reset();
+      record.serialToken = null;
       // Keyboard input is never recorded while a full-screen program owns
       // the alternate buffer (its own screen updates would echo garbage).
       if (record.typedOutline && term.buffer.active.type === 'normal') {
@@ -2443,11 +2504,13 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     }
   });
   term.attachCustomKeyEventHandler((e) => {
+    if (hints.handleKey(e)) return false;
     if ((e.ctrlKey || e.metaKey) && e.key?.toLowerCase() === 'f') return false;
     // Enter on a disconnected center session triggers reconnect; swallow it
     // so it can't leak into the dead PTY.
     if (zone === 'center' && record.exited && e.type === 'keydown' && e.key === 'Enter') {
-      reconnectTab(id);
+      e.preventDefault();
+      if (!e.repeat) reconnectTab(id);
       return false;
     }
     if (record.localMode) {
@@ -2516,6 +2579,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   // pane or focus entering the terminal's input both count.
   const chooseAsTarget = () => {
     if (!record.disposed) {
+      if (record.serialToken) void offerSerialPassword(record);
       senderTargetId = id;
       setWorkbenchTarget(id);
       updateSenderTarget();
@@ -2569,7 +2633,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     }),
     () => sshAuth.close(id, null),
   );
-  try {
+  async function startConnection() {
     const result = await window.harbor.createSession(id, request);
     if (record.disposed) {
       window.harbor.close(id).catch(() => {});
@@ -2600,6 +2664,47 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     } else {
       window.harbor.close(id).catch(() => {});
     }
+  }
+
+  function showConnectionError(err) {
+    if (record.disposed) return;
+    record.accountArm?.stop();
+    record.exited = true;
+    record.sessionReady = false;
+    record.typedOutline?.altScreen();
+    nameSpan.textContent = record.title + ' (disconnected)';
+    banner.querySelector('.banner-title').textContent = 'Connection failed';
+    banner.hidden = false;
+    setStatus('Failed to connect to ' + record.title + ': ' + (err.message || err), true);
+    refreshDocks();
+  }
+
+  // Keep the xterm instance, its scrollback and tab position. Main retires
+  // the previous transport before the renderer can request another one.
+  if (networkTab) record.retryConnection = async () => {
+    if (record.connecting || record.disposed || !record.exited) return;
+    record.connecting = true;
+    record.exited = false;
+    banner.hidden = true;
+    nameSpan.textContent = record.title + ' (connecting)';
+    term.write('\r\n\x1b[90m[reconnecting…]\x1b[0m\r\n');
+    refreshDocks();
+    try {
+      await startConnection();
+      if (record.disposed) return;
+      if (record.sessionReady) window.harbor.resize(id, term.cols, term.rows).catch(() => {});
+      refreshDocks();
+    } catch (err) {
+      showConnectionError(err);
+    } finally {
+      record.connecting = false;
+      if (!record.disposed && activeId === id && !anyDialogOpen()) term.focus();
+    }
+  };
+
+  try {
+    await startConnection();
+    if (record.disposed) return null;
     if (zone === 'bottom') {
       bottomActiveId = id;
       senderTargetId = id;
@@ -2630,6 +2735,11 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     refreshDocks();
     return id;
   } catch (err) {
+    if (networkTab && !record.disposed) {
+      showConnectionError(err);
+      selectTab(id);
+      return null;
+    }
     setStatus(`Failed to start ${title}: ${err.message || err}`, true);
     window.harbor.close(id).catch(() => {});
     disposeTab(id, zone);
@@ -2758,7 +2868,7 @@ function setLocalMode(record, on) {
     // Entering read-only browsing leaves any sync channel and disarms the
     // account arm — input paths are shut, not just hidden.
     if (record.syncChannel) { record.syncChannel = null; updateSyncBadge(record); }
-    if (record.accountArm) record.accountArm.stop();
+      if (record.accountArm) record.accountArm.stop();
     cancelSendTrigger(record);
     cancelSenderJobFor(record.id);
     if (autoZState?.sessionId === record.id) {

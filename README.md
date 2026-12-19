@@ -55,7 +55,14 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   Outline. Off by default, terminal screen contents are never shared with
   the CLI; see [docs/agent-cli.md](docs/agent-cli.md)
 - Focus Mode and per-dock View toggles
-- Disconnect banner with manual Enter/button reconnect per session
+- SSH, SFTP, TCP and Telnet tabs retain scrollback on disconnect.
+  Press Enter or Reconnect to try again in the same tab, even after a failed retry.
+- Type two or more echoed characters to see up to six matching commands
+  from that tab. Select with ↑/↓ and Tab or click to complete, then Enter
+  to run. Esc dismisses suggestions.
+- Hover over a 10-, 13-, 16- or 19-digit Unix timestamp to see local time and UTC offset.
+- At a serial password prompt, choose a saved OneKey password and confirm
+  to send it once to the displayed port. Cancel to enter it manually.
 - Drop regular files onto an SSH terminal at an empty shell prompt.
   After confirmation, Harbor sends `rz` to that terminal and uploads to
   its current directory. Use Built-in SSH on Windows. Explicit SFTP

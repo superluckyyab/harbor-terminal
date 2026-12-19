@@ -19,6 +19,7 @@ const { registerAgentIpc } = require('./ipc/agent.ipc.cjs');
 const { registerSessionIpc } = require('./ipc/session.ipc.cjs');
 const { registerTransferIpc } = require('./ipc/transfer.ipc.cjs');
 const { SerialPort } = require('serialport');
+const { createSerialPrompt, sendSerialPassword } = require('../core/terminal/serial-password.cjs');
 const { verifySshHost } = require('../core/transport/ssh/known-hosts.cjs');
 const tf = require('../core/transfer/coordinator.cjs');
 const { createSshZmodem } = require('../core/transfer/zmodem/ssh.cjs');
@@ -232,6 +233,7 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     autoShell: request.auto === true,
     serialEndpoint: descriptor.kind === 'serial' ? descriptor.label : null,
     serialTaps: descriptor.kind === 'serial' ? new Set() : null,
+    serialPrompt: descriptor.kind === 'serial' ? createSerialPrompt() : null,
     decoder: runtime.decoder,
     encoding: runtime.encoding,
     canModem, kind: descriptor.kind, modem: null,
@@ -262,7 +264,7 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     // nothing downstream ever sees undecoded buffers.
     const text = entry.decoder ? entry.decoder.write(data) : data;
     if (!text) return;
-    sendToOwner(IPC.SESSION_DATA, id, text);
+    sendToOwner(IPC.SESSION_DATA, id, text, entry.serialPrompt?.feed(text));
     if (entry.serialTaps && entry.serialTaps.size > 0) {
       for (const tap of [...entry.serialTaps]) {
         try { tap(text); } catch { /* tap failure must not disrupt terminal output */ }
@@ -368,9 +370,22 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
 // the single sink so scheduled/agent writes reuse the exact transport
 // path without any extra injection, mirroring, or second shell.
 function entryTextWrite(entry, data) {
+  entry.serialPrompt?.reset();
   const payload = entry.encoding ? encodeText(data, entry.encoding) : data;
   return entry.pty.write(payload) !== false;
 }
+
+ipcMain.handle(IPC.SERIAL_PASSWORD, async (event, id, token, revision, entryId) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  const entry = sessions.get(validateSessionId(id));
+  if (!entry?.serialPrompt || entry.webContentsId !== event.sender.id) return false;
+  return sendSerialPassword({
+    prompt: entry.serialPrompt, token,
+    owns: () => isOwnFrame(event) && sessions.get(id) === entry && !entry.modem && !entry.serialTaps.size,
+    read: (current) => getOneKeyStore().reveal(revision, entryId, current),
+    write: (data) => entryTextWrite(entry, data),
+  });
+});
 
 registerSessionIpc({
   isOwnFrame,
@@ -1688,6 +1703,7 @@ function publishLockState(state) {
     // A pending built-in SSH auth prompt must not outlive the lock —
     // established shells keep running (the terminal wire is not auth).
     for (const [id2, entry2] of [...sessions.entries()]) {
+      entry2.serialPrompt?.reset();
       if (entry2.builtinSsh && entry2.sshStarting) destroySession(id2);
     }
     if (sshPrompt) { try { sshPrompt.finish(null); } catch { /* gone */ } }

@@ -53,7 +53,10 @@ async function createRuntime({
   } else if (descriptor.executable) {
     // local / ssh / sftp / tmux / tunnel: PTY-backed interactive process;
     // the PTY name and env.TERM advertise the same validated terminal type.
-    transport = pty.spawn(descriptor.executable, descriptor.args, {
+    const args = descriptor.kind === 'ssh' || descriptor.kind === 'sftp'
+      ? ['-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', ...descriptor.args]
+      : descriptor.args;
+    transport = pty.spawn(descriptor.executable, args, {
       name: descriptor.terminalType || 'xterm-256color',
       cols: 80,
       rows: 24,

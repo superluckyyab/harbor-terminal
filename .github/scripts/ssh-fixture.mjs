@@ -160,10 +160,15 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
             return;
           }
           input = (input + chunk.toString('ascii')).slice(-128);
+          if (input.startsWith('hint')) shell.write(chunk);
           const match = /^([^\r\n]*)[\r\n]/.exec(input);
           if (!match) return;
           input = '';
           const cmd = match[1].trim();
+          if (cmd.startsWith('hint')) {
+            shell.write('\r\n1700000000\r\n');
+            return;
+          }
           if (cmd === 'probe') {
             shell.write('__fixture_shell_resumed__\r\n');
             return;
@@ -303,6 +308,7 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
     execRuns,
     get sftpRequests() { return sftpRequests; },
     get authentications() { return authentications; },
+    disconnectLatest() { [...connections].at(-1)?.end(); },
     set rzAvailable(value) { rzAvailable = value === true; },
     async close() {
       for (const child of peers) child.kill();

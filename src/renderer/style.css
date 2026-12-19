@@ -215,6 +215,21 @@ body {
 .pane { position: relative; flex: 1 1 100%; display: none; min-width: 0; }
 .pane.active { display: flex; flex-direction: column; }
 .terminal-host { flex: 1; min-height: 0; position: relative; overflow: hidden; }
+.command-hints, .timestamp-hint {
+  position: absolute; z-index: 20; max-width: 100%; padding: 3px;
+  background: var(--bar); border: 1px solid var(--border); border-radius: 4px;
+  box-shadow: 0 3px 12px #0005; font: var(--ui-font-size) monospace;
+}
+.timestamp-hint { pointer-events: none; color: var(--text); padding: 5px 8px; }
+.command-hints { max-height: 48%; overflow: auto; min-width: min(18em, 100%); }
+.command-hints button {
+  display: block; width: 100%; padding: 4px 8px; border: none; cursor: pointer;
+  font: inherit; color: var(--text); background: transparent; text-align: left;
+  overflow: hidden; text-overflow: ellipsis; white-space: pre;
+}
+.command-hints button:hover, .command-hints button[aria-selected="true"] {
+  background: var(--accent); color: var(--bg);
+}
 .empty-state {
   position: absolute; inset: 0; display: flex; flex-direction: column;
   align-items: center; justify-content: safe center; gap: 8px; padding: 4px;
