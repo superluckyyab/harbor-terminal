@@ -659,18 +659,21 @@ async function runZmodemDropUpload(event, id, entry, paths) {
     if (res.response !== 1) return { canceled: true };
     if (entry.modem || modemStates.has(wcId)) throw new Error('A transfer is already active');
 
-    const offsets = [];
-    let offset = 0;
-    for (const file of files) {
-      offsets.push(offset);
-      offset += file.size;
-    }
+    let completedBytes = 0;
+    let uploadBytes = totalBytes;
     const completion = Promise.withResolvers();
-    const drop = { files, resolve: completion.resolve, progress(ev) {
-      if (!Number.isFinite(ev.sent)) return;
-      job.mayLeavePartial = true;
-      job.progress(`Uploading ${ev.file} via ZMODEM...`, offsets[ev.index] + ev.sent, totalBytes);
-    } };
+    const drop = {
+      files,
+      resolve: completion.resolve,
+      progress(ev) {
+        if (ev.skipped) uploadBytes -= ev.of;
+        if (!Number.isFinite(ev.sent)) return;
+        job.mayLeavePartial = true;
+        const bytes = completedBytes + ev.sent;
+        if (ev.count !== undefined) completedBytes = bytes;
+        job.progress(`Uploading ${ev.file} via ZMODEM...`, bytes, uploadBytes);
+      },
+    };
     // Reserve the same modem slot as a manual rz before sending any input.
     const transfer = startAutoZ(event, entry, id, 'send', drop);
     job.update({ text: 'Waiting for rz in the terminal...', bytes: 0, total: totalBytes });
