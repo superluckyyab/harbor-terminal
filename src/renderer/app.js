@@ -2361,10 +2361,6 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       if (networkTab) {
         // A dead full-screen program cannot restore the normal buffer itself.
         term.write('\x1b[?47l\x1b[!p\x1b[?2004l');
-        if (stagedSender?.targetId === id) {
-          stagedSender = null;
-          senderInput.value = '';
-        }
       }
       record.agentResultView?.clear();
       record.takeoverActive = false;
