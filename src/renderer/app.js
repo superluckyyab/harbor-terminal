@@ -4902,6 +4902,7 @@ $('dock-tab-sender').addEventListener('click', () => {
   $('dock-tab-shell').classList.remove('active');
   $('sender-view').hidden = false;
   $('bottom-shell-view').hidden = true;
+  layoutPanes();
   updateSenderTarget();
 });
 $('dock-tab-shell').addEventListener('click', () => {
