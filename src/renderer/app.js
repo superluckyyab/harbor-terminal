@@ -2660,7 +2660,20 @@ function wireSearch(record) {
   ruler.title = 'Click or drag to jump through terminal history';
   const jump = (e) => {
     const rect = ruler.getBoundingClientRect();
-    const line = Math.floor((e.clientY - rect.top) / rect.height * term.buffer.active.length);
+    const length = term.buffer.active.length;
+    const row = (e.clientY - rect.top) / rect.height * length;
+    let line = Math.floor(row);
+    // The ruler paints 6–12px tall marks, often much taller than a row.
+    // SearchAddon 0.16 exposes counts publicly but only its decorations
+    // retain the live marker lines as the buffer scrolls.
+    let distance = 7 * length / rect.height;
+    for (const { decoration } of search._decorationManager?._highlightDecorations ?? []) {
+      const candidate = decoration.marker.line;
+      if (candidate >= 0 && Math.abs(candidate - row) < distance) {
+        distance = Math.abs(candidate - row);
+        line = candidate;
+      }
+    }
     term.scrollToLine(Math.max(0, line - Math.floor(term.rows / 2)));
   };
   ruler.addEventListener('pointerdown', (e) => {
