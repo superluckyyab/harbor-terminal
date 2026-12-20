@@ -1311,4 +1311,7 @@ body.dock-dragging:has(.grip-bottom.dragging, .grip-left-split.dragging) { curso
 .agent-msg.bad { color: var(--err, #e88); }
 .outline-target { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .outline-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.outline-source { flex: 0 0 14px; text-align: center; font: bold 12px/1 monospace; }
+.outline-manual::before { content: ">_"; color: var(--pink); }
+.outline-dsh::before { content: "◆"; color: var(--accent); }
 .outline-nojump { opacity: .55; }

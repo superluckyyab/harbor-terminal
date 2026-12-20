@@ -215,6 +215,8 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     await typeCommand('echo __outline_one__', '__outline_one__');
     await waitFor('first terminal outline only', () => evaluate(
       `${outlineText}.includes('echo __outline_one__')`));
+    assert.equal(await evaluate(`[...document.querySelectorAll('#outline-body li')]
+      .some(li => li.textContent === 'echo __outline_one__' && li.querySelector('.outline-manual'))`), true);
     assert.equal(await evaluate(`${outlineText}.includes('echo __outline_two__')`), false,
       'second terminal command is isolated from the first outline');
     await evaluate(`document.querySelectorAll('#tabs .tab')[1].click()`);
@@ -542,7 +544,7 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   await evaluate(`document.querySelector('#tabs .tab-item[data-sid=${JSON.stringify(chosenId)}] .tab').click()`);
   await evaluate(`${byId('dock-tab-outline')}.click()`);
   const outlineHasAgentCmd = (s) => evaluate(`[...document.querySelectorAll('#outline-body li')]
-    .some(li => li.textContent === ${JSON.stringify(s)})`);
+    .some(li => li.textContent === ${JSON.stringify(s)} && li.querySelector('.outline-dsh'))`);
   await waitFor('full approved line in the pinned terminal Outline', () => outlineHasAgentCmd(agentCmd));
   await evaluate(`${otherTab}?.click()`);
   assert.equal(await outlineHasAgentCmd(agentCmd), false, 'approved command stays isolated to its terminal');

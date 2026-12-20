@@ -1619,6 +1619,18 @@ function outlineTargetRecord() {
   return workbenchTargetRecord();
 }
 
+// Match each OSC 133 execution to at most one interactive send, while
+// both anchors are live. Keep the source even after scrollback is trimmed.
+function pairOutlineCommand(entry, shell) {
+  if (entry.dupSuppressed || entry.marker.isDisposed || entry.source === 'dsh-result') return;
+  const match = shell.find((x) => !x.paired && x.kind === 'command' && x.label === entry.label
+    && x.marker && !x.marker.isDisposed && Math.abs(x.marker.line - entry.marker.line) <= 1);
+  if (!match) return;
+  match.paired = true;
+  match.source = entry.source;
+  entry.dupSuppressed = true;
+}
+
 function mergedOutlineEntries(t) {
   if (!t || t.disposed) return [];
   const shell = t.shellOutline ? t.shellOutline.entries : [];
@@ -1627,18 +1639,7 @@ function mergedOutlineEntries(t) {
   // the scroll-to-line target is gone. Dead-marker history renders first in
   // stable order, live markers sort by buffer line after it.
   const all = [...t.bookmarks, ...shell, ...typed].filter((b) => b.marker);
-  for (const b of all) {
-    // OSC 133 is authoritative while both anchors are live: an adjacent
-    // same-label typed echo is a proven duplicate — the flag persists even
-    // after either marker scrolls off, but is never *established* on dead
-    // markers so genuine repeats survive a trim.
-    if (!b.typed || b.dupSuppressed || b.marker.isDisposed) continue;
-    if (shell.some((x) => x.kind === 'command' && x.label === b.label
-        && x.marker && !x.marker.isDisposed
-        && Math.abs(x.marker.line - b.marker.line) <= 1)) {
-      b.dupSuppressed = true;
-    }
-  }
+  for (const entry of typed) pairOutlineCommand(entry, shell);
   const gone = all.filter((b) => b.marker.isDisposed && !b.dupSuppressed);
   const live = all.filter((b) => !b.marker.isDisposed && !b.dupSuppressed)
     .sort((a, b) => a.marker.line - b.marker.line);
@@ -1681,7 +1682,13 @@ function rebuildOutline() {
     const li = document.createElement('li');
     const live = b.marker && !b.marker.isDisposed;
     const sq = document.createElement('span');
-    sq.className = b.kind === 'command' ? 'sq sq-pink' : 'sq sq-blue';
+    if (b.kind === 'command') {
+      const agent = b.source === 'dsh' || b.source === 'dsh-result';
+      sq.className = 'outline-source ' + (agent ? 'outline-dsh' : 'outline-manual');
+      sq.title = agent ? 'dsh' : 'Manual input';
+      sq.setAttribute('role', 'img');
+      sq.setAttribute('aria-label', sq.title);
+    } else sq.className = 'sq sq-blue';
     const name = document.createElement('span');
     name.className = 'outline-label';
     name.textContent = b.label;
@@ -2220,19 +2227,11 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
               || typeof term.registerMarker !== 'function') return null;
           return term.registerMarker(0);
         },
-        onCommand: (text, marker) => {
-          // Echo proof already ran — keep the entry even if scrollback
-          // trimming disposed the marker between submit and confirmation;
-          // the marker only controls later jumpability.
+        onCommand: (text, marker, source) => {
+          // A trimmed marker only disables jumping to the command.
           if (record.disposed) return;
-          const entry = { marker, label: text, kind: 'command', typed: true };
-          // Establish the OSC 133 duplicate flag eagerly while both anchors
-          // are still live — a later trim then can't resurrect the dup.
-          if (record.shellOutline?.entries?.some((x) => x.kind === 'command'
-              && x.label === text && x.marker && !x.marker.isDisposed
-              && Math.abs(x.marker.line - marker.line) <= 1)) {
-            entry.dupSuppressed = true;
-          }
+          const entry = { marker, label: text, kind: 'command', source };
+          if (record.shellOutline) pairOutlineCommand(entry, record.shellOutline.entries);
           record.typedEntries.push(entry);
           marker.onDispose(() => {
             if (outlineTargetRecord() === record && !record.disposed) queueMicrotask(rebuildOutline);
@@ -2254,6 +2253,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
         if (payload?.clear) { agentResultView.clear(payload.id); return; }
         if (!record.disposed && !record.exited && record.sessionReady
             && !document.body.classList.contains('screen-is-locked')) {
+          if (payload.status === 'running') record.typedOutline?.resultCommand(payload.command);
           agentResultView.show(payload);
         }
       }));
@@ -2997,7 +2997,7 @@ async function openPasteDialog(initial, record, { quick = false } = {}) {
     const out = t.term && t.term.modes && t.term.modes.bracketedPasteMode
       ? bracketWrap(text) : text;
     try {
-      const ok = await window.harbor.write(t.id, out);
+      const ok = await writePaste(t, out);
       if (gen === pasteGen) setStatus(ok ? 'Pasted.' : 'Paste could not be sent.', !ok);
     } catch {
       if (gen === pasteGen) setStatus('Paste could not be sent.', true);
@@ -3231,6 +3231,19 @@ for (const id of ['paste-tabs', 'paste-tabwidth', 'paste-eol']) {
   $(id).addEventListener('change', pasteErr.bind(null, ''));
 }
 
+function writePaste(target, out) {
+  const recorder = target.term.buffer.active.type === 'normal' ? target.typedOutline : null;
+  // Model a bare LF as a submit, keeping the original wire bytes intact.
+  recorder?.input(out.replace(/\r?\n/g, '\r'));
+  return window.harbor.write(target.id, out).then((ok) => {
+    if (!ok) recorder?.altScreen();
+    return ok;
+  }).catch((err) => {
+    recorder?.altScreen();
+    throw err;
+  });
+}
+
 $('paste-send').addEventListener('click', () => {
   if (!pasteDlg.open || pasteBusy) return;
   const target = pasteTarget;
@@ -3243,14 +3256,13 @@ $('paste-send').addEventListener('click', () => {
   catch (err) { pasteErr(err.message); return; }
   if (payload.length === 0) { closePasteDialog(); return; }
   const gen = pasteGen;
-  const targetId = target.id;
   const targetName = target.nameSpan.textContent;
   // Bracketed-paste markers wrap once when the remote advertised support —
   // the exact requested EOLs are sent (term.paste always normalizes).
   const out = target.term.modes && target.term.modes.bracketedPasteMode
     ? bracketWrap(payload) : payload;
   setPasteBusy(true);
-  window.harbor.write(targetId, out)
+  writePaste(target, out)
     .then((ok) => {
       if (gen !== pasteGen || !pasteDlg.open) return; // stale completion
       if (ok === true) {

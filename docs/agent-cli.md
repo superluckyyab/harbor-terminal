@@ -233,5 +233,6 @@ The terminal's own **Outline** panel is the only command history — it records
 what the shell echoes or marks semantically, on a best-effort basis, and
 may miss commands when the shell does not echo them (e.g. no-echo
 prompts). A sent command appears there only after the shell echoes it or
-emits its execution marker; Harbor never reads terminal output back for the
+emits its execution marker. Independent result runs appear when they start.
+Outline uses `>_` for manual commands and `◆` for dsh. Harbor never reads terminal output back for the
 Agent. Do not put secrets in an `exec` command or proposal.

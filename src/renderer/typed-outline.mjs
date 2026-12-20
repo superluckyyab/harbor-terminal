@@ -176,11 +176,11 @@ export function createTypedCommandRecorder({
     }
     // The marker only controls whether the entry can jump later — echo
     // proof is what publishes, so a marker trimmed after submit still wins.
-    if (!disposed && p.echo.includes(p.text)) onCommand(p.text, p.marker);
+    if (!disposed && p.echo.includes(p.text)) onCommand(p.text, p.marker, p.source);
     else discard(p.marker);
   }
 
-  function armPending(text, marker, echo) {
+  function armPending(text, marker, echo, source = 'manual') {
     while (pendings.length >= MAX_PENDING) {
       const old = pendings.shift();
       if (old.timer !== null) {
@@ -188,7 +188,7 @@ export function createTypedCommandRecorder({
       }
       discard(old.marker);
     }
-    const p = { text, echo, marker, timer: null };
+    const p = { text, echo, marker, source, timer: null };
     pendings.push(p);
     p.timer = setTimeoutFn(() => finishPending(p), timeoutMs);
     // The complete echo commonly arrives before Enter's output chunk; finish
@@ -351,8 +351,11 @@ export function createTypedCommandRecorder({
     if (!clean) return;
     if (editing) echoCurrent = capEcho(echoCurrent + clean);
     for (const p of [...pendings]) {
-      p.echo = capEcho(p.echo + clean);
+      // A log dump can share the first read with the command echo. Check
+      // before trimming, then keep only the overlap needed for a split echo.
+      p.echo += clean;
       if (p.echo.includes(p.text)) finishPending(p);
+      else p.echo = p.echo.slice(-p.text.length);
     }
   }
 
@@ -376,23 +379,33 @@ export function createTypedCommandRecorder({
     }
   }
 
-  // Agent-sent line: queues echo proof independently of live typing.
-  // Any in-progress editable input is cleared first — the agent command
-  // is a separate send and must never merge with or inherit a typed tail.
+  function agentLine(raw) {
+    const text = String(raw ?? '').trim();
+    if (!text || text.length > APPROVED_MAX || /[\x00-\x1f\x7f-\x9f]/.test(text)) return null;
+    let marker;
+    try { marker = captureMarker(text); } catch { return null; }
+    return marker ? { text, marker } : null;
+  }
+
+  // Result runs have their own channel. The main process supplies the
+  // command shown in the result view, independent of the interactive line.
+  function resultCommand(raw) {
+    if (disposed) return;
+    const run = agentLine(raw);
+    if (run) onCommand(run.text, run.marker, 'dsh-result');
+  }
+
+  // An agent write to the interactive shell must not inherit a typed tail.
   function approvedCommand(raw) {
     if (disposed) return;
-    const text = String(raw ?? '').trim();
     uncertain = false;
     cancelLine();
     editing = false;
     echoCurrent = '';
     pasteMode = false;
     pasteBuf = '';
-    if (!text || text.length > APPROVED_MAX || /[\x00-\x1f\x7f-\x9f]/.test(text)) return;
-    let marker = null;
-    try { marker = captureMarker(text); } catch { marker = null; }
-    if (!marker) return;
-    armPending(text, marker, '');
+    const run = agentLine(raw);
+    if (run) armPending(run.text, run.marker, '', 'dsh');
   }
 
   function dispose() {
@@ -409,5 +422,5 @@ export function createTypedCommandRecorder({
     return visible.endsWith(line) ? line : '';
   }
 
-  return { input, output, altScreen, approvedCommand, echoedPrefix, dispose };
+  return { input, output, altScreen, approvedCommand, resultCommand, echoedPrefix, dispose };
 }

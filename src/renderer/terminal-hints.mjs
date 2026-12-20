@@ -3,6 +3,7 @@ export function matchingCommands(entries, prefix) {
   if (prefix.trim().length < 2) return [];
   const matches = new Set();
   for (let i = entries.length - 1; i >= 0 && matches.size < 6; i--) {
+    if (entries[i].source === 'dsh-result') continue;
     const text = entries[i].label;
     if (text.startsWith(prefix) && text !== prefix && !/[\x00-\x1f\x7f-\x9f]/.test(text)) {
       matches.add(text);

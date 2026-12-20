@@ -26,6 +26,7 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   use Enter / Shift+Enter to move between matches, or click the bright
   marks on the right to jump through scrollback. Up to 5,000 hits are highlighted.
 - Outline bookmarks: mark the active buffer line and jump back to it.
+  Outline marks manual commands with `>_` and dsh commands with `◆`.
   Commands typed in each terminal are kept in that terminal's own Outline,
   isolated from other tabs and published only after matching terminal echo
   (so no-echo password input is not captured); semantic shell commands also
@@ -51,8 +52,8 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   built-in SSH or Windows PowerShell pane grants exact-session takeover for
   direct terminal input and bounded command output; other terminals can use
   per-command proposals reviewed in Harbor. No separate Agent send history
-  or audit file is written: echoed commands can appear in that terminal's
-  Outline. Off by default, terminal screen contents are never shared with
+  or audit file is written. Outline lists echoed terminal commands and
+  independent dsh result runs when they start. Off by default, terminal screen contents are never shared with
   the CLI; see [docs/agent-cli.md](docs/agent-cli.md)
 - Focus Mode and per-dock View toggles
 - SSH, SFTP, TCP and Telnet tabs retain scrollback on disconnect.
