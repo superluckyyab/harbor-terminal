@@ -18,7 +18,7 @@ import { needsSendReview, interpretEscapes } from './terminal-text.mjs';
 import { createSendTrigger, validateTriggerPattern, TRIGGER_REPLY_MAX } from './send-trigger.mjs';
 import { initScreenLockUI } from './screen-lock-ui.mjs';
 import { initSshAuth } from './ssh-auth-ui.mjs';
-import { attachShellOutline } from './shell-outline.mjs';
+import { attachShellOutline, pastedCommandMarker } from './shell-outline.mjs';
 import { createTypedCommandRecorder } from './typed-outline.mjs';
 import { wireTerminalHints } from './terminal-hints.mjs';
 import { createAgentSentView } from './agent-sent-view.mjs';
@@ -2213,6 +2213,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   };
   wireSearch(record);
   const hints = wireTerminalHints(record);
+  const pastedEntries = [];
   if (['local', 'ssh', 'tmux'].includes(record.kind)) {
     try {
       record.shellOutline = attachShellOutline(term, () => {
@@ -2229,11 +2230,14 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
               || typeof term.registerMarker !== 'function') return null;
           return term.registerMarker(0);
         },
-        onCommand: (text, marker, source) => {
+        onCommand: (text, marker, source, batch) => {
           // A trimmed marker only disables jumping to the command.
           if (record.disposed) return;
           const entry = { marker, label: text, kind: 'command', source };
-          if (record.shellOutline) pairOutlineCommand(entry, record.shellOutline.entries);
+          if (batch?.following) {
+            pastedEntries.push({ entry, batch: batch.group, original: marker });
+            entry.marker = null;
+          } else if (record.shellOutline) pairOutlineCommand(entry, record.shellOutline.entries);
           record.typedEntries.push(entry);
           marker?.onDispose(() => {
             if (outlineTargetRecord() === record && !record.disposed) queueMicrotask(rebuildOutline);
@@ -2336,7 +2340,22 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       if (record.disposed) return;
       // xterm can fire onWriteParsed synchronously after keyboard input.
       record.typedOutline?.output(data);
-      term.write(data);
+      if (pastedEntries.length) {
+        const pending = pastedEntries.splice(0);
+        term.write(data, () => {
+          if (record.disposed) return;
+          for (const { entry, batch, original } of pending) {
+            if (record.typedEntries.includes(entry)) {
+              entry.marker = pastedCommandMarker(term, original, entry.label, batch);
+              entry.marker?.onDispose(() => {
+                if (!record.disposed && outlineTargetRecord() === record) queueMicrotask(rebuildOutline);
+              });
+            }
+            original.dispose();
+          }
+          if (outlineTargetRecord() === record) rebuildOutline();
+        });
+      } else term.write(data);
       if (record.kind === 'serial') {
         record.serialToken = serialToken;
         if (serialToken) void offerSerialPassword(record);

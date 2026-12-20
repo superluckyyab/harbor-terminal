@@ -1,9 +1,30 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import xterm from '@xterm/xterm';
-import { attachShellOutline } from '../../src/renderer/shell-outline.mjs';
+import { attachShellOutline, pastedCommandMarker } from '../../src/renderer/shell-outline.mjs';
+import { createTypedCommandRecorder } from '../../src/renderer/typed-outline.mjs';
 
 const { Terminal } = xterm;
+
+test('multiline paste anchors follow each echoed command past intervening output', async () => {
+  const term = new Terminal({ cols: 40, rows: 12, allowProposedApi: true });
+  const entries = [];
+  const rec = createTypedCommandRecorder({
+    captureMarker: () => term.registerMarker(0),
+    onCommand: (text, marker, source, batch) => entries.push({ text, marker, batch }),
+  });
+  rec.input('pwd\rcat a.log\rcat a.log\r');
+  const echo = 'pwd\r\n/tmp\r\n$ cat a.log\r\nline one\r\nline two\r\n';
+  rec.output(echo);
+  assert.equal(entries.length, 2);
+  rec.output('$ cat a.log\r\n');
+  await new Promise(done => term.write(echo + '$ cat a.log\r\n', done));
+  const lines = entries.map(({ text, marker, batch }) =>
+    batch?.following ? pastedCommandMarker(term, marker, text, batch.group)?.line : marker.line);
+  assert.deepEqual(lines, [0, 2, 5]);
+  rec.dispose();
+  term.dispose();
+});
 
 // Minimal xterm-shaped fixture: marker registry, line buffer, OSC handler.
 // Mirrors real timing: at 'B' the cursor sits at the prompt's end; the

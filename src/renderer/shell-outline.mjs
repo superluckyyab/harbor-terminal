@@ -7,6 +7,31 @@ const MAX_ENTRIES = 100;
 const MAX_LINES = 8;
 const MAX_LABEL = 256;
 
+// A single unbracketed paste submits several lines before the first echo.
+// After xterm parses the echo, locate each subsequent command in order.
+export function pastedCommandMarker(term, original, text, batch) {
+  const buf = term.buffer.active;
+  if (buf.type !== 'normal' || original.isDisposed) return null;
+  const cursor = buf.baseY + buf.cursorY;
+  const previous = batch.previous;
+  const start = previous && !previous.isDisposed ? previous.line : original.line;
+  for (let row = start + 1; row <= cursor; row++) {
+    const line = buf.getLine(row);
+    if (!line || line.isWrapped) continue;
+    const first = row;
+    let rendered = line.translateToString(!buf.getLine(row + 1)?.isWrapped);
+    while (row < cursor && buf.getLine(row + 1)?.isWrapped) {
+      row++;
+      rendered += buf.getLine(row).translateToString(!buf.getLine(row + 1)?.isWrapped);
+    }
+    if (rendered.endsWith(text)) {
+      batch.previous = term.registerMarker(first - cursor);
+      return batch.previous;
+    }
+  }
+  return null;
+}
+
 export function attachShellOutline(term, onChange) {
   const entries = [];
   let prompt = null;          // { marker, col } from 'B'
