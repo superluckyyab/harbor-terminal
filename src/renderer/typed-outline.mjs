@@ -384,7 +384,7 @@ export function createTypedCommandRecorder({
     if (!text || text.length > APPROVED_MAX || /[\x00-\x1f\x7f-\x9f]/.test(text)) return null;
     let marker;
     try { marker = captureMarker(text); } catch { return null; }
-    return marker ? { text, marker } : null;
+    return { text, marker };
   }
 
   // Result runs have their own channel. The main process supplies the
@@ -405,7 +405,7 @@ export function createTypedCommandRecorder({
     pasteMode = false;
     pasteBuf = '';
     const run = agentLine(raw);
-    if (run) armPending(run.text, run.marker, '', 'dsh');
+    if (run?.marker) armPending(run.text, run.marker, '', 'dsh');
   }
 
   function dispose() {

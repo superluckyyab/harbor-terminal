@@ -1622,7 +1622,7 @@ function outlineTargetRecord() {
 // Match each OSC 133 execution to at most one interactive send, while
 // both anchors are live. Keep the source even after scrollback is trimmed.
 function pairOutlineCommand(entry, shell) {
-  if (entry.dupSuppressed || entry.marker.isDisposed || entry.source === 'dsh-result') return;
+  if (entry.dupSuppressed || !entry.marker || entry.marker.isDisposed || entry.source === 'dsh-result') return;
   const match = shell.find((x) => !x.paired && x.kind === 'command' && x.label === entry.label
     && x.marker && !x.marker.isDisposed && Math.abs(x.marker.line - entry.marker.line) <= 1);
   if (!match) return;
@@ -1643,7 +1643,9 @@ function mergedOutlineEntries(t) {
   const gone = all.filter((b) => b.marker.isDisposed && !b.dupSuppressed);
   const live = all.filter((b) => !b.marker.isDisposed && !b.dupSuppressed)
     .sort((a, b) => a.marker.line - b.marker.line);
-  return [...gone, ...live];
+  // Independent dsh output can be confined to the result view while a
+  // pager owns the alternate screen. Such runs have no scrollback anchor.
+  return [...gone, ...live, ...typed.filter(entry => !entry.marker)];
 }
 
 function rebuildOutline() {
@@ -1710,7 +1712,7 @@ function rebuildOutline() {
     }
     if (!live) {
       li.classList.add('outline-nojump');
-      li.title = 'Scrollback trimmed — cannot jump';
+      li.title = b.marker ? 'Scrollback trimmed — cannot jump' : 'No terminal line to jump to';
     } else {
       li.title = 'Scroll to line';
       li.addEventListener('click', () => {
@@ -2021,7 +2023,7 @@ function disposeTab(id, zone = 'center') {
     try { b.marker.dispose(); } catch { /* noop */ }
   }
   for (const b of t.typedEntries || []) {
-    try { b.marker.dispose(); } catch { /* noop */ }
+    try { b.marker?.dispose(); } catch { /* noop */ }
   }
   t.resizeObserver.disconnect();
   t.term.dispose();
@@ -2233,12 +2235,12 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
           const entry = { marker, label: text, kind: 'command', source };
           if (record.shellOutline) pairOutlineCommand(entry, record.shellOutline.entries);
           record.typedEntries.push(entry);
-          marker.onDispose(() => {
+          marker?.onDispose(() => {
             if (outlineTargetRecord() === record && !record.disposed) queueMicrotask(rebuildOutline);
           });
           while (record.typedEntries.length > 100) {
             const old = record.typedEntries.shift();
-            try { old.marker.dispose(); } catch { /* gone */ }
+            try { old.marker?.dispose(); } catch { /* gone */ }
           }
           if (outlineTargetRecord() === record) rebuildOutline();
         },

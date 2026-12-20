@@ -266,6 +266,19 @@ test('split command echo survives a large first log read and pager switch', () =
   assert.deepEqual(h.commands, [['tail -f /var/log/syslog', 1], ['less /var/log/messages', 2]]);
 });
 
+test('a running dsh result remains visible without a line in the alternate screen', () => {
+  const entries = [];
+  const rec = createTypedCommandRecorder({
+    captureMarker: () => null,
+    onCommand: (...entry) => entries.push(entry),
+  });
+  rec.altScreen();
+  rec.resultCommand('journalctl -n 50');
+  rec.approvedCommand('hidden');
+  assert.deepEqual(entries, [['journalctl -n 50', null, 'dsh-result']]);
+  rec.dispose();
+});
+
 test('dsh result commands preserve manual editing and direct sends still require echo', () => {
   const seen = [];
   const rec = createTypedCommandRecorder({
