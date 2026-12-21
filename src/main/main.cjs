@@ -271,6 +271,7 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
           saved = await passwordVault.bind(sshPasswordEndpoint(remote, choice), choice.oneKeyId);
         }
       } catch { /* safeStorage failure must not affect authentication */ }
+      if (saved && sshOwner === owner && sshAccess()) sshPasswordChoice.useSaved(saved);
       if (sessions.get(id) === entry) sendToOwner(IPC.ONEKEY_PASSWORD_STATUS, id, { saved: Boolean(saved) });
     },
     revalidateSerial: async () => {

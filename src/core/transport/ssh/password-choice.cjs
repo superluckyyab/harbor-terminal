@@ -49,6 +49,7 @@ function createSshPasswordChoice({ snapshot, answers, owns }) {
       }
       return value;
     },
+    useSaved(id) { selectedId = id; },
     clear() { selectedId = null; },
   };
 }
