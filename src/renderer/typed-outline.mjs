@@ -208,9 +208,12 @@ export function createTypedCommandRecorder({
     if (buf?.type !== 'normal') return null;
     const row = buf.getLine(buf.baseY + buf.cursorY);
     const col = buf.cursorX;
-    if (!row || row.translateToString(true, col)) return null;
+    if (!row) return null;
+    const right = row.translateToString(true, col);
+    // Only accept pre-existing content separated from the input by a gap.
+    if (right && !right.startsWith(' ')) return null;
     const marker = term.registerMarker(0);
-    return marker && { marker, col, prefix: row.translateToString(false, 0, col) };
+    return marker && { marker, col, prefix: row.translateToString(false, 0, col), right };
   }
 
   function resetEcho() {
@@ -225,7 +228,7 @@ export function createTypedCommandRecorder({
     const last = buf.baseY + buf.cursorY - 1;
     for (const p of pendings) {
       if (!p.boundary || p.marker.isDisposed || p.marker.line > last) continue;
-      const { col, prefix } = p.boundary;
+      const { col, prefix, right } = p.boundary;
       let first = last;
       while (first > p.marker.line && buf.getLine(first)?.isWrapped) first--;
       // A completion listing can redraw the prompt below its original row.
@@ -242,6 +245,14 @@ export function createTypedCommandRecorder({
       }
       for (let row = first; row <= end && text.length <= maxLen; row++) {
         text += buf.getLine(row).translateToString(row === end, row === first ? col : 0);
+      }
+      if (first === end && right) {
+        const start = col + right.length - right.trimStart().length;
+        const row = buf.getLine(first);
+        if (row.translateToString(true, start) === right.trimStart()
+            && !row.translateToString(false, start - 1, start).trim()) {
+          text = row.translateToString(true, col, start);
+        }
       }
       text = text.trim();
       if (text && text.length <= maxLen && !/[\x00-\x1f\x7f-\x9f]/.test(text)

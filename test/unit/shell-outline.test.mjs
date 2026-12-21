@@ -268,6 +268,13 @@ test('Outline records the displayed command after remote completion, recall and 
   assert.deepEqual(entries.map(([text]) => text),
     ['cd /lib/systemd/system', 'journalctl -f -u leds', 'cd /lib/system', 'history']);
   assert.deepEqual(entries.slice(0, 2).map(([, row]) => row), [2, 4]);
+  await output('$ \x1b[26G10:15\r$ ');
+  rec.input('cd /lib/sys\t\r');
+  await output('cd /lib/systemd/system\r\n$ \x1b[26G10:16\r$ ');
+  rec.input('\x1b[A\r');
+  await output('journalctl -f -u leds\r\n');
+  assert.deepEqual(entries.slice(4).map(([text]) => text),
+    ['cd /lib/systemd/system', 'journalctl -f -u leds']);
   rec.dispose();
   term.dispose();
 });
