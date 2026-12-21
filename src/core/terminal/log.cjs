@@ -23,7 +23,7 @@ const fs = require('node:fs');
 const MAX_LOG_BYTES = 16 * 1024 * 1024;
 const MAX_PENDING_BYTES = 256 * 1024;
 
-function createSessionLog(filePath, deps = {}) {
+function createSessionLog(filePath, deps = {}, pendingLimit = MAX_PENDING_BYTES) {
   const openSync = deps.openSync || fs.openSync;
   const writeAsync = deps.write || fs.write;
   const closeSync = deps.closeSync || fs.closeSync;
@@ -110,7 +110,7 @@ function createSessionLog(filePath, deps = {}) {
       if (closing || closed || failed) return false;
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
       if (buf.length === 0) return true;
-      if (accepted + buf.length > MAX_LOG_BYTES || pending + buf.length > MAX_PENDING_BYTES) {
+      if (accepted + buf.length > MAX_LOG_BYTES || pending + buf.length > pendingLimit) {
         return false;
       }
       accepted += buf.length;
@@ -128,7 +128,39 @@ function createSessionLog(filePath, deps = {}) {
   };
 }
 
-module.exports = { createSessionLog, MAX_LOG_BYTES, MAX_PENDING_BYTES };
+// Terminal callbacks deliver decoded text in arbitrary chunks. Stamp only
+// the first text on a line, before the byte limits are applied.
+function createTimestampedLog(filePath, deps = {}) {
+  // Worst sustained expansion: "x\n" becomes "MM-DD HH:mm:ss x\n".
+  // Reserve space for prefixes while keeping the file cap in actual bytes.
+  const log = createSessionLog(filePath, deps, 9 * MAX_PENDING_BYTES);
+  const write = log.write;
+  const now = deps.now || (() => new Date());
+  let lineStart = true;
+
+  log.write = (text) => {
+    if (!text) return write(text);
+    if (!lineStart && !text.includes('\n')) return write(text);
+    const date = now();
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    const prefix = month + '-' + day + ' ' + date.toTimeString().slice(0, 8) + ' ';
+    // A bare CR redraws the current line. Only LF starts a new one.
+    const output = text.replace(/[^\r\n]+|\n/g, (content) => {
+      if (content === '\n') {
+        lineStart = true;
+        return content;
+      }
+      if (!lineStart) return content;
+      lineStart = false;
+      return prefix + content;
+    });
+    return write(output);
+  };
+  return log;
+}
+
+module.exports = { createSessionLog, createTimestampedLog, MAX_LOG_BYTES, MAX_PENDING_BYTES };
 
 // App-owned auto-log file name: UTC-safe timestamp + random suffix; the
 // directory is always chosen and canonicalized by the main process — this

@@ -191,13 +191,45 @@ body {
   flex: 1; max-width: 320px; height: 24px; background: var(--bg);
   border: 1px solid var(--border); color: var(--text); padding: 0 8px; font-size: var(--ui-font-size);
 }
+.search-bar input { min-width: 0; }
 .search-bar input:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
+#search-regex { font: bold 15px monospace; }
+#search-count { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+#search-input[aria-invalid="true"] { outline: 1px solid #ed7066; }
+/* Share the existing 15px gutter without reflowing terminal history. */
+.terminal-host.search-hits .xterm .scrollbar.vertical {
+  transform: scaleX(.53);
+  transform-origin: left;
+}
+.terminal-host:not(.search-hits) .xterm-decoration-overview-ruler { visibility: hidden; }
+.terminal-host.search-hits .xterm-decoration-overview-ruler {
+  transform: scaleX(.46);
+  transform-origin: right;
+  pointer-events: auto;
+  cursor: pointer;
+  background: rgba(128, 128, 128, .12);
+}
 .terminal-area { flex: 1; display: flex; position: relative; min-height: 0; }
 .terminal-area.split .pane.active { flex: 1 1 50%; }
 .terminal-area.split .pane.split-secondary { display: flex; flex-direction: column; flex: 1 1 50%; border-left: 1px solid var(--sep-right); }
 .pane { position: relative; flex: 1 1 100%; display: none; min-width: 0; }
 .pane.active { display: flex; flex-direction: column; }
 .terminal-host { flex: 1; min-height: 0; position: relative; overflow: hidden; }
+.command-hints, .timestamp-hint {
+  position: absolute; z-index: 20; max-width: 100%; padding: 3px;
+  background: var(--bar); border: 1px solid var(--border); border-radius: 4px;
+  box-shadow: 0 3px 12px #0005; font: var(--ui-font-size) monospace;
+}
+.timestamp-hint { pointer-events: none; color: var(--text); padding: 5px 8px; }
+.command-hints { max-height: 48%; overflow: auto; min-width: min(18em, 100%); }
+.command-hints button {
+  display: block; width: 100%; padding: 4px 8px; border: none; cursor: pointer;
+  font: inherit; color: var(--text); background: transparent; text-align: left;
+  overflow: hidden; text-overflow: ellipsis; white-space: pre;
+}
+.command-hints button:hover, .command-hints button[aria-selected="true"] {
+  background: var(--accent); color: var(--bg);
+}
 .empty-state {
   position: absolute; inset: 0; display: flex; flex-direction: column;
   align-items: center; justify-content: safe center; gap: 8px; padding: 4px;
@@ -1279,4 +1311,7 @@ body.dock-dragging:has(.grip-bottom.dragging, .grip-left-split.dragging) { curso
 .agent-msg.bad { color: var(--err, #e88); }
 .outline-target { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .outline-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.outline-source { flex: 0 0 14px; text-align: center; font: bold 12px/1 monospace; }
+.outline-manual::before { content: ">_"; color: var(--pink); }
+.outline-dsh::before { content: "◆"; color: var(--accent); }
 .outline-nojump { opacity: .55; }

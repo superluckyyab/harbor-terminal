@@ -143,7 +143,7 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   const keyEv = async (k, code, mods) => {
     await cdp('Input.dispatchKeyEvent', {
       type: 'keyDown', key: k, code, modifiers: mods,
-      windowsVirtualKeyCode: k === '=' ? 187 : k === '-' ? 189 : 48 });
+      windowsVirtualKeyCode: k === '=' ? 187 : k === '-' ? 189 : k.toUpperCase().charCodeAt(0) });
     await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: k, code });
   };
   // Exactly two rendered center panes before font assertions.
@@ -215,6 +215,8 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     await typeCommand('echo __outline_one__', '__outline_one__');
     await waitFor('first terminal outline only', () => evaluate(
       `${outlineText}.includes('echo __outline_one__')`));
+    assert.equal(await evaluate(`[...document.querySelectorAll('#outline-body li')]
+      .some(li => li.textContent === 'echo __outline_one__' && li.querySelector('.outline-manual'))`), true);
     assert.equal(await evaluate(`${outlineText}.includes('echo __outline_two__')`), false,
       'second terminal command is isolated from the first outline');
     await evaluate(`document.querySelectorAll('#tabs .tab')[1].click()`);
@@ -229,8 +231,8 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     // earlier command must still be listed (and marked non-jumping once the
     // underlying rows scrolled away).
     const trimCommand = process.platform === 'win32'
-      ? `1..1150 | ForEach-Object { 'line' }; Write-Output '__harbor_trim_end__'`
-      : `i=0; while [ "$i" -lt 1150 ]; do printf 'line\\n'; i=$((i+1)); done; printf '__harbor_trim_end__\\n'`;
+      ? `1..1150 | ForEach-Object { "line$_" }; Write-Output '__harbor_trim_end__'`
+      : `i=0; while [ "$i" -lt 1150 ]; do printf 'line%s\\n' "$i"; i=$((i+1)); done; printf '__harbor_trim_end__\\n'`;
     const secondId = await evaluate(`document.querySelector('#terminal-area .pane.active').dataset.sessionId`);
     await evaluate(`window.harbor.write(${JSON.stringify(secondId)}, ${JSON.stringify(trimCommand + '\r')})`);
     await waitFor('trim flood finished', () => evaluate(
@@ -262,6 +264,34 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
       delete window.__outlineWireTap;
     })()`).catch(() => {});
   }
+
+  // Search two distant rows in the retained history and jump via the painted ruler.
+  const activeRows = `[...document.querySelectorAll('#terminal-area .pane.active .xterm-rows > div')]`;
+  const count = `document.getElementById('search-count').textContent`;
+  await keyEv('f', 'KeyF', mod);
+  await waitFor('find input focused', () => evaluate(`document.activeElement.id === 'search-input'`));
+  await cdp('Input.insertText', { text: 'line(500|900)' });
+  await waitFor('plain text search is literal', () => evaluate(`${count} === '0'`));
+  await trustedClick('#search-regex');
+  await waitFor('two regex hits with visible highlights', () => evaluate(
+    `${count}.endsWith('/ 2') && !!document.querySelector('.pane.active .xterm-find-result-decoration')`));
+  await trustedClick('#search-next');
+  await waitFor('next match visible', () => evaluate(`${activeRows}.some(r => r.textContent.includes('line900'))`));
+  const firstMark = await evaluate(`(() => {
+    const ruler = document.querySelector('.pane.active .search-hits .xterm-decoration-overview-ruler');
+    const rect = ruler.getBoundingClientRect();
+    const pixels = ruler.getContext('2d').getImageData(Math.floor(ruler.width / 2), 0, 1, ruler.height).data;
+    for (let i = 3; i < pixels.length; i += 4) {
+      if (pixels[i]) return { x: rect.left + rect.width / 2, y: rect.top + Math.floor(i / 4) * rect.height / ruler.height };
+    }
+  })()`);
+  await clickAt(firstMark, 'first scrollback search marker');
+  await waitFor('ruler jumps to first match', () => evaluate(`${activeRows}.some(r => r.textContent.includes('line500'))`));
+  await trustedClick('#search-input');
+  await cdp('Input.insertText', { text: '[' });
+  await waitFor('invalid regex clears markers', () => evaluate(
+    `${count} === 'Invalid regex' && !document.querySelector('.search-hits')`));
+  await trustedClick('#search-close');
 
   // ---- terminal right-click properties menu ----
   await trustedRightClick('#terminal-area .pane.active');
@@ -514,7 +544,7 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   await evaluate(`document.querySelector('#tabs .tab-item[data-sid=${JSON.stringify(chosenId)}] .tab').click()`);
   await evaluate(`${byId('dock-tab-outline')}.click()`);
   const outlineHasAgentCmd = (s) => evaluate(`[...document.querySelectorAll('#outline-body li')]
-    .some(li => li.textContent === ${JSON.stringify(s)})`);
+    .some(li => li.textContent === ${JSON.stringify(s)} && li.querySelector('.outline-dsh'))`);
   await waitFor('full approved line in the pinned terminal Outline', () => outlineHasAgentCmd(agentCmd));
   await evaluate(`${otherTab}?.click()`);
   assert.equal(await outlineHasAgentCmd(agentCmd), false, 'approved command stays isolated to its terminal');

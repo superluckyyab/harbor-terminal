@@ -6,7 +6,8 @@ const path = require('node:path');
 const { resolveSession, validateSerialPath } = require('../core/storage/options.cjs');
 const { makeDecoder, encodeText } = require('../core/terminal/codec.cjs');
 const sftp = require('../core/transfer/sftp/client.cjs');
-const { createSessionLog, autoLogFileName } = require('../core/terminal/log.cjs');
+const { createTimestampedLog, autoLogFileName } = require('../core/terminal/log.cjs');
+const { pinLogDirectory, verifyLogDirectory, readAutoLog, saveAutoLog } = require('../core/storage/auto-log.cjs');
 const scp = require('../core/transfer/scp/client.cjs');
 const modemLib = require('../core/transfer/modem/protocol.cjs');
 const { createScreenLock } = require('../core/terminal/screen-lock.cjs');
@@ -18,12 +19,12 @@ const { registerAgentIpc } = require('./ipc/agent.ipc.cjs');
 const { registerSessionIpc } = require('./ipc/session.ipc.cjs');
 const { registerTransferIpc } = require('./ipc/transfer.ipc.cjs');
 const { SerialPort } = require('serialport');
+const { createSerialPrompt, sendSerialPassword } = require('../core/terminal/serial-password.cjs');
 const { verifySshHost } = require('../core/transport/ssh/known-hosts.cjs');
 const tf = require('../core/transfer/coordinator.cjs');
 const { createSshZmodem } = require('../core/transfer/zmodem/ssh.cjs');
 const { validZPolicy, MAX_Z_FILES, MAX_Z_SIZE } = require('../core/transfer/zmodem/stream.cjs');
 const { pinDownloadFolder, createZDownload } = require('../core/transfer/zmodem/download.cjs');
-const { openZmodemRzChannel, uploadZmodemExec } = require('../core/transfer/zmodem/exec.cjs');
 const { isWindowsPowerShellExecutable } = require('../core/agent/local-run.cjs');
 const { planSftpDrop, uploadSftpDrop } = require('../core/transfer/sftp/drop.cjs');
 const fs = require('node:fs');
@@ -36,20 +37,9 @@ const sessions = createSessionManager({ limit: MAX_SESSIONS }); // id -> { pty, 
 // Session-log close() drains accepted output asynchronously; quit waits for
 // these to settle (see the before-quit handler below).
 const pendingLogCloses = new Set();
-// Auto-logging grant: a canonicalized directory picked via a native dialog,
-// remembered for this app run only (never persisted). Applies to sessions
-// created after enabling; the auto-start bottom shell is excluded via
-// request.auto.
-// The grant is scoped to the exact sender frame that enabled it and is
-// invalidated when that renderer goes away. `token` is a monotonic counter:
-// 'disable' (or renderer teardown) invalidates a still-pending enable.
-let autoLog = null; // { owner, webContentsId, directory, dev, ino }
-let autoLogToken = 0;
+let autoLogFile;
+let autoLog = { enabled: false };
 let autoLogBusy = false;
-function dropAutoLog() {
-  autoLog = null;
-  autoLogToken += 1;
-}
 const scpStates = new Map(); // wcId -> { sessionId, kill() } — one SCP transfer per window
 // One binary modem transfer per window: { sessionId, codec, timer, saveAs,
 // finish(result) } — the codec drives bytes, this state owns lifecycle.
@@ -180,12 +170,10 @@ function createWindow() {
     destroySessionsFor(wcId);
     killScpFor(wcId);
     cancelModem(wcId, null, 'renderer gone');
-    if (autoLog?.webContentsId === wcId) dropAutoLog();
     void agentIpc.disable();
   });
   wc.on('destroyed', () => {
     destroySessionsFor(wcId);
-    if (autoLog?.webContentsId === wcId) dropAutoLog();
     killScpFor(wcId);
     cancelModem(wcId, null, 'window destroyed');
     agentIpc.disableSync();
@@ -242,8 +230,10 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
   const { transport: child, canModem } = runtime;
   entry = { pty: child, webContentsId: senderId, remote: descriptor.remote || null, log: null,
     label: descriptor.label || null,
+    autoShell: request.auto === true,
     serialEndpoint: descriptor.kind === 'serial' ? descriptor.label : null,
     serialTaps: descriptor.kind === 'serial' ? new Set() : null,
+    serialPrompt: descriptor.kind === 'serial' ? createSerialPrompt() : null,
     decoder: runtime.decoder,
     encoding: runtime.encoding,
     canModem, kind: descriptor.kind, modem: null,
@@ -267,37 +257,15 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     }
   };
 
-  // Auto-logging: only sessions created while the grant is active, and never
-  // the reserved auto-start shell (request.auto). The file name is generated
-  // here in main — a failure must not kill the terminal.
-  if (autoLog !== null && autoLog.owner === event.senderFrame && request.auto !== true) {
-    try {
-      // Re-verify the grant before use: the canonical path must still
-      // resolve to the same directory (not atomic — a swap can land between
-      // this check and the exclusive create, so it is a best-effort guard,
-      // not a race guarantee).
-      const rp = fs.realpathSync(autoLog.directory);
-      const st = fs.statSync(rp);
-      if (rp !== autoLog.directory || !st.isDirectory() || st.dev !== autoLog.dev || st.ino !== autoLog.ino) {
-        dropAutoLog();
-        throw new Error('auto-log directory changed since it was chosen — grant revoked');
-      }
-      entry.log = createSessionLog(
-        path.join(autoLog.directory, autoLogFileName(new Date(), crypto.randomUUID())),
-        { onError: (err) => { if (entry.log && entry.log.lastError === err) stopLog(id, entry, `auto-log failed: ${err.message}`); } },
-      );
-      sendToOwner(IPC.SESSION_LOGSTATE, id, { state: 'started', auto: true });
-    } catch (err) {
-      sendToOwner(IPC.SESSION_LOGSTATE, id, { state: 'stopped', reason: `auto-log file could not be created: ${err.message}` });
-    }
-  }
+  startAutoLog(id, entry);
 
   const emitText = (data) => {
     // Legacy codecs deliver raw bytes — decode before IPC and logging so
     // nothing downstream ever sees undecoded buffers.
     const text = entry.decoder ? entry.decoder.write(data) : data;
     if (!text) return;
-    sendToOwner(IPC.SESSION_DATA, id, text);
+    const serialToken = screenLock?.locked ? null : entry.serialPrompt?.feed(text);
+    sendToOwner(IPC.SESSION_DATA, id, text, serialToken);
     if (entry.serialTaps && entry.serialTaps.size > 0) {
       for (const tap of [...entry.serialTaps]) {
         try { tap(text); } catch { /* tap failure must not disrupt terminal output */ }
@@ -403,9 +371,22 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
 // the single sink so scheduled/agent writes reuse the exact transport
 // path without any extra injection, mirroring, or second shell.
 function entryTextWrite(entry, data) {
+  entry.serialPrompt?.reset();
   const payload = entry.encoding ? encodeText(data, entry.encoding) : data;
   return entry.pty.write(payload) !== false;
 }
+
+ipcMain.handle(IPC.SERIAL_PASSWORD, async (event, id, token, revision, entryId) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  const entry = sessions.get(validateSessionId(id));
+  if (!entry?.serialPrompt || entry.webContentsId !== event.sender.id) return false;
+  return sendSerialPassword({
+    prompt: entry.serialPrompt, token,
+    owns: () => isOwnFrame(event) && sessions.get(id) === entry && !entry.modem && !entry.serialTaps.size,
+    read: (current) => getOneKeyStore().reveal(revision, entryId, current),
+    write: (data) => entryTextWrite(entry, data),
+  });
+});
 
 registerSessionIpc({
   isOwnFrame,
@@ -678,68 +659,57 @@ async function confirmSftpUpload(event, st, message, names) {
   return res.response === 1;
 }
 
-async function confirmZmodemUpload(event, st, message, names) {
-  const res = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
-    type: 'question', buttons: ['Cancel', 'Upload'], defaultId: 0, cancelId: 0,
-    title: 'ZMODEM upload', message,
-    detail: `${names}\n\nHarbor will run the fixed remote command "rz" on a separate channel of this SSH connection. Files go to the remote account's login directory, not the interactive shell's current directory. To use the current directory, run rz in the terminal first and then drop files. The remote host must have lrzsz (rz). Regular files only; directories are not supported. Existing files are skipped.`,
-    signal: st.abort.signal, noLink: true,
-  });
-  st.check();
-  return res.response === 1;
-}
-
-// Built-in SSH pane drops use a dedicated `rz` exec channel on the same authenticated
-// connection; it never writes commands or file bytes into the interactive
-// terminal.
 async function runZmodemDropUpload(event, id, entry, paths) {
-  return runSftpTransfer(event, id, entry, 'upload', async (st) => {
-    st.update({ text: 'Preparing ZMODEM upload...', cancelable: true });
-    for (const filePath of paths) {
-      const stat = await fsp.lstat(filePath).catch(() => null);
-      st.check();
-      if (!stat || !stat.isFile()) {
-        throw new Error('ZMODEM upload accepts regular files only; directories are not supported');
-      }
-    }
-    const prepared = await prepareZmodemFiles(paths, st.check);
-    st.check();
-    const names = prepared.files.slice(0, 8)
-      .map((x) => JSON.stringify(x.name).slice(0, 140)).join(', ');
-    st.update({ text: 'Confirm ZMODEM upload...', bytes: 0, total: prepared.totalBytes });
-    if (!await confirmZmodemUpload(event, st,
-      `Upload ${prepared.files.length} file(s) to ${sshEndpoint(entry.remote)} using ZMODEM?`,
-      `${names}${prepared.files.length > 8 ? ', …' : ''}`)) return { canceled: true };
-
-    st.update({ text: 'Starting remote rz...', bytes: 0, total: prepared.totalBytes });
-    const channel = await openZmodemRzChannel(entry.pty, st.abort.signal); // fixed command — no renderer input
-    // Register the cleanup before the cancellation check: an abort racing
-    // the open must still destroy the freshly accepted exec channel.
-    st.client = { disconnect: () => { try { channel.destroy(); } catch { /* gone */ } } };
-    st.check();
-    st.mayLeavePartial = true;
-    const starts = [];
-    let acc = 0;
-    for (const f of prepared.files) { starts.push(acc); acc += f.size; }
-    const result = await uploadZmodemExec(channel, prepared.files, {
-      policy: 'skip', signal: st.abort.signal,
-      onProgress: (ev) => {
-        if (typeof ev.sent !== 'number') return;
-        const base = Number.isSafeInteger(ev.index) && starts[ev.index] !== undefined ? starts[ev.index] : 0;
-        st.progress(`Uploading ${ev.file || 'files'} via ZMODEM...`, base + ev.sent, prepared.totalBytes);
-      },
+  const wcId = event.sender.id;
+  return runSftpTransfer(event, id, entry, 'upload', async (job) => {
+    const { files, totalBytes } = await prepareZmodemFiles(paths, job.check);
+    job.check();
+    const names = files.slice(0, 8).map((file) => file.name).join(', ');
+    const res = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
+      type: 'question', buttons: ['Cancel', 'Run rz and upload'], defaultId: 0, cancelId: 0,
+      title: 'ZMODEM upload', noLink: true, signal: job.abort.signal,
+      message: `Upload ${files.length} file(s) to ${sshEndpoint(entry.remote)}?`,
+      detail: `${names}${files.length > 8 ? ', …' : ''}\n\nHarbor will type "rz" and press Enter in this terminal. Confirm only at an empty shell prompt in the destination directory. Existing files are skipped.`,
     });
-    st.check();
-    channel.once('error', () => {});
-    channel.end();
-    st.client = null;
-    const count = result.count ?? prepared.files.length;
-    const bytes = result.sent ?? prepared.totalBytes;
+    job.check();
+    if (res.response !== 1) return { canceled: true };
+    if (entry.modem || modemStates.has(wcId)) throw new Error('A transfer is already active');
+
+    let completedBytes = 0;
+    let uploadBytes = totalBytes;
+    const completion = Promise.withResolvers();
+    const drop = {
+      files,
+      resolve: completion.resolve,
+      progress(ev) {
+        if (ev.skipped) uploadBytes -= ev.of;
+        if (!Number.isFinite(ev.sent)) return;
+        job.mayLeavePartial = true;
+        const bytes = completedBytes + ev.sent;
+        if (ev.count !== undefined) completedBytes = bytes;
+        job.progress(`Uploading ${ev.file} via ZMODEM...`, bytes, uploadBytes);
+      },
+    };
+    // Reserve the same modem slot as a manual rz before sending any input.
+    const transfer = startAutoZ(event, entry, id, 'send', drop);
+    job.update({ text: 'Waiting for rz in the terminal...', bytes: 0, total: totalBytes });
+    job.abort.signal.addEventListener('abort', () => cancelModem(wcId, transfer, 'canceled'), { once: true });
+    transfer.timer = setTimeout(() => {
+      cancelModem(wcId, transfer, 'No ZMODEM response. Check that rz is installed and the shell is ready.');
+    }, 15000);
+    try {
+      if (!entryTextWrite(entry, 'rz\r')) throw new Error('Could not start rz');
+    } catch (err) {
+      cancelModem(wcId, transfer, zReason(err));
+    }
+    const result = await completion.promise;
+    if (!result.ok) {
+      if (result.error === 'canceled') return { canceled: true };
+      throw new Error(result.error || 'ZMODEM transfer failed');
+    }
     const skipped = result.skipped ? `, ${result.skipped} skipped` : '';
-    const resumed = result.resumed ? `, ${result.resumed} resumed` : '';
-    const warning = typeof result.warning === 'string' ? result.warning : null;
-    return { text: `Uploaded ${count}/${prepared.files.length} file(s)${skipped}${resumed}, ${bytes} bytes via ZMODEM.${warning ? ` ${warning}` : ''}`,
-      bytes, ...(warning ? { warning } : {}) };
+    return { text: `Uploaded ${result.count}/${files.length} file(s)${skipped}, ${result.sent} bytes via ZMODEM.`,
+      bytes: result.sent, warning: result.warning };
   });
 }
 
@@ -792,16 +762,16 @@ async function handleFileDrop(event, surface, id, paths) {
           zs.busy = false;
         }
       } else {
-        report({ text: 'ZMODEM transfer is not accepting a drop.' });
+        report({ text: zs.drop ? 'A file transfer is already in progress' : 'ZMODEM transfer is not accepting a drop.' });
       }
       return;
     }
     if (entry.kind === 'ssh') {
-      if (entry.builtinSsh) {
-        await runZmodemDropUpload(event, id, entry, paths);
-      } else {
-        report({ text: 'System OpenSSH cannot accept direct file drops. Run rz in that terminal first, or choose Built-in SSH for ZMODEM drops.' });
+      if (!entry.autoZ) {
+        report({ text: 'ZMODEM needs a binary SSH terminal. Choose Built-in SSH.' });
+        return;
       }
+      await runZmodemDropUpload(event, id, entry, paths);
       return;
     }
     await runSftpTransfer(event, id, entry, 'upload', async (st) => {
@@ -885,6 +855,7 @@ function stopLog(id, entry, reason) {
   if (!entry || !entry.log) return;
   const log = entry.log;
   entry.log = null;
+  entry.autoLogging = false;
   log.close(); // graceful: drains accepted bytes, then closes the fd
   pendingLogCloses.add(log.settled);
   log.settled.finally(() => pendingLogCloses.delete(log.settled));
@@ -940,7 +911,7 @@ async function startLog(event, id, entry) {
   if (!isOwnFrame(event) || sessions.get(id) !== entry) {
     throw new Error('Session changed while choosing the log file');
   }
-  const log = createSessionLog(pick.filePath, {
+  const log = createTimestampedLog(pick.filePath, {
     onError: (err) => { if (entry.log === log) stopLog(id, entry, `write failed: ${err.message}`); },
   });
   entry.log = log;
@@ -948,52 +919,82 @@ async function startLog(event, id, entry) {
   return { canceled: false, started: true };
 }
 
-// Auto-logging: enable (native warning + directory picker), disable, status.
-// No paths or content ever arrive from the renderer — the directory is
-// picked and canonicalized here and only a leaf name is generated.
+function openAutoLog(id, entry, settings) {
+  verifyLogDirectory(settings);
+  const file = path.join(settings.directory, autoLogFileName(new Date(), crypto.randomUUID()));
+  const log = createTimestampedLog(file, {
+    onError: (err) => { if (entry.log === log) stopLog(id, entry, `auto-log failed: ${err.message}`); },
+  });
+  return log;
+}
+
+function attachAutoLog(id, entry, log) {
+  entry.log = log;
+  entry.autoLogging = true;
+  notifyLog(id, entry, { state: 'started', auto: true });
+}
+
+function startAutoLog(id, entry) {
+  if (!autoLog.enabled || entry.autoShell || entry.log || entry.logStarting) return;
+  try {
+    attachAutoLog(id, entry, openAutoLog(id, entry, autoLog));
+  } catch (err) {
+    notifyLog(id, entry, { state: 'stopped', reason: `auto-log file could not be created: ${err.message}` });
+  }
+}
+
+// Only native dialogs grant a directory. Recheck the pin before each new file.
 ipcMain.handle(IPC.SESSION_AUTO_LOG, async (event, action) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
-  const isOwner = autoLog !== null && autoLog.owner === event.senderFrame;
-  if (action === 'status') {
-    return { enabled: isOwner, directory: isOwner ? autoLog.directory : null };
-  }
-  if (action === 'disable') {
-    const was = isOwner;
-    dropAutoLog(); // also invalidates any pending enable for this window
-    return { disabled: was };
-  }
-  if (action !== 'enable') {
-    throw new Error(`Unknown auto-log action: ${JSON.stringify(action)}`);
-  }
+  if (action === 'status') return { enabled: autoLog.enabled, directory: autoLog.directory ?? null };
+  if (action !== 'configure') throw new Error('Unknown auto-log action');
   if (autoLogBusy) throw new Error('Auto-logging setup already in progress');
   autoLogBusy = true;
-  const token = ++autoLogToken; // this attempt's identity
   try {
     const win = BrowserWindow.fromWebContents(event.sender);
-    const confirm = await dialog.showMessageBox(win, {
-      type: 'warning',
-      buttons: ['Cancel', 'Choose folder'],
-      defaultId: 0, cancelId: 0,
+    const { enabled, directory } = autoLog;
+    const buttons = ['Cancel', 'Choose folder…'];
+    if (directory) buttons.push(enabled ? 'Disable' : 'Enable');
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'warning', buttons, defaultId: 0, cancelId: 0, noLink: true,
       title: 'Automatic session logging',
-      message: 'Log output of every session created from now on?',
-      detail: 'New sessions will each record output (never typed input) to their own file in one folder you choose. Echoed input, passwords and authentication prompts may appear in logs — pick a private folder. Existing sessions and the reserved bottom shell are unaffected. Files are created exclusively and capped at 16 MiB.',
+      message: `Auto-logging is ${enabled ? 'on' : 'off'}`,
+      detail: `${directory ? 'Folder: ' + directory + '\n\n' : ''}Choose a folder to enable logging for open and future sessions, including after restart. The startup shell is excluded. Each file holds up to 16 MiB of output, which may include echoed passwords. Choose a private folder.`,
     });
-    if (confirm.response !== 1) return { canceled: true };
-    if (!isOwnFrame(event) || autoLogToken !== token) throw new Error('Auto-logging was changed while confirming');
-    const pick = await dialog.showOpenDialog(win, {
-      title: 'Choose auto-log folder',
-      properties: ['openDirectory', 'createDirectory'],
-    });
-    if (pick.canceled || !pick.filePaths || pick.filePaths.length === 0) return { canceled: true };
-    const dir = await fsp.realpath(pick.filePaths[0]); // canonical grant
-    const st = await fsp.stat(dir);
-    if (!st.isDirectory()) throw new Error('Chosen path is not a directory');
-    // A disable/renderer-teardown during the awaits must not be undone.
-    if (!isOwnFrame(event) || autoLogToken !== token) throw new Error('Auto-logging was changed while choosing the folder');
-    autoLog = {
-      owner: event.senderFrame, webContentsId: event.sender.id, directory: dir, dev: st.dev, ino: st.ino,
-    };
-    return { canceled: false, enabled: true, directory: dir };
+    if (!isOwnFrame(event) || response === 0) return { canceled: true };
+    let next = { ...autoLog, enabled: !enabled };
+    if (response === 1) {
+      const pick = await dialog.showOpenDialog(win, {
+        title: 'Choose auto-log folder', defaultPath: directory,
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      if (!isOwnFrame(event) || pick.canceled || !pick.filePaths?.length) return { canceled: true };
+      next = { enabled: true, ...pinLogDirectory(pick.filePaths[0]) };
+    }
+    // Open the actual replacement logs before releasing any current files.
+    const replacements = [];
+    try {
+      if (next.enabled) {
+        verifyLogDirectory(next);
+        fs.accessSync(next.directory, fs.constants.W_OK);
+      }
+      for (const [id, entry] of sessions.entries()) {
+        if (entry.webContentsId !== event.sender.id || entry.autoShell || entry.logStarting) continue;
+        if (entry.log && !entry.autoLogging) continue;
+        const log = next.enabled ? openAutoLog(id, entry, next) : null;
+        replacements.push({ id, entry, log });
+      }
+      saveAutoLog(autoLogFile, next);
+    } catch (err) {
+      for (const { log } of replacements) log?.close();
+      throw err;
+    }
+    autoLog = next;
+    for (const { id, entry, log } of replacements) {
+      if (entry.autoLogging) stopLog(id, entry, 'auto-logging settings changed');
+      if (log) attachAutoLog(id, entry, log);
+    }
+    return { enabled: next.enabled, directory: next.directory };
   } finally {
     autoLogBusy = false;
   }
@@ -1143,6 +1144,7 @@ function releaseModemWire(st) {
 function finishModem(wcId, st, result) {
   if (st.finished) return;
   st.finished = true;
+  st.drop?.resolve(result);
   if (st.timer) clearInterval(st.timer);
   releaseModemWire(st);
   if (modemStates.get(wcId) === st) modemStates.delete(wcId);
@@ -1468,12 +1470,35 @@ function offerOpen(st) {
 
 function offerAutoZ(createEvent, entry, id, direction) {
   if (!ownsFrame(createEvent) || !screenLock || screenLock.state().locked) return false;
+  const pending = entry.modem;
+  if (pending?.phase === 'waiting-rz' && offerOpen(pending)) {
+    if (direction !== 'send') {
+      finishModem(entry.webContentsId, pending, { ok: false, error: 'Expected remote rz' });
+      return false;
+    }
+    clearTimeout(pending.timer);
+    pending.phase = 'wire';
+    // The scanner installs its wire after onOffer returns.
+    queueMicrotask(() => {
+      if (!offerOpen(pending)) return;
+      if (!entry.autoZ?.send(pending.drop.files, 'skip')) {
+        cancelModem(entry.webContentsId, pending, 'ZMODEM offer expired');
+      }
+    });
+    return true;
+  }
+  if (sessions.get(id) !== entry || entry.modem || modemStates.has(entry.webContentsId)) return false;
+  startAutoZ(createEvent, entry, id, direction);
+  return true;
+}
+
+function startAutoZ(createEvent, entry, id, direction, drop) {
   const wcId = createEvent.sender.id;
-  if (sessions.get(id) !== entry || entry.modem || modemStates.has(wcId)) return false;
   const st = {
     automatic: true, protocol: 'zmodem', entry, sessionId: id,
     webContentsId: wcId, token: crypto.randomUUID(), epoch: lockEpoch,
-    owner: createEvent.senderFrame, direction, phase: 'offer', busy: false,
+    owner: createEvent.senderFrame, direction, drop,
+    phase: drop ? 'waiting-rz' : 'offer', busy: false,
     lastProgress: -Infinity, lastCancelKey: 0,
     finished: false, notified: false, cancelReason: null,
     codec: null, timer: null,
@@ -1486,14 +1511,15 @@ function offerAutoZ(createEvent, entry, id, direction) {
   });
   modemSendToOwner(st, IPC.ZMODEM_STATE, {
     token: st.token, sessionId: id, direction, phase: 'offer',
-    endpoint: sshEndpoint(entry.remote),
+    endpoint: sshEndpoint(entry.remote), directDrop: Boolean(drop),
   });
-  return true;
+  return st;
 }
 
 function progressAutoZ(entry, ev) {
   const st = modemStates.get(entry.webContentsId);
   if (!st?.automatic || st.entry !== entry) return;
+  if (st.drop) return st.drop.progress(ev);
   const now = performance.now();
   const hasBytes = Number.isFinite(ev?.sent ?? ev?.received);
   const firstBytes = hasBytes && st.progressFile !== ev.file;
@@ -1666,7 +1692,6 @@ function lockIfConfigured() {
 function publishLockState(state) {
   if (state.locked) {
     lockEpoch += 1;
-    autoLogToken += 1; // invalidate pending auto-log tokens
     const wcId = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.id : null;
     if (wcId !== null) {
       const st = modemStates.get(wcId);
@@ -1679,6 +1704,7 @@ function publishLockState(state) {
     // A pending built-in SSH auth prompt must not outlive the lock —
     // established shells keep running (the terminal wire is not auth).
     for (const [id2, entry2] of [...sessions.entries()]) {
+      entry2.serialPrompt?.reset();
       if (entry2.builtinSsh && entry2.sshStarting) destroySession(id2);
     }
     if (sshPrompt) { try { sshPrompt.finish(null); } catch { /* gone */ } }
@@ -1699,6 +1725,8 @@ function publishLockState(state) {
 }
 
 app.whenReady().then(async () => {
+  autoLogFile = path.join(app.getPath('userData'), 'auto-log.v1.json');
+  autoLog = readAutoLog(autoLogFile);
   screenLock = createScreenLock(app.getPath('userData'), { onChange: publishLockState });
   try { await screenLock.load(); }
   catch { screenLock = null; }

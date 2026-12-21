@@ -7,10 +7,31 @@ const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { createSessionLog, MAX_LOG_BYTES, MAX_PENDING_BYTES } = require('../../src/core/terminal/log.cjs');
+const { readAutoLog, saveAutoLog, pinLogDirectory, verifyLogDirectory } = require('../../src/core/storage/auto-log.cjs');
 
 async function tmpdir() {
   return fsp.mkdtemp(path.join(os.tmpdir(), 'ht-log-'));
 }
+
+test('auto-log defaults off, remembers its folder across toggles and rejects a replaced folder', async (t) => {
+  const dir = await tmpdir();
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'prefs.json');
+  const folder = path.join(dir, 'logs');
+  fs.mkdirSync(folder);
+  assert.equal(readAutoLog(file).enabled, false);
+  const settings = { enabled: true, ...pinLogDirectory(folder) };
+  saveAutoLog(file, settings);
+  assert.deepEqual(readAutoLog(file), settings);
+  verifyLogDirectory(readAutoLog(file));
+  saveAutoLog(file, { ...settings, enabled: false });
+  assert.deepEqual(readAutoLog(file), { ...settings, enabled: false });
+  fs.renameSync(folder, folder + '-old');
+  fs.mkdirSync(folder);
+  assert.throws(() => verifyLogDirectory(readAutoLog(file)), /changed/);
+  fs.writeFileSync(file, '{');
+  assert.equal(readAutoLog(file).enabled, false);
+});
 
 test('exclusive create: existing path is refused before any write', async () => {
   const dir = await tmpdir();
@@ -22,6 +43,40 @@ test('exclusive create: existing path is refused before any write', async () => 
   } finally {
     await fsp.rm(dir, { recursive: true, force: true });
   }
+});
+
+test('compact local log timestamps follow lines across chunks and midnight', async (t) => {
+  const { createTimestampedLog } = require('../../src/core/terminal/log.cjs');
+  const dir = await tmpdir();
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  let now = new Date(2026, 0, 9, 23, 59, 59);
+  const log = createTimestampedLog(path.join(dir, 'time.log'), { now: () => now });
+  log.write('第一行\r20%\r');
+  log.write('100%\r');
+  log.write('\n\nsecond\nthi');
+  now = new Date(2026, 0, 10, 0, 0, 1);
+  log.write('rd\r\nnext\nlast\n');
+  log.close();
+  await log.settled;
+  const expected = '01-09 23:59:59 第一行\r20%\r100%\r\n\n'
+    + '01-09 23:59:59 second\n01-09 23:59:59 third\r\n'
+    + '01-10 00:00:01 next\n01-10 00:00:01 last\n';
+  assert.equal(fs.readFileSync(log.path, 'utf8'), expected);
+  assert.equal(log.bytesWritten, Buffer.byteLength(expected));
+});
+
+test('timestamped logs accept a burst of short lines and continue logging', async (t) => {
+  const { createTimestampedLog } = require('../../src/core/terminal/log.cjs');
+  const dir = await tmpdir();
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const log = createTimestampedLog(path.join(dir, 'burst.log'));
+  assert.equal(log.write('x\n'.repeat(32768)), true);
+  assert.equal(log.write('done'), true);
+  log.close();
+  await log.settled;
+  const lines = fs.readFileSync(log.path, 'utf8').split('\n');
+  assert.equal(lines.length, 32769);
+  assert.match(lines.at(-1), / done$/);
 });
 
 test('written bytes land exactly, in order', async () => {

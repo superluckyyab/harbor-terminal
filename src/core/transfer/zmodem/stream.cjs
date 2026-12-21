@@ -92,7 +92,7 @@ class StreamingSender extends Sender {
   feedHeader(bytes) {
     const r = this.headerReader.read(bytes, 0);
     if (r === null) return bytes.length; // examined; HeaderReader retains partial
-    this.lastHeaderEncoding = r.encoding;
+    this.lastHeaderEncoding = r.header.encoding;
     this.handleHeader(r.header);
     return r.consumed;
   }

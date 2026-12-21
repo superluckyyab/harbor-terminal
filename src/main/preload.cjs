@@ -92,6 +92,9 @@ contextBridge.exposeInMainWorld('harbor', {
   scpTransfer: (id, action, remotePath) => ipcRenderer.invoke(IPC.SFTP_TRANSFER, id, action, remotePath),
   onLogState: (id, cb) => subscribe(IPC.SESSION_LOGSTATE, id, cb),
   listSerialPorts: () => ipcRenderer.invoke(IPC.SERIAL_LIST),
+  sendSerialPassword: (id, token, revision, entryId) => navigator.userActivation.isActive
+    ? ipcRenderer.invoke(IPC.SERIAL_PASSWORD, id, token, revision, entryId)
+    : Promise.resolve(false),
   chooseIdentity: () => ipcRenderer.invoke(IPC.ONEKEY_CHOOSE_IDENTITY),
   readOneKeys: () => ipcRenderer.invoke(IPC.ONEKEY_READ),
   readSessionStore: () => ipcRenderer.invoke(IPC.SESSIONS_READ),

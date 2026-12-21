@@ -255,6 +255,52 @@ test('approvedCommand queues echo proof independently of typing', () => {
   assert.deepEqual(h2.commands, [['git status', 1], ['pwd', 2]]);
 });
 
+test('split command echo survives a large first log read and pager switch', () => {
+  const h = harness();
+  h.rec.input('tail -f /var/log/syslog\r');
+  h.rec.output('tail -f /var/');
+  h.rec.output('log/syslog\r\n' + 'log line\r\n'.repeat(8000));
+  h.rec.input('\x1b[200~less /var/log/messages\x1b[201~\r');
+  h.rec.output('less /var/log/messages\r\n\x1b[?1049h' + 'message\r\n'.repeat(5000));
+  h.rec.altScreen();
+  assert.deepEqual(h.commands, [['tail -f /var/log/syslog', 1], ['less /var/log/messages', 2]]);
+});
+
+test('a running dsh result remains visible without a line in the alternate screen', () => {
+  const entries = [];
+  const rec = createTypedCommandRecorder({
+    captureMarker: () => null,
+    onCommand: (...entry) => entries.push(entry),
+  });
+  rec.altScreen();
+  rec.resultCommand('journalctl -n 50');
+  rec.approvedCommand('hidden');
+  assert.deepEqual(entries, [['journalctl -n 50', null, 'dsh-result']]);
+  rec.dispose();
+});
+
+test('dsh result commands preserve manual editing and direct sends still require echo', () => {
+  const seen = [];
+  const rec = createTypedCommandRecorder({
+    captureMarker: () => ({}),
+    onCommand: (text, marker, source) => seen.push([text, source]),
+  });
+  rec.input('journal');
+  rec.output('journal');
+  rec.resultCommand('tail -n 50 service.log');
+  rec.input('ctl -f\r');
+  rec.output('ctl -f\r\n');
+  rec.approvedCommand('cat app.log');
+  assert.equal(seen.length, 2);
+  rec.output('cat app.log\r\n' + 'line\r\n'.repeat(8000));
+  assert.deepEqual(seen, [
+    ['tail -n 50 service.log', 'dsh-result'],
+    ['journalctl -f', 'manual'],
+    ['cat app.log', 'dsh'],
+  ]);
+  rec.dispose();
+});
+
 test('dispose clears pending timers and discards markers', () => {
   const h = harness();
   h.rec.input('vim f\r');
