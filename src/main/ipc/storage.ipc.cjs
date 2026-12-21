@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const IPC = require('../../shared/ipc-channels.cjs');
 const { createSessionStore } = require('../../core/storage/sessions.cjs');
+const { createQuickBarStore } = require('../../core/storage/quickbar.cjs');
 const { createOneKeyStore } = require('../../core/storage/onekey.cjs');
 const { validateIdentityFile } = require('../../core/storage/options.cjs');
 
@@ -24,6 +25,15 @@ function registerStorageIpc({ isOwnFrame, getMainWindow }) {
         path.join(app.getPath('userData'), 'sessions.v1.json'));
     }
     return sessionStore;
+  }
+
+  let quickBarStore = null;
+  function getQuickBarStore() {
+    if (!quickBarStore) {
+      quickBarStore = createQuickBarStore(
+        path.join(app.getPath('userData'), 'quickbar.v1.json'));
+    }
+    return quickBarStore;
   }
 
   // OneKey credential vault: one atomic userData file mixing sanitized
@@ -61,6 +71,18 @@ function registerStorageIpc({ isOwnFrame, getMainWindow }) {
   ipcMain.handle(IPC.SESSIONS_WRITE, async (event, state) => {
     if (!isOwnFrame(event)) throw new Error('Rejected sender');
     return getSessionStore().write(state, () => isOwnFrame(event));
+  });
+
+  ipcMain.handle(IPC.QUICKBAR_READ, async (event) => {
+    if (!isOwnFrame(event)) throw new Error('Rejected sender');
+    const snapshot = await getQuickBarStore().read();
+    if (!isOwnFrame(event)) throw new Error('Rejected sender');
+    return snapshot;
+  });
+
+  ipcMain.handle(IPC.QUICKBAR_WRITE, async (event, state) => {
+    if (!isOwnFrame(event)) throw new Error('Rejected sender');
+    return getQuickBarStore().write(state, () => isOwnFrame(event));
   });
 
   ipcMain.handle(IPC.ONEKEY_READ, async (event) => {
@@ -101,7 +123,7 @@ function registerStorageIpc({ isOwnFrame, getMainWindow }) {
     return { canceled: false, path: real };
   });
 
-  return { getSessionStore, getOneKeyStore };
+  return { getSessionStore, getQuickBarStore, getOneKeyStore };
 }
 
 module.exports = { registerStorageIpc };

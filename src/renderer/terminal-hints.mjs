@@ -142,8 +142,12 @@ export function wireTerminalHints(record) {
       else selected = (selected + (e.key === 'ArrowDown' ? 1 : -1) + n) % n;
       Array.from(list.children).forEach((node, i) => node.setAttribute('aria-selected', String(i === selected)));
       list.children[selected].scrollIntoView({ block: 'nearest' });
-    } else if (e.key === 'Tab' || (e.key === 'Enter' && selected >= 0)) {
-      accept(list.children[Math.max(selected, 0)].textContent);
+    } else if (e.key === 'Tab') {
+      dismissed = prefix;
+      hide();
+      return false;
+    } else if (e.key === 'Enter' && selected >= 0) {
+      accept(list.children[selected].textContent);
     } else return false;
     e.preventDefault();
     e.stopPropagation();

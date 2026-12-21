@@ -126,7 +126,10 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   backslash escapes (strict set: \\ \0 \a \b \t \n \v \f \r,
   octal \NNN, \xHH, \uHHHH, \cX, \mX), append-Enter, and per-command
   system scope. Sends go to the focused Sender target only — control-code
-  payloads are reviewed before sending, never broadcast or auto-run.
+  payloads are reviewed before sending, never broadcast or auto-run. Groups,
+  commands, and preferences persist as plaintext in
+  `userData/quickbar.v1.json`; command text is not encrypted, so do not store
+  secrets there.
 - Sync Input (Tool ▸ Sync Input…): mirror trusted keyboard input to up to
   four runtime channels (A–D). Keyboard only — paste, IME, protocol
   replies, OneKey replies, Quick Bar and Sender text are never mirrored;

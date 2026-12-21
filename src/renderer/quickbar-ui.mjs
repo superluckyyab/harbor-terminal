@@ -4,10 +4,11 @@
 // dangerous payloads (control codes / append Enter) get a review prompt.
 
 import {
-  QUICKBAR_STORAGE_KEY, MAX_GROUPS, MAX_COMMANDS, MAX_LABEL, MAX_TEXT,
+  QUICKBAR_STORAGE_KEY, MAX_STORE_CHARS,
+  MAX_GROUPS, MAX_COMMANDS, MAX_LABEL, MAX_TEXT,
   ICONS, COMMAND_SCOPES,
-  loadQuickBar, saveQuickBar, sanitizeQuickBar, validateQuickBar,
-  makeGroup, makeCommand, commandCount, commandsForSystem,
+  sanitizeQuickBar, validateQuickBar, validateStoredQuickBar, makeGroup, makeCommand,
+  commandCount, commandsForSystem, emptyQuickBar,
 } from './quickbar.mjs';
 import { interpretEscapes, needsSendReview } from './terminal-text.mjs';
 
@@ -17,8 +18,30 @@ const SCOPE_LABELS = {
   cmd: 'Windows cmd', powershell: 'PowerShell', generic: 'Generic/other',
 };
 
+export async function initializeQuickBarStore({ read, write, storage }) {
+  const disk = await read();
+  if (disk !== null) return validateStoredQuickBar(disk);
+  let legacy;
+  try { legacy = storage ? storage.getItem(QUICKBAR_STORAGE_KEY) : null; } catch {
+    throw new Error('Quick Commands legacy data could not be read');
+  }
+  if (legacy === null) return emptyQuickBar();
+  if (typeof legacy !== 'string' || legacy.length > MAX_STORE_CHARS) {
+    throw new Error('Quick Commands legacy data exceeds the size limit');
+  }
+  let parsed;
+  try { parsed = JSON.parse(legacy); } catch {
+    throw new Error('Quick Commands legacy data is not valid JSON');
+  }
+  const clean = validateStoredQuickBar(parsed);
+  const saved = validateStoredQuickBar(await write(clean));
+  try { storage.removeItem(QUICKBAR_STORAGE_KEY); } catch { /* disk is authoritative */ }
+  return saved;
+}
+
 export function createQuickBar(deps) {
   const { $, setStatus, promptDialog, target, effectiveSystem, write } = deps;
+  const api = deps.quickBarApi || window.harbor;
   const bar = $('quickbar');
   const groupSel = $('qb-group');
   const buttonsHost = $('qb-buttons');
@@ -26,10 +49,58 @@ export function createQuickBar(deps) {
   const dlg = $('qb-manager');
   const errEl = $('qbm-error');
 
-  let store = loadQuickBar();
+  let store = emptyQuickBar();
+  let initialized = false;
+  let initError = '';
+  let initGeneration = 0;
+  let initPromise = null;
   let draft = null;          // deep copy while the manager is open
   let draftGroup = 0;        // selected group index in draft
   let draftCmd = -1;         // selected command index in draftGroup
+  let managerGeneration = 0;
+  let saving = false;
+  let savePromise = null;
+  let reloadAfterLock = false;
+  let suspended = false;
+
+  function isLocked() {
+    return suspended || (deps.isLocked ? deps.isLocked()
+      : document.body.classList.contains('screen-is-locked')
+        || document.body.classList.contains('lock-loading'));
+  }
+
+  function errorDetail(error) {
+    return String(error && error.message ? error.message : error).slice(0, 180);
+  }
+
+  function initialize() {
+    if (initialized) return Promise.resolve(true);
+    if (initPromise) return initPromise;
+    const generation = initGeneration;
+    let pending;
+    pending = initializeQuickBarStore({
+      read: () => api.readQuickBar(),
+      write: (state) => api.writeQuickBar(state),
+      storage: (() => { try { return localStorage; } catch { return null; } })(),
+    }).then((next) => {
+      if (generation !== initGeneration || isLocked()) return false;
+      store = next;
+      initialized = true;
+      initError = '';
+      if (!bar.hidden) renderBar();
+      return true;
+    }).catch((error) => {
+      if (generation === initGeneration && !isLocked()) {
+        initError = errorDetail(error);
+        setStatus(`Quick Commands could not be loaded: ${initError}. Open Quick Commands to retry.`, true);
+      }
+      return false;
+    }).finally(() => {
+      if (initPromise === pending) initPromise = null;
+    });
+    initPromise = pending;
+    return pending;
+  }
 
   // ---------- visibility ----------
 
@@ -68,7 +139,7 @@ export function createQuickBar(deps) {
   }
 
   function renderBar() {
-    if (bar.hidden) return;
+    if (!initialized || bar.hidden) return;
     {
       const t = target();
       lastTargetKey = t ? `${t.id}:${deps.effectiveSystem ? deps.effectiveSystem(t) : ''}` : '';
@@ -345,8 +416,9 @@ export function createQuickBar(deps) {
   }
 
   async function askName(title, prefill, what, exclude = null) {
+    const generation = managerGeneration;
     const v = await promptDialog({ title, input: true, prefill, okLabel: 'OK' });
-    if (v === null) return null;
+    if (v === null || generation !== managerGeneration || !dlg.open || isLocked()) return null;
     const name = v.trim();
     if (!name) { err(`${what} requires a name.`); return null; }
     if (name.length > 64 || /[\x00-\x1f\x7f]/.test(name)) {
@@ -363,8 +435,19 @@ export function createQuickBar(deps) {
 
   function openManager() {
     if (dlg.open) return;
+    if (isLocked()) return;
+    if (saving) {
+      setStatus('Quick Commands are being saved. Try again in a moment.', true);
+      return;
+    }
+    if (!initialized) {
+      setStatus(initPromise ? 'Quick Commands are still loading.' : initError
+        ? `Quick Commands could not be loaded: ${initError}. Retrying…`
+        : 'Quick Commands are still loading.');
+      if (!initPromise) void initialize();
+      return;
+    }
     closeOptions();
-    store = loadQuickBar(); // freshest copy
     draft = sanitizeQuickBar(JSON.parse(JSON.stringify(store)));
     draft.prefs = { ...store.prefs };
     if (draft.groups.length === 0) draft.groups.push(makeGroup('Quick'));
@@ -375,11 +458,17 @@ export function createQuickBar(deps) {
     $('qbm-alpha').checked = store.prefs.alpha;
     err('');
     renderAll();
+    managerGeneration += 1;
     dlg.showModal();
   }
 
-  function closeManager(commit) {
+  async function closeManager(commit) {
     if (!dlg.open) return;
+    if (saving) {
+      if (commit || !isLocked()) return;
+      reloadAfterLock = true;
+      initialized = false;
+    }
     if (commit) {
       commitEditor();
       draft.prefs = {
@@ -387,34 +476,68 @@ export function createQuickBar(deps) {
         groupTitle: $('qbm-gtitle').checked,
         alpha: $('qbm-alpha').checked,
       };
+      let clean;
       try {
         validateDraft(draft); // user-facing: label/text/escape checks
-        validateQuickBar(draft);
+        clean = validateQuickBar(draft);
+        if (JSON.stringify(clean).length > MAX_STORE_CHARS) {
+          throw new Error('Quick Commands data exceeds the size limit.');
+        }
       } catch (e2) {
         err(e2.message);
         return; // draft preserved so the user can fix and retry
       }
-      if (!saveQuickBar(draft)) {
-        err('Save failed — stored data kept unchanged (check total size).');
-        return;
+      const generation = managerGeneration;
+      const controls = [...dlg.querySelectorAll('button, input, select, textarea')];
+      const disabled = controls.map((control) => control.disabled);
+      saving = true;
+      err('');
+      dlg.setAttribute('aria-busy', 'true');
+      for (const control of controls) control.disabled = true;
+      savePromise = Promise.resolve().then(() => api.writeQuickBar(clean));
+      try {
+        const saved = validateStoredQuickBar(await savePromise);
+        if (generation !== managerGeneration || !dlg.open || isLocked()) {
+          reloadAfterLock = true;
+          initialized = false;
+          return;
+        }
+        store = saved;
+        renderBar();
+        setStatus(`Quick Commands saved (${commandCount(store)} command(s)).`);
+        managerGeneration += 1;
+        draft = null;
+        dlg.close();
+      } catch (error) {
+        if (generation !== managerGeneration || !dlg.open || isLocked()) {
+          reloadAfterLock = true;
+          initialized = false;
+          return;
+        }
+        const detail = errorDetail(error);
+        err(`Save failed: ${detail}`);
+        setStatus(`Quick Commands could not be saved: ${detail}. Your draft is still open.`, true);
+      } finally {
+        saving = false;
+        savePromise = null;
+        dlg.removeAttribute('aria-busy');
+        controls.forEach((control, i) => { control.disabled = disabled[i]; });
       }
-      store = loadQuickBar();
-      renderBar();
-      setStatus(`Quick Commands saved (${commandCount(store)} command(s)).`);
+      return;
     }
+    managerGeneration += 1;
     draft = null;
     dlg.close();
   }
 
-  $('qbm-ok').addEventListener('click', () => closeManager(true));
-  $('qbm-cancel').addEventListener('click', () => closeManager(false));
-  dlg.addEventListener('close', () => {
-    // A late close must not discard the next draft — null only if it is
-    // still the one this dialog owned.
-    if (!dlg.open) draft = null;
-  });
+  $('qbm-ok').addEventListener('click', () => { void closeManager(true); });
+  $('qbm-cancel').addEventListener('click', () => { void closeManager(false); });
   dlg.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { e.stopPropagation(); closeManager(false); }
+    if (e.key === 'Escape') { e.stopPropagation(); void closeManager(false); }
+  });
+  dlg.addEventListener('cancel', (e) => {
+    e.preventDefault();
+    if (!saving) void closeManager(false);
   });
   for (const id of ['qbm-multi', 'qbm-gtitle', 'qbm-alpha']) {
     $(id).addEventListener('change', renderList);
@@ -542,11 +665,35 @@ export function createQuickBar(deps) {
     setVisible,
     visible,
     openManager,
-    closeManager,
+    closeManager: (commit = false) => closeManager(commit),
     renderBar,
     updateTarget,
-    reload() { store = loadQuickBar(); renderBar(); },
+    reload: initialize,
+    suspend() {
+      suspended = true;
+      initGeneration += 1;
+      managerGeneration += 1;
+      if (saving) {
+        reloadAfterLock = true;
+        initialized = false;
+      }
+      if (dlg.open) void closeManager(false);
+    },
+    async resume() {
+      suspended = false;
+      await Promise.resolve();
+      if (isLocked()) return false;
+      if (savePromise) await savePromise.catch(() => {});
+      if (initPromise) await initPromise;
+      if (isLocked()) return false;
+      if (reloadAfterLock) {
+        reloadAfterLock = false;
+        initialized = false;
+      }
+      return initialize();
+    },
     store() { return store; },
+    loaded() { return initialized; },
     commandsFor(system) { return commandsForSystem(store, system); },
     maxText: MAX_TEXT,
     storageKey: QUICKBAR_STORAGE_KEY,

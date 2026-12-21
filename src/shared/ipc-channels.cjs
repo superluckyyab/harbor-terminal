@@ -47,6 +47,8 @@ module.exports = Object.freeze({
 
   SESSIONS_READ: 'sessions:read',
   SESSIONS_WRITE: 'sessions:write',
+  QUICKBAR_READ: 'quickbar:read',
+  QUICKBAR_WRITE: 'quickbar:write',
   ONEKEY_READ: 'onekey:read',
   ONEKEY_SAVE: 'onekey:save',
   ONEKEY_REVEAL: 'onekey:reveal',

@@ -206,6 +206,25 @@ export function emptyQuickBar() {
   return { version: QUICKBAR_VERSION, groups: [], prefs: cleanPrefs(null) };
 }
 
+const STORE_FIELDS = ['version', 'groups', 'prefs'];
+const PREF_FIELDS = ['multi', 'groupTitle', 'alpha'];
+
+export function validateStoredQuickBar(raw) {
+  if (!isPlainObject(raw) || raw.version !== QUICKBAR_VERSION || !Array.isArray(raw.groups)
+      || !isPlainObject(raw.prefs)
+      || STORE_FIELDS.some((key) => !Object.hasOwn(raw, key))
+      || Object.keys(raw).some((key) => !STORE_FIELDS.includes(key))
+      || PREF_FIELDS.some((key) => typeof raw.prefs[key] !== 'boolean')
+      || Object.keys(raw.prefs).some((key) => !PREF_FIELDS.includes(key))) {
+    throw new Error('Quick Commands data is not recognized');
+  }
+  const clean = validateQuickBar(raw);
+  if (JSON.stringify(clean).length > MAX_STORE_CHARS) {
+    throw new Error('Quick Commands data exceeds the size limit');
+  }
+  return clean;
+}
+
 export function loadQuickBar(storage) {
   const st = storage || (typeof localStorage !== 'undefined' ? localStorage : null);
   if (!st) return emptyQuickBar();

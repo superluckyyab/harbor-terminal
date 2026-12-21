@@ -100,6 +100,8 @@ contextBridge.exposeInMainWorld('harbor', {
   readOneKeys: () => ipcRenderer.invoke(IPC.ONEKEY_READ),
   readSessionStore: () => ipcRenderer.invoke(IPC.SESSIONS_READ),
   writeSessionStore: (state) => ipcRenderer.invoke(IPC.SESSIONS_WRITE, state),
+  readQuickBar: () => ipcRenderer.invoke(IPC.QUICKBAR_READ),
+  writeQuickBar: (state) => ipcRenderer.invoke(IPC.QUICKBAR_WRITE, state),
   saveOneKeys: (revision, store, edits) => ipcRenderer.invoke(IPC.ONEKEY_SAVE, revision, store, edits),
   revealOneKeyPassword: (revision, id) => navigator.userActivation.isActive
     ? ipcRenderer.invoke(IPC.ONEKEY_REVEAL, revision, id)

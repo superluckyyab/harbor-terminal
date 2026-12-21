@@ -8,6 +8,8 @@ const errors = require('../../src/shared/errors.cjs');
 
 test('shared IPC channel contract is frozen and unique', () => {
   assert.equal(Object.isFrozen(channels), true);
+  assert.equal(channels.QUICKBAR_READ, 'quickbar:read');
+  assert.equal(channels.QUICKBAR_WRITE, 'quickbar:write');
   const values = Object.values(channels);
   assert.equal(values.length > 0, true);
   assert.equal(new Set(values).size, values.length);

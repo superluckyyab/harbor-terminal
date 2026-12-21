@@ -1913,13 +1913,9 @@ function refreshDropTargets() {
     if (ok) {
       t.termHost.dataset.fileDrop = 'pane';
       t.termHost.dataset.dropSession = t.id;
-      t.termHost.title = t.kind === 'sftp'
-        ? 'Drop files or folders to upload via SFTP'
-        : 'Drop regular files at an empty shell prompt to run rz in the current directory';
     } else if (t.termHost.dataset.fileDrop) {
       delete t.termHost.dataset.fileDrop;
       delete t.termHost.dataset.dropSession;
-      t.termHost.removeAttribute('title');
     }
   }
 }
@@ -5624,7 +5620,7 @@ const screenLockUI = initScreenLockUI({
     if ($('ssh-auth').open) $('ssh-auth').close(); // wipe + reply(null) via the close handler
     if ($('prompt-dialog').open) $('prompt-dialog').close(); // wipe via its close handler
     closeManager(); // OneKey Manager: drop draft + any revealed value
-    quickBar?.closeManager(false);
+    quickBar?.suspend();
     { const qbo = $('qb-options'); if (qbo) qbo.open = false; }
     dockResizers?.cancel();
     transferDock.reset();
@@ -5655,12 +5651,14 @@ const screenLockUI = initScreenLockUI({
     // Sync snapshots sent while locked were dropped main-side — reset the
     // signature so the current names/ready state is re-pushed, then reload.
     agentSessionsSent = '';
+    void quickBar?.resume();
     layoutPanes();
     refreshDocks();
     agentDock?.reload(); // bridge stayed off — state view just refreshes
     void refreshOneKeys();
   },
   onReady: () => {
+    void quickBar?.resume();
     void initializeSessionStore().then(() => {
       try {
         const savedOp = Number(localStorage.getItem('harbor.opacity'));
