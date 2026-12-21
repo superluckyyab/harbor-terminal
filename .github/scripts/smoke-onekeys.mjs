@@ -136,19 +136,6 @@ export async function smokeOnekeys({ cdp, evaluate, waitFor, capture, fixture, p
       && tab.querySelector('.xterm-rows').textContent.includes('__fixture_ssh_ready__');
   })()`));
   const terminal = `document.querySelector('${pane}')`;
-  // Recovery appends below the normal screen, so the first greeting can
-  // be outside the rendered rows. Search the entire retained buffer.
-  await evaluate(`${terminal}.querySelector('textarea').focus()`);
-  await cdp('Input.dispatchKeyEvent', {
-    type: 'keyDown', key: 'f', code: 'KeyF', windowsVirtualKeyCode: 70,
-    modifiers: process.platform === 'darwin' ? 4 : 2,
-  });
-  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'f', code: 'KeyF' });
-  await waitFor('find input focused', () => evaluate("document.activeElement.id === 'search-input'"));
-  await cdp('Input.insertText', { text: '__fixture_ssh_ready__' });
-  await waitFor('both SSH greetings retained in scrollback', () => evaluate(
-    `${byId('search-count')}.textContent.endsWith('/ 2')`));
-  await trustedClick('#search-close');
   assert.equal(fixture.authentications, expectedAuthentications + 1);
   const enter = async () => {
     await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
@@ -175,4 +162,18 @@ export async function smokeOnekeys({ cdp, evaluate, waitFor, capture, fixture, p
   await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...stamp });
   await waitFor('timestamp hover shows local date', () => evaluate(
     `${terminal}.querySelector('.timestamp-hint:not([hidden])')?.textContent.startsWith('2023-11-')`));
+
+  // Recovery appends below the normal screen, so the first greeting can
+  // be outside the rendered rows. Search the entire retained buffer.
+  await evaluate(`${terminal}.querySelector('textarea').focus()`);
+  await cdp('Input.dispatchKeyEvent', {
+    type: 'keyDown', key: 'f', code: 'KeyF', windowsVirtualKeyCode: 70,
+    modifiers: process.platform === 'darwin' ? 4 : 2,
+  });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'f', code: 'KeyF' });
+  await waitFor('find input focused', () => evaluate("document.activeElement.id === 'search-input'"));
+  await cdp('Input.insertText', { text: '__fixture_ssh_ready__' });
+  await waitFor('both SSH greetings retained in scrollback', () => evaluate(
+    `${byId('search-count')}.textContent.endsWith('/ 2')`));
+  await trustedClick('#search-close');
 }
