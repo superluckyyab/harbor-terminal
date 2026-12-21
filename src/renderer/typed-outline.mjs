@@ -115,6 +115,7 @@ function printableChunk(text) {
 const TERM_REPLY = /\x1b\[[IO]|\x1b\[[?>=][0-9;]*c|\x1b\[[0-9;]*[nR]/g;
 
 export function createTypedCommandRecorder({
+  term,
   captureMarker,
   onCommand,
   onDiscard,
@@ -132,6 +133,8 @@ export function createTypedCommandRecorder({
   let line = '';
   let cursor = 0;
   let editing = false;
+  let anchor = null;
+  let shellEdited = false;
   let uncertain = false; // an unrecognized edit makes the line untrustworthy
   let echoCurrent = '';
   let pasteMode = false;
@@ -166,7 +169,7 @@ export function createTypedCommandRecorder({
     return emitted;
   }
 
-  function finishPending(p) {
+  function finishPending(p, rendered = null) {
     const i = pendings.indexOf(p);
     if (i < 0) return;
     pendings.splice(i, 1);
@@ -176,11 +179,12 @@ export function createTypedCommandRecorder({
     }
     // The marker only controls whether the entry can jump later — echo
     // proof is what publishes, so a marker trimmed after submit still wins.
-    if (!disposed && p.echo.includes(p.text)) onCommand(p.text, p.marker, p.source, p.batch);
-    else discard(p.marker);
+    if (!disposed && (rendered || (!p.shellEdited && p.echo.includes(p.text)))) {
+      onCommand(rendered || p.text, p.marker, p.source, p.batch);
+    } else discard(p.marker);
   }
 
-  function armPending(text, marker, echo, source = 'manual', batch = null) {
+  function armPending(text, marker, echo, source = 'manual', batch = null, boundary = null) {
     while (pendings.length >= MAX_PENDING) {
       const old = pendings.shift();
       if (old.timer !== null) {
@@ -188,17 +192,68 @@ export function createTypedCommandRecorder({
       }
       discard(old.marker);
     }
-    const p = { text, echo, marker, source, batch, timer: null };
+    const p = { text, echo, marker, source, batch, boundary, shellEdited: Boolean(boundary && shellEdited), timer: null };
     pendings.push(p);
     p.timer = setTimeoutFn(() => finishPending(p), timeoutMs);
     // The complete echo commonly arrives before Enter's output chunk; finish
     // as soon as it is proven rather than waiting out the timeout.
-    if (p.echo.includes(p.text)) finishPending(p);
+    if (!p.shellEdited && p.echo.includes(p.text)) finishPending(p);
   }
+
+  // Readline owns Tab expansion and history navigation. Capture the prompt
+  // boundary before the first edit, then read xterm's final cells at LF,
+  // after redraws and before any following command output can scroll them out.
+  function beginEcho() {
+    const buf = term?.buffer.active;
+    if (buf?.type !== 'normal') return null;
+    const row = buf.getLine(buf.baseY + buf.cursorY);
+    const col = buf.cursorX;
+    if (!row || row.translateToString(true, col)) return null;
+    const marker = term.registerMarker(0);
+    return marker && { marker, col, prefix: row.translateToString(false, 0, col) };
+  }
+
+  function resetEcho() {
+    anchor?.marker.dispose();
+    anchor = null;
+    shellEdited = false;
+  }
+
+  const lineFeed = term?.onLineFeed(() => {
+    const buf = term.buffer.active;
+    if (!pendings.length || buf.type !== 'normal') return;
+    const last = buf.baseY + buf.cursorY - 1;
+    for (const p of pendings) {
+      if (!p.boundary || p.marker.isDisposed || p.marker.line > last) continue;
+      const { col, prefix } = p.boundary;
+      let first = last;
+      while (first > p.marker.line && buf.getLine(first)?.isWrapped) first--;
+      // A completion listing can redraw the prompt below its original row.
+      if (first !== p.marker.line && !prefix.trim()) continue;
+      if (buf.getLine(first)?.translateToString(false, 0, col) !== prefix) continue;
+      let text = '';
+      for (let row = first; row <= last && text.length <= maxLen; row++) {
+        text += buf.getLine(row).translateToString(row === last, row === first ? col : 0);
+      }
+      text = text.trim();
+      if (text && text.length <= maxLen && !/[\x00-\x1f\x7f-\x9f]/.test(text)
+          && (p.shellEdited || text === p.text)) {
+        if (first !== p.marker.line) {
+          p.marker.dispose();
+          p.marker = term.registerMarker(first - last - 1);
+        }
+        finishPending(p, text);
+      } else if (p.shellEdited) {
+        finishPending(p);
+      }
+      break;
+    }
+  });
 
   function startLine() {
     if (!editing) {
       editing = true;
+      anchor = beginEcho();
       line = '';
       cursor = 0;
       echoCurrent = '';
@@ -259,17 +314,19 @@ export function createTypedCommandRecorder({
     const text = line.trim();
     clearLine();
     editing = false;
-    if (!text || text.length > maxLen || /[\x00-\x1f\x7f-\x9f]/.test(text)) {
+    if ((!text && !shellEdited) || (shellEdited && batch) || text.length > maxLen || /[\x00-\x1f\x7f-\x9f]/.test(text)) {
       echoCurrent = '';
       return;
     }
     let marker = null;
-    try { marker = captureMarker(text); } catch { marker = null; }
+    const boundary = batch ? null : anchor;
+    try { marker = boundary?.marker ?? captureMarker(text); } catch { marker = null; }
     if (!marker) {
       echoCurrent = '';
       return;
     }
-    armPending(text, marker, echoCurrent, 'manual', batch);
+    if (boundary) anchor = null; // ownership passes to the pending record
+    armPending(text, marker, echoCurrent, 'manual', batch, boundary);
     echoCurrent = '';
   }
 
@@ -298,12 +355,24 @@ export function createTypedCommandRecorder({
         i = end + 5;
         continue;
       }
-      if (ch === '\r') {
+      if (ch === '\r' || (term && ch === '\n' && s[i - 1] !== '\r')) {
         submit(batch && { group: batch, following });
+        resetEcho();
         following = true;
         continue;
       }
       if (ch === '\n') continue;
+      // Readline can replace text without sending the replacement as input.
+      const shellKey = ch === '\x1b'
+        ? /^\x1b(?:(?:\[|O)[AB]|\[1;[35][CD]|[bf.d])/.exec(s.slice(i, i + 6))
+        : null;
+      if (term && !uncertain && (shellKey || /[\t\x10\x0e\x12\x17\x19]/.test(ch))) {
+        startLine();
+        if (anchor) shellEdited = true;
+        else markUncertain();
+        if (shellKey) i += shellKey[0].length - 1;
+        continue;
+      }
       if (ch === '\x7f' || ch === '\x08') { backspace(); continue; }
       if (ch === '\x01') { if (editing) cursor = 0; continue; } // Ctrl+A
       if (ch === '\x05') { if (editing) cursor = line.length; continue; } // Ctrl+E
@@ -313,6 +382,7 @@ export function createTypedCommandRecorder({
       }
       if (ch === '\x0b') { if (editing) line = line.slice(0, cursor); continue; } // Ctrl+K
       if (ch === '\x03') { // Ctrl+C: fresh line — editing, echo and uncertainty all reset
+        resetEcho();
         uncertain = false;
         cancelLine();
         editing = false;
@@ -359,6 +429,7 @@ export function createTypedCommandRecorder({
     if (!pendings.length) return;
     const consumed = new Map();
     for (const p of [...pendings]) {
+      if (p.shellEdited) continue;
       // A log dump can share the first read with the command echo. Check
       // before trimming, then keep only the overlap needed for a split echo.
       const group = p.batch?.group;
@@ -379,6 +450,7 @@ export function createTypedCommandRecorder({
   // recorded): drop the in-progress line and pending proofs without
   // publishing — programs on the alt buffer never produce Outline entries.
   function altScreen() {
+    resetEcho();
     uncertain = false;
     cancelLine();
     editing = false;
@@ -414,6 +486,7 @@ export function createTypedCommandRecorder({
   // An agent write to the interactive shell must not inherit a typed tail.
   function approvedCommand(raw) {
     if (disposed) return;
+    resetEcho();
     uncertain = false;
     cancelLine();
     editing = false;
@@ -427,12 +500,13 @@ export function createTypedCommandRecorder({
   function dispose() {
     if (disposed) return;
     altScreen();
+    lineFeed?.dispose();
     disposed = true;
   }
 
   // Only expose a suffix-completable line once its echo has reached us.
   function echoedPrefix() {
-    if (disposed || !editing || uncertain || pasteMode || cursor !== line.length) return '';
+    if (disposed || !editing || uncertain || shellEdited || pasteMode || cursor !== line.length) return '';
     // The wrap normalizer holds a final space until the next chunk.
     const visible = wrapTail === ' ' ? echoCurrent + ' ' : echoCurrent;
     return visible.endsWith(line) ? line : '';

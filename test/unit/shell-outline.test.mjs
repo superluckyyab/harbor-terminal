@@ -226,3 +226,41 @@ test('real xterm: wrapped command reads across the wrap boundary', async () => {
   assert.equal(o.entries[0].label, cmd);
   o.dispose();
 });
+
+test('Outline records the displayed command after remote completion, recall and edits', async () => {
+  const term = new Terminal({ cols: 32, rows: 8, allowProposedApi: true });
+  const entries = [];
+  const rec = createTypedCommandRecorder({
+    term,
+    captureMarker: () => term.registerMarker(0),
+    onCommand: (text, marker) => entries.push([text, marker.line]),
+  });
+  async function output(data) {
+    rec.output(data);
+    await new Promise(done => term.write(data, done));
+  }
+  await output('[root@smarc ~]# ');
+  rec.input('cd /lib/sys\t');
+  await output('cd /lib/systemd/');
+  rec.input('sys\t\r');
+  await output('system\r\n[root@smarc system]# ');
+  rec.input('\x1b[A\r');
+  await output('journalctl -f -u leds\r\n' + 'log\r\n'.repeat(500));
+  rec.input('\x03');
+  await output('^C\r\n$ ');
+  rec.input('cd /lib/syxt\x7f\x7fstem\r');
+  await output('cd /lib/syxt\b \b\b \bstem\r\n$ ');
+  rec.input('\x1bOA');
+  await output('journalctl -f -u leds');
+  rec.input('\x03');
+  await output('^C\r\nPassword: ');
+  rec.input('hidden\t\r');
+  await output('\r\nAccess denied\r\n$ ');
+  rec.input('history\r');
+  await output('history\r\n 88 cd /lib/systemd/system\r\n 89 journalctl -f -u leds\r\n');
+  assert.deepEqual(entries.map(([text]) => text),
+    ['cd /lib/systemd/system', 'journalctl -f -u leds', 'cd /lib/system', 'history']);
+  assert.deepEqual(entries.slice(0, 2).map(([, row]) => row), [0, 2]);
+  rec.dispose();
+  term.dispose();
+});

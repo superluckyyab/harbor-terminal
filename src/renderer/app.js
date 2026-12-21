@@ -2225,6 +2225,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   if (record.kind !== 'tunnel') {
     try {
       record.typedOutline = createTypedCommandRecorder({
+        term,
         captureMarker: () => {
           if (record.disposed || record.exited || term.buffer.active.type !== 'normal'
               || typeof term.registerMarker !== 'function') return null;

@@ -31,6 +31,8 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   isolated from other tabs and published only after matching terminal echo
   (so no-echo password input is not captured); semantic shell commands also
   appear automatically when the shell emits OSC 133 markers (local/SSH/tmux).
+  For Tab completion and recalled history, Outline reads the submitted
+  command from the terminal display, including wrapped lines.
   The Outline follows the selected workbench terminal and keeps up to 100
   recent commands per source even after scrollback is trimmed — trimmed
   entries stay listed but can no longer jump to their line.
