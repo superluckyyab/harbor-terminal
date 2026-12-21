@@ -386,7 +386,9 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
       abortSftpTransfer(entry.webContentsId, id);
       killScpForSession(id);
       const st = modemStates.get(entry.webContentsId);
-      if (st?.entry === entry) cancelModem(entry.webContentsId, st, 'SSH reconnecting');
+      if (st?.entry === entry && (st.phase !== 'saving' || st.automatic)) {
+        cancelModem(entry.webContentsId, st, 'SSH reconnecting');
+      }
       entry.autoZ?.dispose();
       entry.autoZ = null;
       entry.decoder = entry.encoding ? makeDecoder(entry.encoding) : null;
