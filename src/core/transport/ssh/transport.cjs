@@ -175,7 +175,15 @@ function createSshTransport(remote, {
     }
     mainClient = await connect(remote, sock);
     stream = await guarded((done) => {
-      mainClient.shell({ term: term || 'xterm-256color', cols, rows }, done);
+      mainClient.shell({ term: term || 'xterm-256color', cols, rows }, (err, channel) => {
+        // ssh2 may parse exit-status in the same packet as shell success,
+        // before the await continuation can subscribe to channel events.
+        if (!err && !signal.aborted) {
+          channel.on('exit', (code, sig) => { exitCode = code; exitSignal = sig; });
+          channel.once('close', () => queueMicrotask(() => closeOnError(new Error('SSH shell closed'))));
+        }
+        done(err, channel);
+      });
     }, { signal, dispose: (ch) => ch.destroy() });
     if (signal.aborted) { stream.destroy(); throw signal.reason; }
     stream.on('data', (d) => emitter.emit('data', Buffer.isBuffer(d) ? d : Buffer.from(d)));
@@ -187,13 +195,6 @@ function createSshTransport(remote, {
     stream.on('error', (err) => {
       if (err) emitter.emit('sshError', sanitize(err));
       closeOnError(err);
-    });
-    stream.on('exit', (code, sig) => { exitCode = code; exitSignal = sig; });
-    // A shell-only close still tears down the connection — SFTP/exec
-    // channels must not leak past the terminal wire.
-    stream.once('close', () => {
-      closeOnError(new Error('SSH shell closed'));
-      emitExit(exitCode, exitSignal);
     });
     mainClient.once('close', () => {
       closeOnError(new Error('SSH connection closed'));
