@@ -240,6 +240,13 @@ test('Outline records the displayed command after remote completion, recall and 
     await new Promise(done => term.write(data, done));
   }
   await output('[root@smarc ~]# ');
+  rec.input('\x1b[A');
+  await output('journalctl -f -u leds');
+  rec.input('\x01');
+  await output('\x1b[A\r\x1b[16C');
+  rec.input('\r');
+  await output('\r\n\r\n[root@smarc ~]# ');
+  assert.deepEqual(entries.shift(), ['journalctl -f -u leds', 0]);
   rec.input('cd /lib/sys\t');
   await output('cd /lib/systemd/');
   rec.input('sys\t\r');
@@ -260,7 +267,7 @@ test('Outline records the displayed command after remote completion, recall and 
   await output('history\r\n 88 cd /lib/systemd/system\r\n 89 journalctl -f -u leds\r\n');
   assert.deepEqual(entries.map(([text]) => text),
     ['cd /lib/systemd/system', 'journalctl -f -u leds', 'cd /lib/system', 'history']);
-  assert.deepEqual(entries.slice(0, 2).map(([, row]) => row), [0, 2]);
+  assert.deepEqual(entries.slice(0, 2).map(([, row]) => row), [2, 4]);
   rec.dispose();
   term.dispose();
 });

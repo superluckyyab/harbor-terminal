@@ -232,8 +232,16 @@ export function createTypedCommandRecorder({
       if (first !== p.marker.line && !prefix.trim()) continue;
       if (buf.getLine(first)?.translateToString(false, 0, col) !== prefix) continue;
       let text = '';
-      for (let row = first; row <= last && text.length <= maxLen; row++) {
-        text += buf.getLine(row).translateToString(row === last, row === first ? col : 0);
+      // Readline can move down with LF from the middle of a recalled
+      // command. xterm clears isWrapped on the destination before this event.
+      let end = last;
+      if (p.shellEdited && first === p.marker.line && last < p.boundary.wrapEnd
+          && buf.getLine(last).getCell(term.cols - 1)?.getChars()) {
+        end++;
+        while (buf.getLine(end + 1)?.isWrapped) end++;
+      }
+      for (let row = first; row <= end && text.length <= maxLen; row++) {
+        text += buf.getLine(row).translateToString(row === end, row === first ? col : 0);
       }
       text = text.trim();
       if (text && text.length <= maxLen && !/[\x00-\x1f\x7f-\x9f]/.test(text)
@@ -325,7 +333,11 @@ export function createTypedCommandRecorder({
       echoCurrent = '';
       return;
     }
-    if (boundary) anchor = null; // ownership passes to the pending record
+    if (boundary) {
+      anchor = null; // ownership passes to the pending record
+      boundary.wrapEnd = marker.line;
+      while (term.buffer.active.getLine(boundary.wrapEnd + 1)?.isWrapped) boundary.wrapEnd++;
+    }
     armPending(text, marker, echoCurrent, 'manual', batch, boundary);
     echoCurrent = '';
   }
