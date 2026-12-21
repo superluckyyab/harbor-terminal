@@ -208,7 +208,10 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
   const senderId = event.sender.id;
 
   let entry;
-  const sshAccess = () => isOwnFrame(event) && sessions.get(id) === entry;
+  // Each recovery is a new authorization scope. Keep the original IPC
+  // event pinned to its own lock epoch for operations already in flight.
+  let sshOwner = event;
+  const sshAccess = () => isOwnFrame(sshOwner) && sessions.get(id) === entry;
   const sshPasswordChoice = descriptor.builtinSsh
     ? createSshPasswordChoice({
       snapshot: () => getOneKeyStore().snapshot(),
@@ -217,10 +220,6 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
       owns: (sig) => sshAccess() && !sig?.aborted,
     })
     : null;
-  const passwordVault = createPasswordVault({
-    store: getOneKeyStore(),
-    owns: () => isOwnFrame(event) && sessions.get(id) === entry,
-  });
   const sshPasswordEndpoint = (remote, choice) => {
     let localUser = '';
     try { localUser = os.userInfo().username || ''; } catch { /* unavailable */ }
@@ -235,9 +234,9 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     request,
     verifyHost: (peer, key, sig) => verifySshHost(
       sshHostsDir(), peer, key,
-      (fingerprint, kind, previous) => confirmSshHost(event, id, peer, fingerprint, sig, kind, previous),
+      (fingerprint, kind, previous) => confirmSshHost(sshOwner, id, peer, fingerprint, sig, kind, previous),
       () => sshAccess() && !sig.aborted),
-    ask: (challenge, sig, onOneKeySelected) => askSsh(event, id, challenge, sig,
+    ask: (challenge, sig, onOneKeySelected) => askSsh(sshOwner, id, challenge, sig,
       sshPasswordChoice, sshAccess, onOneKeySelected),
     oneKeyAnswers: async (username, prompts, sig) => {
       if (prompts === null && sshPasswordChoice) {
@@ -259,6 +258,11 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     },
     oneKeyRejected: () => sshPasswordChoice?.clear(),
     onAuthSuccess: async (remote, choice) => {
+      const owner = sshOwner;
+      const passwordVault = createPasswordVault({
+        store: getOneKeyStore(),
+        owns: () => isOwnFrame(owner) && sessions.get(id) === entry,
+      });
       let saved = null;
       try {
         if (choice?.kind === 'manual' && Buffer.isBuffer(choice.password)) {
@@ -377,6 +381,7 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     entry.sshStarting = recovering;
     entry.sshRecovering = recovering;
     if (recovering) {
+      sshOwner = { sender: event.sender, senderFrame: event.senderFrame };
       abortSftpTransfer(entry.webContentsId, id);
       killScpForSession(id);
       const st = modemStates.get(entry.webContentsId);
