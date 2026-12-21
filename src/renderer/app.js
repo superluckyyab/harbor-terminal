@@ -2379,6 +2379,9 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       record.sshRecovering = recovering === true;
       record.sessionReady = !record.sshRecovering;
       if (record.sshRecovering) {
+        // Cancel a partial escape sequence, leave the alternate screen and
+        // reset shell modes without clearing the normal scrollback.
+        term.write('\x18\x1b[?47l\x1b[!p\x1b[?25h\x1b[?2004l\r\n');
         hints.reset();
         record.typedOutline?.altScreen();
         cancelSenderJobFor(id);
