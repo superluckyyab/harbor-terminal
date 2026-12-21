@@ -56,6 +56,9 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   independent dsh result runs when they start. Off by default, terminal screen contents are never shared with
   the CLI; see [docs/agent-cli.md](docs/agent-cli.md)
 - Focus Mode and per-dock View toggles
+- Built-in SSH automatically opens a fresh shell after unexpected network loss.
+  The tab keeps its scrollback and dsh Start state. Pending commands are canceled.
+  Choose a OneKey for password-only reconnects or remember a password after login.
 - SSH, SFTP, TCP and Telnet tabs retain scrollback on disconnect.
   Press Enter or Reconnect to try again in the same tab, even after a failed retry.
 - Type two or more echoed characters to see up to six matching commands
@@ -206,7 +209,7 @@ This is **not** a WindTerm clone and does not claim parity. Notable gaps:
   binds (sshd `GatewayPorts` policy may override), and dynamic (`-D`)
   SOCKS on 127.0.0.1; `ssh_config` is bypassed so user-defined
   forwards/proxies do not apply
-- Workspace restore is manual and descriptors-only — no output/history/credential/PTY restoration, no startup auto-reconnect, no synchronized input
+- Workspace restore is manual and descriptors-only — no output/history/credential/PTY restoration or startup auto-reconnect. In-place automatic recovery applies only to an already-open built-in SSH session after an unexpected drop; it does not restore the lost remote shell or replay input.
 - No jump-hosts/ProxyJump UI, agent-forwarding controls, or SSH key
   management — all binds are loopback-local and bypass `ssh_config`
 - No tmux/screen integration, no session restore

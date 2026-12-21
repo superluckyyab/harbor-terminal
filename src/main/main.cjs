@@ -14,6 +14,8 @@ const { createScreenLock } = require('../core/terminal/screen-lock.cjs');
 const { makeSearchUrl } = require('../core/workspace/online-search.cjs');
 const { asChildChannel } = require('../core/transport/ssh/transport.cjs');
 const { createRuntime, createSessionManager } = require('../core/session/index.cjs');
+const { createSshPasswordChoice } = require('../core/transport/ssh/password-choice.cjs');
+const { createPasswordVault, findPasswordBinding } = require('../core/storage/onekey-password.cjs');
 const { registerStorageIpc } = require('./ipc/storage.ipc.cjs');
 const { registerAgentIpc } = require('./ipc/agent.ipc.cjs');
 const { registerSessionIpc } = require('./ipc/session.ipc.cjs');
@@ -30,6 +32,7 @@ const { planSftpDrop, uploadSftpDrop } = require('../core/transfer/sftp/drop.cjs
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const crypto = require('node:crypto');
+const os = require('node:os');
 
 const MAX_SESSIONS = 16;
 const MAX_WRITE_BYTES = 64 * 1024;
@@ -206,6 +209,27 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
 
   let entry;
   const sshAccess = () => isOwnFrame(event) && sessions.get(id) === entry;
+  const sshPasswordChoice = descriptor.builtinSsh
+    ? createSshPasswordChoice({
+      snapshot: () => getOneKeyStore().snapshot(),
+      answers: (oneKeyId, username, prompts, owns) =>
+        getOneKeyStore().answers(oneKeyId, username, prompts, owns),
+      owns: (sig) => sshAccess() && !sig?.aborted,
+    })
+    : null;
+  const passwordVault = createPasswordVault({
+    store: getOneKeyStore(),
+    owns: () => isOwnFrame(event) && sessions.get(id) === entry,
+  });
+  const sshPasswordEndpoint = (remote, choice) => {
+    let localUser = '';
+    try { localUser = os.userInfo().username || ''; } catch { /* unavailable */ }
+    return {
+      protocol: 'ssh', host: remote.host, user: choice?.username || remote.user || localUser,
+      port: remote.port, jumpHost: remote.jump?.host || '',
+      jumpUser: remote.jump?.user || localUser, jumpPort: remote.jump?.port || '',
+    };
+  };
   const runtime = await createRuntime({
     descriptor,
     request,
@@ -213,12 +237,38 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
       sshHostsDir(), peer, key,
       (fingerprint, kind, previous) => confirmSshHost(event, id, peer, fingerprint, sig, kind, previous),
       () => sshAccess() && !sig.aborted),
-    ask: (challenge, sig) => askSsh(event, id, challenge, sig),
-    oneKeyAnswers: typeof request.oneKeyId === 'string'
-      ? (username, prompts, sig) => getOneKeyStore().answers(
-          request.oneKeyId, username, prompts,
-          () => sshAccess() && !sig.aborted)
-      : undefined,
+    ask: (challenge, sig, onOneKeySelected) => askSsh(event, id, challenge, sig,
+      sshPasswordChoice, sshAccess, onOneKeySelected),
+    oneKeyAnswers: async (username, prompts, sig) => {
+      if (prompts === null && sshPasswordChoice) {
+        const saved = await sshPasswordChoice.remembered(username, sig);
+        if (saved) return saved;
+      }
+      if (typeof request.oneKeyId === 'string') {
+        return getOneKeyStore().answers(request.oneKeyId, username, prompts,
+          () => sshAccess() && !sig.aborted);
+      }
+      if (prompts !== null) return null;
+      let snapshot;
+      try { snapshot = await getOneKeyStore().snapshot(); } catch { return null; }
+      if (!sshAccess() || sig.aborted) return null;
+      const oneKeyId = findPasswordBinding(snapshot, sshPasswordEndpoint(descriptor.remote, { username }));
+      return oneKeyId
+        ? getOneKeyStore().answers(oneKeyId, username, null, () => sshAccess() && !sig.aborted)
+        : null;
+    },
+    oneKeyRejected: () => sshPasswordChoice?.clear(),
+    onAuthSuccess: async (remote, choice) => {
+      let saved = null;
+      try {
+        if (choice?.kind === 'manual' && Buffer.isBuffer(choice.password)) {
+          saved = await passwordVault.save(sshPasswordEndpoint(remote, choice), choice.password.toString('utf8'));
+        } else if (choice?.kind === 'onekey' && typeof choice.oneKeyId === 'string') {
+          saved = await passwordVault.bind(sshPasswordEndpoint(remote, choice), choice.oneKeyId);
+        }
+      } catch { /* safeStorage failure must not affect authentication */ }
+      if (sessions.get(id) === entry) sendToOwner(IPC.ONEKEY_PASSWORD_STATUS, id, { saved: Boolean(saved) });
+    },
     revalidateSerial: async () => {
       if (!isOwnFrame(event)) throw new Error('Rejected sender');
       if (sessions.size >= MAX_SESSIONS) {
@@ -238,6 +288,7 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     encoding: runtime.encoding,
     canModem, kind: descriptor.kind, modem: null,
     builtinSsh: Boolean(descriptor.builtinSsh), sshStarting: Boolean(descriptor.builtinSsh),
+    sshRecovering: false,
     agentControl: descriptor.builtinSsh ? 'ssh'
       : (descriptor.kind === 'local' && isWindowsPowerShellExecutable(descriptor.executable)
         ? 'powershell'
@@ -295,12 +346,13 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
   // Automatic rz/sz detection: SSH sessions only (built-in ssh2 on both
   // platforms, raw OpenSSH elsewhere). Created while the entry is live and
   // registered; onOffer decides consent gating at detection time.
-  if (entry.canModem && entry.kind === 'ssh') {
+  const installAutoZ = () => {
+    if (!entry.canModem || entry.kind !== 'ssh' || entry.autoZ) return;
     const createEvent = event;
     entry.autoZ = createSshZmodem({
       write: (buf) => {
         const e = sessions.get(id);
-        if (e !== entry || e.modem?.automatic !== true) return false;
+        if (e !== entry || e.sshStarting || e.modem?.automatic !== true) return false;
         try {
           if (typeof e.pty.writeRaw === 'function') return e.pty.writeRaw(buf) !== false;
           e.pty.write(buf);
@@ -312,11 +364,32 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
         else child.resume?.();
       },
       onText: (b) => emitText(b),
-      onOffer: (direction) => offerAutoZ(createEvent, entry, id, direction),
+      onOffer: (direction) => entry.sshStarting
+        ? false : offerAutoZ(createEvent, entry, id, direction),
       onProgress: (ev) => progressAutoZ(entry, ev),
       onDone: (r) => doneAutoZ(entry, r),
     });
-  }
+  };
+  installAutoZ();
+
+  child.onRecovery?.((recovering) => {
+    if (sessions.get(id) !== entry) return;
+    entry.sshStarting = recovering;
+    entry.sshRecovering = recovering;
+    if (recovering) {
+      abortSftpTransfer(entry.webContentsId, id);
+      killScpForSession(id);
+      const st = modemStates.get(entry.webContentsId);
+      if (st?.entry === entry) cancelModem(entry.webContentsId, st, 'SSH reconnecting');
+      entry.autoZ?.dispose();
+      entry.autoZ = null;
+      entry.decoder = entry.encoding ? makeDecoder(entry.encoding) : null;
+      agentIpc.dropSession(id);
+      installAutoZ();
+    }
+    agentIpc.notifyChanged();
+    sendToOwner(IPC.SESSION_RECOVERY, id, recovering);
+  });
 
   child.onExit(({ exitCode, signal }) => {
     if (sessions.get(id) !== entry) return; // stale event; entry already replaced/closed
@@ -355,7 +428,7 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     try {
       await child.start();
       if (!sshAccess()) throw new Error('SSH connection no longer owned');
-      entry.sshStarting = false;
+      entry.sshStarting = child.recovering === true;
     } catch (err) {
       if (sessions.get(id) === entry) destroySession(id);
       throw err;
@@ -363,6 +436,7 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
   }
   return {
     id, label: descriptor.label, kind: descriptor.kind, pid: child.pid,
+    recovering: child.recovering === true,
     canModem, agentControl: entry.agentControl,
   };
 });
@@ -470,28 +544,75 @@ ipcMain.handle(IPC.APP_VERSION, (event) => {
 
 // ---- built-in SSH: credential prompt + host-key confirmation ----
 // One active credential prompt per window, pinned to the exact session id,
-// sender frame, and reply token; answers never persist anywhere.
+// sender frame, and reply token; only explicitly remembered passwords may be saved after authentication.
 let sshPrompt = null;
 
 function sshHostsDir() {
   return path.join(app.getPath('userData'), 'ssh-hosts.v1');
 }
 
-function askSsh(event, id, challenge, signal) {
-  if (!isOwnFrame(event) || !sessions.has(id) || signal.aborted || sshPrompt) return Promise.resolve(null);
+async function askSsh(
+  event, id, challenge, signal, passwordChoice, ownsSession, onPasswordChoice, allowOneKeys = true,
+) {
+  const live = () => isOwnFrame(event) && ownsSession() && !signal.aborted;
+  if (!live() || sshPrompt) return null;
+  const username = typeof challenge.passwordUsername === 'string'
+    ? challenge.passwordUsername : null;
+  const oneKeys = username !== null && allowOneKeys && passwordChoice
+    ? await passwordChoice.list(username, signal) : [];
+  if (!live() || sshPrompt) return null;
   return new Promise((resolve) => {
     const token = crypto.randomUUID();
-    const finish = (answers) => {
+    const oneKeyIds = new Set(oneKeys.map((key) => key.id));
+    const finish = (reply) => {
       if (sshPrompt?.token !== token) return;
       sshPrompt = null;
       signal.removeEventListener('abort', abort);
       if (ownsFrame(event)) { try { event.sender.send(IPC.SSH_PROMPT_CLOSED, id, token); } catch {} }
-      resolve(answers);
+      if (reply && username !== null && typeof reply.oneKeyId === 'string') {
+        passwordChoice.choose(reply.oneKeyId, username, [...oneKeyIds], signal)
+          .then((answers) => {
+            if (answers) {
+              onPasswordChoice?.({
+                kind: 'onekey', oneKeyId: reply.oneKeyId, remember: reply.remember === true,
+              });
+              resolve(answers);
+              return;
+            }
+            if (!live()) { resolve(null); return; }
+            passwordChoice.clear();
+            askSsh(event, id, challenge, signal, passwordChoice, ownsSession, onPasswordChoice, false)
+              .then(resolve, () => resolve(null));
+          }, () => {
+            passwordChoice.clear();
+            if (!live()) resolve(null);
+            else askSsh(event, id, challenge, signal, passwordChoice, ownsSession, onPasswordChoice, false)
+              .then(resolve, () => resolve(null));
+          });
+        return;
+      }
+      if (reply && username !== null && Array.isArray(reply.answers)) {
+        passwordChoice?.clear();
+        onPasswordChoice?.({
+          kind: 'manual', password: reply.answers[0], remember: reply.remember === true,
+        });
+        resolve(reply.answers);
+        return;
+      }
+      if (Array.isArray(reply) && username !== null) passwordChoice?.clear();
+      resolve(reply);
     };
     const abort = () => finish(null);
-    sshPrompt = { id, token, frame: event.senderFrame, count: challenge.prompts.length, finish };
+    sshPrompt = {
+      id, token, frame: event.senderFrame, count: challenge.prompts.length, finish,
+      oneKeyIds, passwordUsername: username,
+    };
     signal.addEventListener('abort', abort, { once: true });
-    try { event.sender.send(IPC.SSH_PROMPT, id, { token, ...challenge }); } catch { abort(); }
+    try {
+      event.sender.send(IPC.SSH_PROMPT, id, {
+        token, ...challenge, ...(oneKeys.length ? { oneKeys } : {}),
+      });
+    } catch { abort(); }
   });
 }
 
@@ -499,6 +620,23 @@ ipcMain.handle(IPC.SSH_REPLY, (event, id, token, answers) => {
   if (!isOwnFrame(event)) return false;
   const prompt = sshPrompt;
   if (!prompt || prompt.id !== id || prompt.token !== token || prompt.frame !== event.senderFrame) return false;
+  if (answers !== null && !Array.isArray(answers)) {
+    if (!answers || typeof answers !== 'object' || !prompt.passwordUsername) return false;
+    const keys = Object.keys(answers).sort().join(',');
+    if (keys === 'oneKeyId,remember' && typeof answers.oneKeyId === 'string'
+        && typeof answers.remember === 'boolean' && prompt.oneKeyIds.has(answers.oneKeyId)) {
+      prompt.finish({ oneKeyId: answers.oneKeyId, remember: answers.remember });
+      return true;
+    }
+    if (keys === 'answers,remember' && Array.isArray(answers.answers)
+        && answers.answers.length === prompt.count && typeof answers.remember === 'boolean'
+        && answers.answers.every((x) => typeof x === 'string'
+          && Buffer.byteLength(x, 'utf8') <= 4096 && !/[\x00\r\n]/.test(x))) {
+      prompt.finish(answers);
+      return true;
+    }
+    return false;
+  }
   if (answers !== null && (!Array.isArray(answers) || answers.length !== prompt.count
     || answers.some(x => typeof x !== 'string' || Buffer.byteLength(x, 'utf8') > 4096 || /[\x00\r\n]/.test(x)))) return false;
   prompt.finish(answers);
@@ -590,7 +728,7 @@ async function runSftpTransfer(event, id, entry, direction, run) {
   const endpoint = sshEndpoint(entry.remote);
   const check = () => {
     if (!isOwnFrame(event) || sessions.get(id) !== entry
-      || sftpTransfers.get(wcId) !== st || st.abort.signal.aborted) {
+      || sftpTransfers.get(wcId) !== st || st.abort.signal.aborted || entry.sshStarting) {
       throw new Error(`${verb} canceled`);
     }
   };
@@ -1016,6 +1154,7 @@ ipcMain.handle(IPC.SFTP_TRANSFER, async (event, sessionId, action, remotePath) =
     throw new Error('Not a live session of this window');
   }
   if (!entry.remote) throw new Error('SCP requires an SSH or SFTP session');
+  if (entry.sshStarting) throw new Error('SSH session is not connected');
   const remote = entry.remote; // normalized at session:create — never renderer input
   const wcId = event.sender.id;
   if (scpStates.has(wcId)) throw new Error('An SCP transfer is already in progress');
@@ -1023,6 +1162,7 @@ ipcMain.handle(IPC.SFTP_TRANSFER, async (event, sessionId, action, remotePath) =
   const state = { sessionId, kill: () => ac.abort() };
   scpStates.set(wcId, state);
   const stillMine = () => isOwnFrame(event)
+    && !ac.signal.aborted && !entry.sshStarting
     && scpStates.get(wcId) === state
     && sessions.get(sessionId) === entry;
   // Built-in SSH reuses the live connection's exec channel for the remote
@@ -1282,6 +1422,7 @@ ipcMain.handle(IPC.MODEM_START, async (event, id, protocol, direction) => {
   // Capability is checked BEFORE any native picker is shown.
   const entry = sessions.get(id);
   if (!entry || entry.webContentsId !== wcId) throw new Error('Session no longer owned');
+  if (entry.builtinSsh && entry.sshStarting) throw new Error('SSH session is not connected');
   if (!entry.canModem) {
     throw new Error(entry.kind === 'telnet'
       ? 'Modem transfer over Telnet is unsupported (NVT byte translation)'
@@ -1299,7 +1440,8 @@ ipcMain.handle(IPC.MODEM_START, async (event, id, protocol, direction) => {
   };
   modemStates.set(wcId, st);
   const stillMine = () => isOwnFrame(event)
-    && modemStates.get(wcId) === st && sessions.get(id) === entry;
+    && modemStates.get(wcId) === st && sessions.get(id) === entry
+    && !(entry.builtinSsh && entry.sshStarting);
 
   let data = null, leaf = null;
   try {
@@ -1464,6 +1606,7 @@ function offerOpen(st) {
     && win.webContents.mainFrame === st.owner
     && st.epoch === lockEpoch
     && sessions.get(st.sessionId) === st.entry
+    && !(st.entry.builtinSsh && st.entry.sshStarting)
     && modemStates.get(st.webContentsId) === st
     && !st.finished);
 }
@@ -1701,11 +1844,14 @@ function publishLockState(state) {
       killScpFor(wcId);
       abortSftpTransfer(wcId);
     }
-    // A pending built-in SSH auth prompt must not outlive the lock —
-    // established shells keep running (the terminal wire is not auth).
+    // Pending or recovering built-in SSH connections must not outlive the lock;
+    // already-established shells otherwise keep running.
     for (const [id2, entry2] of [...sessions.entries()]) {
       entry2.serialPrompt?.reset();
-      if (entry2.builtinSsh && entry2.sshStarting) destroySession(id2);
+      if (entry2.builtinSsh && entry2.sshStarting) {
+        if (entry2.sshRecovering) entry2.pty.kill();
+        destroySession(id2);
+      }
     }
     if (sshPrompt) { try { sshPrompt.finish(null); } catch { /* gone */ } }
     // The agent bridge never outlives a lock: synchronous cut-off now,

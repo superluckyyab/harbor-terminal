@@ -76,10 +76,16 @@ No filenames, paths, terminal output, or transfer history are returned.
 An `upload` value of `null` does not tell you how a transfer ended.
 Inspection itself never writes to the terminal or starts a transfer.
 
-Choosing **Stop**, closing or reconnecting the session, locking Harbor, or
-turning Local CLI off revokes the grant and aborts in-flight result commands.
-It does not carry over to duplicates or restored sessions. Start the exact
-new terminal again to restore access.
+Unexpected network loss on built-in SSH is recovered in place: the tab and
+session ID remain, but the remote shell is new. Harbor retains the visible
+Start/Stop state, blocks writes while disconnected, and cancels pending
+proposals and result commands; it never replays commands or grants takeover
+again. Wait for `inspect` to report `connected` before acting.
+
+Choosing **Stop**, closing or manually reconnecting the session, locking
+Harbor, or turning Local CLI off revokes the grant and aborts in-flight result
+commands. It does not carry over to duplicates or restored sessions. Start
+the exact new terminal again to restore access.
 
 ## Execute commands without per-command review
 
@@ -121,7 +127,8 @@ node "<skill dir>/harbor-agent.cjs" status PROPOSAL_ID
 ```
 
 `list` also includes `canPropose` for each live session. Use the exact ID;
-reconnecting or reopening creates a new one. `propose` only queues a
+automatic recovery keeps the ID, while manually reopening an exited tab
+creates a new one. `propose` only queues a
 printable one-line command (up to 4 KiB in UTF-8); it never executes it.
 The standalone CLI rejects blank, multiline, control-containing, malformed
 Unicode, and over-limit proposals before bridge discovery. If PowerShell

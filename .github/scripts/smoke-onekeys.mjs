@@ -128,12 +128,7 @@ export async function smokeOnekeys({ cdp, evaluate, waitFor, capture, fixture, p
   const pane = '#terminal-area .pane.active';
   const sessionId = await evaluate(`document.querySelector('${pane}').dataset.sessionId`);
   fixture.disconnectLatest();
-  await waitFor('disconnected SSH tab retained', () => evaluate(
-    `document.querySelector('${pane} .reconnect-banner')?.hidden === false`));
-  await evaluate(`document.querySelector('${pane} .xterm textarea').focus()`);
-  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
-  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
-  await waitFor('Enter reconnects in place with original scrollback', () => evaluate(`(() => {
+  await waitFor('SSH automatically reconnects in place with original scrollback', () => evaluate(`(() => {
     const tab = document.querySelector('${pane}');
     return tab.dataset.sessionId === ${JSON.stringify(sessionId)}
       && tab.querySelector('.reconnect-banner').hidden
