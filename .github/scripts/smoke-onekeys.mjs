@@ -128,20 +128,15 @@ export async function smokeOnekeys({ cdp, evaluate, waitFor, capture, fixture, p
   const pane = '#terminal-area .pane.active';
   const sessionId = await evaluate(`document.querySelector('${pane}').dataset.sessionId`);
   fixture.disconnectLatest();
-  await waitFor('disconnected SSH tab retained', () => evaluate(
-    `document.querySelector('${pane} .reconnect-banner')?.hidden === false`));
-  await evaluate(`document.querySelector('${pane} .xterm textarea').focus()`);
-  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
-  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
-  await waitFor('Enter reconnects in place with original scrollback', () => evaluate(`(() => {
+  await waitFor('SSH authenticates again', () => fixture.authentications === expectedAuthentications + 1);
+  await waitFor('SSH automatically reconnects in place', () => evaluate(`(() => {
     const tab = document.querySelector('${pane}');
     return tab.dataset.sessionId === ${JSON.stringify(sessionId)}
       && tab.querySelector('.reconnect-banner').hidden
-      && tab.querySelector('.xterm-rows').textContent.split('__fixture_ssh_ready__').length === 3;
+      && tab.querySelector('.xterm-rows').textContent.includes('__fixture_ssh_ready__');
   })()`));
-  assert.equal(fixture.authentications, expectedAuthentications + 1);
-
   const terminal = `document.querySelector('${pane}')`;
+  assert.equal(fixture.authentications, expectedAuthentications + 1);
   const enter = async () => {
     await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
     await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
@@ -167,4 +162,18 @@ export async function smokeOnekeys({ cdp, evaluate, waitFor, capture, fixture, p
   await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...stamp });
   await waitFor('timestamp hover shows local date', () => evaluate(
     `${terminal}.querySelector('.timestamp-hint:not([hidden])')?.textContent.startsWith('2023-11-')`));
+
+  // Recovery appends below the normal screen, so the first greeting can
+  // be outside the rendered rows. Search the entire retained buffer.
+  await evaluate(`${terminal}.querySelector('textarea').focus()`);
+  await cdp('Input.dispatchKeyEvent', {
+    type: 'keyDown', key: 'f', code: 'KeyF', windowsVirtualKeyCode: 70,
+    modifiers: process.platform === 'darwin' ? 4 : 2,
+  });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'f', code: 'KeyF' });
+  await waitFor('find input focused', () => evaluate("document.activeElement.id === 'search-input'"));
+  await cdp('Input.insertText', { text: '__fixture_ssh_ready__' });
+  await waitFor('both SSH greetings retained in scrollback', () => evaluate(
+    `${byId('search-count')}.textContent.endsWith('/ 2')`));
+  await trustedClick('#search-close');
 }

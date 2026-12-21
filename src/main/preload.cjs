@@ -87,6 +87,7 @@ contextBridge.exposeInMainWorld('harbor', {
   close: (id) => ipcRenderer.invoke(IPC.SESSION_CLOSE, id),
   onData: (id, cb) => subscribe(IPC.SESSION_DATA, id, cb),
   onExit: (id, cb) => subscribe(IPC.SESSION_EXIT, id, cb),
+  onRecovery: (id, cb) => subscribe(IPC.SESSION_RECOVERY, id, cb),
   sessionLog: (id, action) => ipcRenderer.invoke(IPC.SESSION_LOG, id, action),
   autoLog: (action) => ipcRenderer.invoke(IPC.SESSION_AUTO_LOG, action),
   scpTransfer: (id, action, remotePath) => ipcRenderer.invoke(IPC.SFTP_TRANSFER, id, action, remotePath),
@@ -149,6 +150,12 @@ contextBridge.exposeInMainWorld('harbor', {
   onSshPrompt: (id, cb) => subscribe(IPC.SSH_PROMPT, id, cb),
   onSshPromptClosed: (id, cb) => subscribe(IPC.SSH_PROMPT_CLOSED, id, cb),
   replySsh: (id, token, answers) => ipcRenderer.invoke(IPC.SSH_REPLY, id, token, answers),
+  onOneKeyPasswordStatus: (cb) => {
+    if (typeof cb !== 'function') throw new Error('callback required');
+    const receive = (_event, id, result) => cb(id, result);
+    ipcRenderer.on(IPC.ONEKEY_PASSWORD_STATUS, receive);
+    return () => ipcRenderer.removeListener(IPC.ONEKEY_PASSWORD_STATUS, receive);
+  },
   // SFTP transfer dock events and cancel (token-scoped, one job per window).
   onSftpTransfer: (cb) => {
     if (typeof cb !== 'function') throw new Error('callback required');

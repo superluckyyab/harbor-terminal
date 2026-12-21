@@ -840,6 +840,9 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 .icon-btn:focus-visible { outline: 1px solid var(--ns-focus); outline-offset: -1px; }
 .device-row { display: flex; gap: 5px; align-items: center; min-width: 0; }
 .device-row select { flex: 1; min-width: 0; }
+.auth-secret-row input { flex: 1; min-width: 0; }
+.auth-eye { flex: 0 0 auto; min-width: 30px; padding: 3px 6px; }
+.auth-eye svg { display: block; }
 #serial-opts .field { grid-template-columns: 96px minmax(0, 1fr); }
 #serial-framing { margin: 2px 0 0; padding: 4px 8px;
   border: 1px dashed var(--ns-border); color: var(--muted); }

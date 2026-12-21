@@ -2225,6 +2225,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   if (record.kind !== 'tunnel') {
     try {
       record.typedOutline = createTypedCommandRecorder({
+        term,
         captureMarker: () => {
           if (record.disposed || record.exited || term.buffer.active.type !== 'normal'
               || typeof term.registerMarker !== 'function') return null;
@@ -2374,6 +2375,30 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
         }
       }
     }),
+    window.harbor.onRecovery(id, (recovering) => {
+      if (record.disposed || record.exited) return;
+      record.sshRecovering = recovering === true;
+      record.sessionReady = !record.sshRecovering;
+      if (record.sshRecovering) {
+        // Cancel a partial escape sequence, leave the alternate screen and
+        // reset shell modes without clearing the normal scrollback.
+        term.write('\x18\x1b[?47l\x1b[!p\x1b[?25h\x1b[?2004l\x1b[999B\r\n');
+        hints.reset();
+        record.typedOutline?.altScreen();
+        cancelSenderJobFor(id);
+        cancelSendTrigger(record, { silent: true });
+        record.accountArm?.stop();
+        record.accountArm = null;
+        if (autoZState?.sessionId === id) clearAutoZBar();
+        setStatus(`${record.title}: reconnecting…`);
+      } else {
+        setStatus(`${record.title}: connection restored.`);
+      }
+      syncAgentSessions();
+      refreshDropTargets();
+      updateCtxRow();
+      updateBottomTakeover();
+    }),
     window.harbor.onExit(id, (exitCode, signal) => {
       if (record.disposed) return;
       if (record.accountArm) record.accountArm.stop();
@@ -2519,7 +2544,8 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     }
   });
   term.onResize(({ cols, rows }) => {
-    if (!record.disposed && record.sessionReady) {
+    if (!record.disposed && !record.exited
+        && (record.sessionReady || record.sshRecovering)) {
       window.harbor.resize(id, cols, rows).catch(() => {});
       updateStatusInfo();
     }
@@ -2661,7 +2687,8 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       return;
     }
     if (!record.exited) {
-      record.sessionReady = true;
+      record.sshRecovering = result.recovering === true;
+      record.sessionReady = !record.sshRecovering;
       record.modemCapable = result.canModem === true;
       record.agentControl = result.agentControl || null;
       refreshDropTargets();
@@ -2669,8 +2696,9 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       record.spawnLabel = result.label || null;
       record.title = record.displayTitle || result.label || title;
       nameSpan.textContent = record.title;
-      setStatus(
-        request.sshClient === 'builtin'
+      setStatus(record.sshRecovering
+        ? `${result.label || title}: reconnecting…`
+        : request.sshClient === 'builtin'
           ? `${result.label || title} connected.`
           : result.kind === 'ssh' || result.kind === 'sftp'
             ? `${result.label || title} started (awaiting login).`
@@ -5498,6 +5526,10 @@ initOneKeysUI({
     if (modalOverlay.open && !manualOneKey && loadedProfileName) applyBoundOneKey(loadedProfileName);
     else refreshOneKeySelect();
   },
+});
+window.harbor.onOneKeyPasswordStatus((_id, result) => {
+  void refreshOneKeys();
+  if (result?.saved === false) setStatus('Password was not saved to OneKey.', true);
 });
 wireManagerControls();
 $('btn-onekey-manager').addEventListener('click', (e) => openManager(e.currentTarget));

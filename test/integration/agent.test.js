@@ -39,7 +39,7 @@ const liveEntry = (over = {}) => ({
 
 // Wired control with fakes; exposes the writes for assertions.
 function harness({ entries = {}, writes = [], locked = false, expiryMs,
-    canInspect = () => false, getUpload = () => null } = {}) {
+    canInspect = () => false, getUpload = () => null, runResult = null } = {}) {
   const map = new Map(Object.entries(entries));
   const ctl = createAgentControl({
     getEntry: (id) => map.get(id),
@@ -47,6 +47,7 @@ function harness({ entries = {}, writes = [], locked = false, expiryMs,
     entries: () => [...map.entries()],
     locked: () => locked,
     writeLine: (entry, text) => { writes.push([entry, text]); return true; },
+    runResult,
     expiryMs,
     now: () => 1700000000000,
   });
@@ -909,6 +910,42 @@ test('inspect: epoch lifecycle — connecting, connected, revoke dead', () => {
   const r2 = ctl.handle({ op: 'inspect', sessionId: sid(1) });
   assert.equal(r2.connection, 'connected');
   epoch = 2; // bridge re-enable bumps epoch — old grant dead
+  assert.deepEqual(ctl.handle({ op: 'inspect', sessionId: sid(1) }), INSPECT_DENIED);
+  ctl.destroy();
+});
+
+test('reconnect gates SSH execution and Stop remains final during outage', async () => {
+  const entry = sshEntry({ agentInspectEpoch: 7 });
+  let runs = 0;
+  const { ctl } = harness({
+    entries: { [sid(1)]: entry },
+    canInspect: (e) => e.agentInspectEpoch === 7,
+    getUpload: () => null,
+    runResult: async () => { runs += 1; return { stdout: 'ok', stderr: '', exitCode: 0 }; },
+  });
+  ready(ctl, [sid(1)]);
+  assert.equal(ctl.list()[0].canRun, true);
+  assert.equal(ctl.proposeResult(sid(1), 'uname -a').ok, true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(runs, 1);
+  entry.sshStarting = true;
+  assert.equal(ctl.handle({ op: 'inspect', sessionId: sid(1) }).connection, 'connecting');
+  assert.equal(ctl.list()[0].canRun, false);
+  assert.equal(ctl.exec(sid(1), 'id').ok, false);
+  assert.equal(ctl.proposeResult(sid(1), 'uname -a').ok, false);
+  ctl.dropSession(sid(1));
+  assert.equal(entry.agentInspectEpoch, 7);
+  assert.equal(ctl.pendingList().length, 0);
+  assert.equal(ctl.handle({ op: 'inspect', sessionId: sid(1) }).connection, 'connecting');
+  entry.sshStarting = false;
+  assert.equal(ctl.handle({ op: 'inspect', sessionId: sid(1) }).connection, 'connected');
+  assert.equal(ctl.list()[0].canRun, true);
+  assert.equal(ctl.exec(sid(1), 'id').status, 'sent');
+  entry.sshStarting = true;
+  delete entry.agentInspectEpoch; // Stop pressed during the outage.
+  ctl.dropSession(sid(1));
+  entry.sshStarting = false;
+  assert.equal(ctl.list()[0].canRun, false);
   assert.deepEqual(ctl.handle({ op: 'inspect', sessionId: sid(1) }), INSPECT_DENIED);
   ctl.destroy();
 });

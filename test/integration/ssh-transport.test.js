@@ -14,6 +14,7 @@ const path = require('node:path');
 const { PassThrough } = require('node:stream');
 const { Server } = require('ssh2');
 const { createSshTransport, asChildChannel } = require('../../src/core/transport/ssh/transport.cjs');
+const { createRecoveringSshTransport } = require('../../src/core/transport/ssh/recovering-transport.cjs');
 const { resolveSsh } = require('../../src/core/storage/options.cjs');
 
 const HOST_KEY = crypto.generateKeyPairSync('rsa', {
@@ -27,13 +28,14 @@ const HOST_KEY = crypto.generateKeyPairSync('rsa', {
 function startServer(t, { password = 'testpass', onShell } = {}) {
   const seen = { methods: [], windowChange: null, pty: null, echoed: [], execs: [] };
   const conns = new Set();
+  let acceptedPassword = password;
   const server = new Server({ hostKeys: [HOST_KEY] }, (client) => {
     conns.add(client);
     client.on('close', () => conns.delete(client));
     client.on('error', () => {}); // expected on refused/aborted handshakes
     client.on('authentication', (ctx) => {
       seen.methods.push(ctx.method);
-      if (ctx.method === 'password' && ctx.password === password) return ctx.accept();
+      if (ctx.method === 'password' && ctx.password === acceptedPassword) return ctx.accept();
       if (ctx.method === 'none') return ctx.reject(['password']);
       ctx.reject(['password'], true);
     });
@@ -68,7 +70,10 @@ function startServer(t, { password = 'testpass', onShell } = {}) {
         for (const c of conns) { try { c.end(); } catch { /* gone */ } }
         server.close(r);
       }));
-      resolve({ port: server.address().port, seen });
+      resolve({
+        port: server.address().port, seen,
+        setPassword: (value) => { acceptedPassword = value; },
+      });
     });
   });
 }
@@ -223,6 +228,167 @@ test('sshClient validation: invalid rejected, openssh keeps argv shape', () => {
   assert.deepEqual(b.remote.jump, { host: 'j', user: 'ju', port: 2222 });
   assert.throws(() => resolveSsh({ host: 'h', sshClient: 'builtin', jumpPort: '22' }, 'win32'),
     /Jump user\/port require a jump host/);
+});
+
+test('built-in SSH recovers a lost socket in place without replaying offline writes', async (t) => {
+  let dropped = false;
+  const { port, seen } = await startServer(t, {
+    onShell: (_shell, client) => {
+      if (dropped) return;
+      dropped = true;
+      setTimeout(() => client._sock.destroy(), 20);
+    },
+  });
+  const { deps } = depsFor(t);
+  const tr = createRecoveringSshTransport({ host: '127.0.0.1', user: 'u', port }, deps,
+    { backoffMs: [20], reconnectCapMs: 20 });
+  const output = [];
+  const recovery = [];
+  tr.onData((data) => output.push(Buffer.from(data)));
+  tr.onRecovery((recovering) => recovery.push(recovering));
+  await tr.start();
+  t.after(() => tr.kill());
+  for (let i = 0; i < 100 && !recovery.includes(true); i += 1) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.deepEqual(recovery, [true]);
+  assert.equal(tr.write('must-not-replay\r'), false);
+  for (let i = 0; i < 100 && recovery.length < 2; i += 1) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.deepEqual(recovery, [true, false]);
+  assert.equal(tr.write('echo-after-recovery\r'), true);
+  for (let i = 0; i < 100 && !Buffer.concat(output).includes('echo-after-recovery'); i += 1) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.match(Buffer.concat(output).toString(), /echo-after-recovery/);
+  assert.equal(seen.echoed.some((b) => b.includes('must-not-replay')), false);
+});
+
+test('built-in SSH explicit shell exit is final and is not automatically reconnected', async (t) => {
+  const { port, seen } = await startServer(t, {
+    onShell: (shell) => setImmediate(() => { shell.exit(0); shell.close(); }),
+  });
+  const { deps } = depsFor(t);
+  const tr = createRecoveringSshTransport({ host: '127.0.0.1', user: 'u', port }, deps,
+    { backoffMs: [10], reconnectCapMs: 10 });
+  const recovery = [];
+  const exited = new Promise((resolve) => tr.onExit(resolve));
+  tr.onRecovery((recovering) => recovery.push(recovering));
+  await tr.start();
+  t.after(() => tr.kill());
+  const result = await Promise.race([
+    exited,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('shell exit not reported')), 1000)),
+  ]);
+  assert.equal(result.exitCode, 0);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(recovery, []);
+  assert.equal(seen.methods.filter((method) => method === 'password').length, 1);
+});
+
+test('built-in SSH explicit kill is final and initial failure does not retry', async (t) => {
+  const { port, seen } = await startServer(t);
+  const { deps, calls } = depsFor(t);
+  const tr = createRecoveringSshTransport({ host: '127.0.0.1', user: 'u', port }, deps,
+    { backoffMs: [10], reconnectCapMs: 10 });
+  const recovery = [];
+  const exited = new Promise((resolve) => tr.onExit(resolve));
+  tr.onRecovery((value) => recovery.push(value));
+  await tr.start();
+  tr.kill();
+  assert.equal((await exited).exitCode, null);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(recovery, []);
+  assert.equal(seen.methods.filter((method) => method === 'password').length, 1);
+
+  let failedVerifications = 0;
+  const failed = createRecoveringSshTransport({ host: '127.0.0.1', user: 'u', port }, {
+    ...deps,
+    verifyHost: async () => { failedVerifications += 1; return false; },
+  }, { backoffMs: [10], reconnectCapMs: 10 });
+  await assert.rejects(failed.start(), /host key/i);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(failedVerifications, 1);
+  assert.equal(calls.ask.length, 1, 'only the successful initial session prompted');
+});
+
+test('built-in SSH does not retry a rejected reconnect password', async (t) => {
+  let dropped = false;
+  const { port, seen, setPassword } = await startServer(t, {
+    onShell: (_shell, client) => {
+      if (dropped) return;
+      dropped = true;
+      setPassword('changed-password');
+      setTimeout(() => client._sock.destroy(), 20);
+    },
+  });
+  const { deps, calls } = depsFor(t);
+  const tr = createRecoveringSshTransport({ host: '127.0.0.1', user: 'u', port }, deps,
+    { backoffMs: [10], reconnectCapMs: 10 });
+  const recovery = [];
+  const exited = new Promise((resolve) => tr.onExit(resolve));
+  tr.onRecovery((recovering) => recovery.push(recovering));
+  await tr.start();
+  t.after(() => tr.kill());
+  const result = await Promise.race([
+    exited,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('auth refusal not reported')), 1500)),
+  ]);
+  assert.equal(result.exitCode, null);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.deepEqual(recovery, [true]);
+  assert.equal(calls.ask.length, 4);
+  assert.equal(seen.methods.filter((method) => method === 'password').length, 4);
+});
+
+test('built-in SSH host-key pin change is final during recovery', async (t) => {
+  let starts = 0;
+  let loseFirstConnection;
+  const peer = { host: '127.0.0.1', port: 22, user: 'u' };
+  const tr = createRecoveringSshTransport(peer, {
+    verifyHost: async () => true,
+  }, {
+    backoffMs: [10], reconnectCapMs: 10,
+    createTransport: (_remote, deps) => {
+      const generation = ++starts;
+      let onExit;
+      return {
+        resize() {},
+        onData() {},
+        onSshError() {},
+        onExit(fn) { onExit = fn; },
+        async start() {
+          await deps.verifyHost(peer, Buffer.from(generation === 1 ? 'first-key' : 'changed-key'),
+            new AbortController().signal);
+          if (generation === 1) {
+            loseFirstConnection = () => onExit({ exitCode: null, signal: null });
+          }
+        },
+        kill() {},
+        write() { return true; },
+        writeRaw() { return true; },
+        openSftp() { return Promise.resolve({ destroy() {} }); },
+        openExec() { return Promise.resolve({ destroy() {} }); },
+        pause() {},
+        resume() {},
+      };
+    },
+  });
+  const exited = new Promise((resolve) => tr.onExit(resolve));
+  const recovery = [];
+  tr.onRecovery((value) => recovery.push(value));
+  await tr.start();
+  assert.equal(starts, 1);
+  loseFirstConnection();
+  const result = await Promise.race([
+    exited,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('host-key change not reported')), 1000)),
+  ]);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(result.exitCode, null);
+  assert.equal(starts, 2);
+  assert.deepEqual(recovery, [true]);
 });
 
 test('asChildChannel shape: stdin/stdout aliased, empty stderr fallback, kill destroys', () => {

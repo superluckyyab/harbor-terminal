@@ -666,7 +666,10 @@
   <form id="ssh-auth-form" class="search-online-body" autocomplete="off">
     <div class="note" id="ssh-auth-endpoint"></div>
     <div class="note" id="ssh-auth-instruction"></div>
+    <label class="field" id="ssh-auth-onekey-wrap" hidden><span>OneKey:</span><select id="ssh-auth-onekey"><option value="">Manual password</option></select></label>
+    <div class="note" id="ssh-auth-onekey-note" hidden>This password will be reused for automatic reconnects on this tab.</div>
     <div id="ssh-auth-fields"></div>
+    <label class="check" id="ssh-auth-remember-wrap" hidden><input type="checkbox" id="ssh-auth-remember"> Remember password</label>
     <div class="pt-actions">
       <button type="submit" id="ssh-auth-go" class="pt-btn accent">Connect</button>
       <button type="button" id="ssh-auth-cancel" class="pt-btn">Cancel</button>

@@ -215,7 +215,8 @@ function createAgentControl({
       canInspect: granted,
       canExec: granted && canPropose,
       takeover: granted,
-      canRun: granted && kind !== null && typeof runResult === 'function'
+      canRun: granted && entry.sshStarting !== true
+        && kind !== null && typeof runResult === 'function'
         && (kind !== 'serial' || canPropose),
     };
   };

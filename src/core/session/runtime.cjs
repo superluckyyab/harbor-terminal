@@ -10,7 +10,7 @@ const { SerialPort } = require('serialport');
 const { makeDecoder } = require('../terminal/codec.cjs');
 const { defaultEnv, defaultCwd } = require('../storage/options.cjs');
 const { createSocketTransport, createSerialTransport } = require('../transport/registry.cjs');
-const { createSshTransport } = require('../transport/ssh/transport.cjs');
+const { createRecoveringSshTransport } = require('../transport/ssh/recovering-transport.cjs');
 
 const MODEM_PTY_KINDS = new Set(['local', 'ssh', 'tmux']);
 
@@ -19,7 +19,7 @@ function localUserName() {
 }
 
 async function createRuntime({
-  descriptor, request, verifyHost, ask, oneKeyAnswers, revalidateSerial,
+  descriptor, request, verifyHost, ask, oneKeyAnswers, oneKeyRejected, onAuthSuccess, revalidateSerial,
 }) {
   // Legacy (non-UTF-8) encodings are only honored for PTY kinds on
   // platforms with raw PTY bytes (validated in resolveSession); ConPTY is
@@ -40,7 +40,7 @@ async function createRuntime({
     // Built-in ssh2 transport: one authenticated connection carrying the
     // shell channel plus any later SFTP/exec channels. Auth prompts and
     // host-key confirmation route through the injected callbacks only.
-    transport = createSshTransport(descriptor.remote, {
+    transport = createRecoveringSshTransport(descriptor.remote, {
       term: descriptor.terminalType,
       home: defaultCwd(),
       localUser: localUserName(),
@@ -48,7 +48,9 @@ async function createRuntime({
         || (process.platform === 'win32' ? '\\\\.\\pipe\\openssh-ssh-agent' : undefined),
       verifyHost,
       ask,
-      oneKeyAnswers: typeof request.oneKeyId === 'string' ? oneKeyAnswers : undefined,
+      oneKeyAnswers,
+      oneKeyRejected,
+      onAuthSuccess,
     });
   } else if (descriptor.executable) {
     // local / ssh / sftp / tmux / tunnel: PTY-backed interactive process;
