@@ -12,6 +12,8 @@
 //   node harbor-agent.cjs [--connection FILE] result PROPOSAL_ID --receipt TOKEN
 //   node harbor-agent.cjs [--connection FILE] status PROPOSAL_ID
 //   node harbor-agent.cjs [--connection FILE] inspect SESSION_ID
+//   node harbor-agent.cjs [--connection FILE] quick-list SESSION_ID [--group GROUP_ID | --command COMMAND_ID]
+//   node harbor-agent.cjs [--connection FILE] quick-edit SESSION_ID --stdin
 // Without --connection, the app-private discovery registry under
 // ~/.harbor-terminal/agent-v1 is scanned for exactly one responding
 // bridge; anything else needs the explicit descriptor.
@@ -45,6 +47,8 @@ const USAGE = `Usage:
   node harbor-agent.cjs [--connection FILE] result PROPOSAL_ID --receipt TOKEN
   node harbor-agent.cjs [--connection FILE] status PROPOSAL_ID
   node harbor-agent.cjs [--connection FILE] inspect SESSION_ID
+  node harbor-agent.cjs [--connection FILE] quick-list SESSION_ID [--group GROUP_ID | --command COMMAND_ID]
+  node harbor-agent.cjs [--connection FILE] quick-edit SESSION_ID --stdin
 Prints JSON to stdout. exec immediately sends a command to a built-in SSH, Windows
 PowerShell, or Serial terminal authorized for Local CLI control. propose queues a
 command for review in Harbor. run starts a command on a takeover-enabled pane (the
@@ -54,6 +58,11 @@ writes the exact line to the authorized port and returns bounded captured
 response text — a UART stream has no exit code. result retrieves
 a bounded result with the receipt returned only by the initial response.
 inspect reads connection/upload status for authorized sessions.
+quick-list and quick-edit require the explicit Quick Commands access grant
+and a connected takeover on the exact SESSION_ID. quick-list returns bounded
+group/command summaries; use --group or --command to select details.
+quick-edit reads one JSON operation from stdin and changes only Quick
+Commands; it never sends or executes terminal commands.
 Without --connection, exactly one running bridge is auto-discovered
 from ~/.harbor-terminal/agent-v1. Use a genuine Node.js executable, not the
 Harbor GUI's embedded runtime. Download Skill in Harbor to refresh this CLI.
@@ -409,6 +418,20 @@ function parseArgs(argv) {
   if (op === 'inspect' && args.length === 2) {
     return { connectionFile, req: { op: 'inspect', sessionId: args[1] } };
   }
+  if (op === 'quick-list') {
+    if (args.length === 2) return { connectionFile, req: { op, sessionId: args[1] } };
+    if (args.length === 4 && ['--group', '--command'].includes(args[2])
+        && /^[0-9a-zA-Z_-]{1,64}$/.test(args[3])) {
+      return {
+        connectionFile,
+        req: { op, sessionId: args[1], [args[2] === '--group' ? 'groupId' : 'commandId']: args[3] },
+      };
+    }
+    throw new Error(USAGE);
+  }
+  if (op === 'quick-edit' && args.length === 3 && args[2] === '--stdin') {
+    return { connectionFile, stdin: true, quickEdit: true, req: { op, sessionId: args[1] } };
+  }
   if (op === 'status' && args.length === 2) {
     return { connectionFile, req: { op: 'status', id: args[1] } };
   }
@@ -424,7 +447,19 @@ async function main() {
   try { parsed = parseArgs(process.argv.slice(2)); }
   catch (err) { fail(err.message, 2); return; }
   if (parsed.help) { process.stdout.write(`${USAGE}\n`); return; }
-  if (parsed.stdin) parsed.req.command = await readStdin();
+  if (parsed.stdin) {
+    const stdin = await readStdin();
+    if (parsed.quickEdit) {
+      try {
+        parsed.req.operation = JSON.parse(stdin);
+        if (!parsed.req.operation || typeof parsed.req.operation !== 'object'
+            || Array.isArray(parsed.req.operation)) throw new Error('operation must be one JSON object');
+      } catch (err) {
+        fail(`invalid Quick Commands operation: ${String(err && err.message ? err.message : err).slice(0, 160)}`, 2);
+        return;
+      }
+    } else parsed.req.command = stdin;
+  }
   if (parsed.req.op === 'propose-result' && !proposalIsValid(parsed.req.command)) {
     fail('command must be one printable, nonblank line (<=4 KiB UTF-8)', 2);
     return;

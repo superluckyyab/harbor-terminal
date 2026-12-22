@@ -63,4 +63,8 @@ module.exports = Object.freeze({
   AGENT_CHANGED: 'agent:changed',
   AGENT_SENT: 'agent:sent',
   AGENT_RESULT: 'agent:result',
+  AGENT_QUICKBAR_ACCESS: 'agent:quickbar-access',
+  AGENT_QUICKBAR_REQUEST: 'agent:quickbar-request',
+  AGENT_QUICKBAR_REPLY: 'agent:quickbar-reply',
+  AGENT_QUICKBAR_WRITE: 'agent:quickbar-write',
 });

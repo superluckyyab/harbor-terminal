@@ -7,6 +7,7 @@
 const { app, dialog, ipcMain } = require('electron');
 const path = require('node:path');
 const fsp = require('node:fs/promises');
+const crypto = require('node:crypto');
 const IPC = require('../../shared/ipc-channels.cjs');
 const { startAgentBridge, defaultAgentDiscoveryDir } = require('../../core/agent/bridge.cjs');
 const { createAgentControl } = require('../../core/agent/control.cjs');
@@ -16,6 +17,7 @@ const { runSerialResult } = require('../../core/agent/serial-run.cjs');
 
 function registerAgentIpc({
   isOwnFrame, sessions, getMainWindow, getScreenLock, sftpTransfers, entryTextWrite,
+  getQuickBarStore,
 }) {
   const getWin = getMainWindow;
 
@@ -29,6 +31,75 @@ function registerAgentIpc({
 // bridge and clear pending proposals with no auto-restore.
 
 let _agentCtl = null;
+let quickBarAccessEnabled = false;
+let quickBarRequestModel = null;
+const quickBarRequests = new Map();
+const QUICKBAR_REQUEST_MAX = 4;
+const QUICKBAR_REQUEST_TIMEOUT = 2200;
+const QUICKBAR_REPLY_MAX = 28 * 1024;
+
+function quickBarRequestIsLive(ctx, event = null) {
+  if (!ctx || quickBarRequests.get(ctx.id) !== ctx || !quickBarAccessEnabled
+      || !agentBridge || agentBridgeTicket !== ctx.ticket
+      || !getWin() || getWin().isDestroyed()
+      || (getScreenLock() && getScreenLock().state().locked)
+      || (event && !isOwnFrame(event))) return false;
+  const status = agentCtl().inspect(ctx.sessionId);
+  return status.ok && status.connection === 'connected';
+}
+
+function settleQuickBarRequest(ctx, result) {
+  if (!ctx || quickBarRequests.get(ctx.id) !== ctx) return;
+  quickBarRequests.delete(ctx.id);
+  clearTimeout(ctx.timer);
+  ctx.resolve(result);
+}
+
+async function dispatchQuickBarRequest(req, ticket) {
+  quickBarRequestModel ||= import('../../renderer/quickbar-agent.mjs');
+  let clean;
+  try {
+    const { validateQuickBarAgentRequest } = await quickBarRequestModel;
+    clean = validateQuickBarAgentRequest(req);
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error).slice(0, 160) };
+  }
+  if (!quickBarAccessEnabled || !agentBridge || agentBridgeTicket !== ticket
+      || !getWin() || getWin().isDestroyed()) {
+    return { ok: false, error: 'Quick Commands access was revoked' };
+  }
+  if (quickBarRequests.size >= QUICKBAR_REQUEST_MAX) {
+    return { ok: false, error: 'Quick Commands request limit reached' };
+  }
+  const status = agentCtl().inspect(clean.sessionId);
+  if (!status.ok || status.connection !== 'connected') {
+    return { ok: false, error: 'session needs connected takeover for Quick Commands access' };
+  }
+  return new Promise((resolve) => {
+    const ctx = {
+      id: crypto.randomBytes(16).toString('base64url'),
+      ticket,
+      sessionId: clean.sessionId,
+      op: clean.op,
+      resolve,
+      timer: null,
+    };
+    ctx.timer = setTimeout(() => {
+      settleQuickBarRequest(ctx, { ok: false, error: 'Quick Commands request timed out' });
+    }, QUICKBAR_REQUEST_TIMEOUT);
+    quickBarRequests.set(ctx.id, ctx);
+    try {
+      if (!quickBarRequestIsLive(ctx)) {
+        settleQuickBarRequest(ctx, { ok: false, error: 'Quick Commands access was revoked' });
+        return;
+      }
+      getWin().webContents.send(IPC.AGENT_QUICKBAR_REQUEST, ctx.id, clean);
+    } catch {
+      settleQuickBarRequest(ctx, { ok: false, error: 'Quick Commands renderer is unavailable' });
+    }
+  });
+}
+
 function agentCtl() {
   if (!_agentCtl) {
     const ownedWcId = () => (getWin() && !getWin().isDestroyed() ? getWin().webContents.id : null);
@@ -68,6 +139,8 @@ function agentCtl() {
         const channel = await entry.pty.openExec(command, signal);
         return captureExecResult(channel, signal);
       },
+      quickBarAccess: () => quickBarAccessEnabled && agentBridge !== null,
+      quickBarRequest: (req) => dispatchQuickBarRequest(req, agentBridgeTicket),
       onResult: agentNotifyResult,
       writeLine: (entry, text, sessionId) => {
         const ok = entryTextWrite(entry, text);
@@ -174,6 +247,7 @@ function agentSnapshot() {
     cliPath: agentCliPath(),
     connectionFile: agentBridge ? agentBridge.connectionFile : null,
     error: agentBridgeError,
+    quickBarAccess: quickBarAccessEnabled,
     sessions: agentCtl().list(),
     proposals: agentCtl().pendingList(),
   };
@@ -232,6 +306,10 @@ async function agentEnable() {
 // before any teardown await. Returns the bridge to stop (or null).
 function agentDisableNow() {
   agentEpoch += 1;
+  quickBarAccessEnabled = false;
+  for (const ctx of [...quickBarRequests.values()]) {
+    settleQuickBarRequest(ctx, { ok: false, error: 'Quick Commands access was revoked' });
+  }
   agentCtl().clearPending();
   const bridge = agentBridge;
   agentBridge = null;
@@ -270,6 +348,55 @@ ipcMain.handle(IPC.AGENT_SET_ENABLED, async (event, enabled) => {
 ipcMain.handle(IPC.AGENT_STATE, (event) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   return agentSnapshot();
+});
+
+ipcMain.handle(IPC.AGENT_QUICKBAR_ACCESS, (event, enabled) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  if (typeof enabled !== 'boolean') return { ok: false, error: 'bad request' };
+  if (!getWin().isFocused() && !event.sender.isFocused()) {
+    return { ok: false, error: 'window not focused' };
+  }
+  if (enabled && agentBridge === null) {
+    return { ok: false, error: 'enable Local CLI in the Agent panel first' };
+  }
+  quickBarAccessEnabled = enabled;
+  if (!enabled) {
+    for (const ctx of [...quickBarRequests.values()]) {
+      settleQuickBarRequest(ctx, { ok: false, error: 'Quick Commands access was revoked' });
+    }
+  }
+  agentNotifyChanged();
+  return { ok: true, enabled: quickBarAccessEnabled };
+});
+
+ipcMain.handle(IPC.AGENT_QUICKBAR_WRITE, async (event, requestId, state) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  if (typeof requestId !== 'string') throw new Error('Invalid Quick Commands request');
+  const ctx = quickBarRequests.get(requestId);
+  if (!ctx || ctx.op !== 'quick-edit' || !quickBarRequestIsLive(ctx, event)) {
+    throw new Error('Quick Commands access was revoked');
+  }
+  const saved = await getQuickBarStore().write(state, () => quickBarRequestIsLive(ctx, event));
+  if (!quickBarRequestIsLive(ctx, event)) throw new Error('Quick Commands access was revoked');
+  return saved;
+});
+
+ipcMain.on(IPC.AGENT_QUICKBAR_REPLY, (event, requestId, result) => {
+  if (!isOwnFrame(event) || typeof requestId !== 'string') return;
+  const ctx = quickBarRequests.get(requestId);
+  if (!ctx) return;
+  if (!quickBarRequestIsLive(ctx, event)) {
+    settleQuickBarRequest(ctx, { ok: false, error: 'Quick Commands access was revoked' });
+    return;
+  }
+  let serialized;
+  try { serialized = JSON.stringify(result); } catch { serialized = ''; }
+  if (!serialized || Buffer.byteLength(serialized, 'utf8') > QUICKBAR_REPLY_MAX
+      || !result || typeof result !== 'object' || typeof result.ok !== 'boolean') {
+    settleQuickBarRequest(ctx, { ok: false, error: 'Invalid Quick Commands response' });
+    return;
+  }
+  settleQuickBarRequest(ctx, result);
 });
 
 // Bounded session-title/ready snapshot from the owned unlocked frame —

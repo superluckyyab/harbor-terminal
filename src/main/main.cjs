@@ -689,6 +689,7 @@ const agentIpc = registerAgentIpc({
   getScreenLock: () => screenLock,
   sftpTransfers,
   entryTextWrite,
+  getQuickBarStore: storageIpc.getQuickBarStore,
 });
 
 function abortSftpTransfer(wcId, sessionId = null) {

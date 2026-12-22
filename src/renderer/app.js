@@ -5678,6 +5678,7 @@ const screenLockUI = initScreenLockUI({
 window.harbor.onAgentChanged?.(() => {
   void window.harbor.agentState?.().then((state) => {
     if (!state) return;
+    quickBar?.syncAgentAccess(state.quickBarAccess === true);
     const rows = new Map((state.sessions || []).map((r) => [r.id, r]));
     for (const rec of [...centerTabs.values(), ...bottomTabs.values()]) {
       rec.takeoverActive = rows.get(rec.id)?.takeover === true;

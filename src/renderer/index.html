@@ -173,6 +173,9 @@
   <details id="qb-options" class="pt-menu">
     <summary class="pt-btn" aria-label="Quick Bar options" title="Quick Bar options">▤</summary>
     <div class="pt-menu-list qb-menu">
+      <div id="qb-groups" class="qb-groups" role="group" aria-label="Quick command groups"></div>
+      <label class="qb-agent-opt"><input type="checkbox" id="qb-agent-access"> Allow dsh to read and edit Quick Commands</label>
+      <div class="qb-menu-divider" aria-hidden="true"></div>
       <button type="button" class="pt-btn" id="qb-gear">Quick Commands…</button>
       <button type="button" class="pt-btn" id="qb-hide">Hide Quick Bar</button>
     </div>
@@ -488,6 +491,8 @@
     <div class="qbm-right">
       <label class="qbm-field"><span>Label:</span><span class="qbm-labelrow"><input id="qbm-label" type="text" maxlength="64" spellcheck="false" aria-label="Command label"><select id="qbm-icon" title="Icon glyph" aria-label="Icon glyph"></select></span></label>
       <label class="qbm-field"><span>Type:</span><select id="qbm-type" aria-label="Command type"><option value="send">Send Text</option><option value="literal">Send Literal Text</option><option value="send-enter">Send Text + Enter</option><option value="literal-enter">Send Literal Text + Enter</option></select></label>
+      <label class="qbm-opt"><input type="checkbox" id="qbm-template"> Use editable fields</label>
+      <div class="qbm-text-tools"><button type="button" id="qbm-field-insert" class="pt-btn">Insert field…</button><span>Use {{name=default}} or required {{name}}; repeated names share a value.</span></div>
       <label class="qbm-field qbm-text"><span>Text:</span><textarea id="qbm-text" rows="6" maxlength="4096" spellcheck="false" aria-label="Command text" title="Never store passwords or secrets here — they are kept in plain text. Commands are sent to the single focused target terminal — never broadcast, never recorded, never executed automatically."></textarea></label>
     </div>
   </div>
@@ -509,6 +514,15 @@
     <button type="button" id="qbm-cancel" class="btn">Cancel</button>
     <button type="button" id="qbm-ok" class="btn btn-primary">OK</button>
   </div>
+</dialog>
+<dialog id="qb-fields-dialog" class="modal qbf" aria-labelledby="qbf-title">
+  <header class="modal-head"><span id="qbf-title">Edit Command Fields</span><button type="button" id="qbf-close" class="pt-btn" aria-label="Cancel">×</button></header>
+  <p id="qbf-target" class="qbf-target quiet"></p>
+  <p id="qbf-warning" class="qbf-warning" hidden>This command contains a control character or Enter. Review the complete preview before sending.</p>
+  <div id="qbf-fields" class="qbf-fields"></div>
+  <label class="qbf-preview"><span>Resolved preview (JSON-escaped, complete payload)</span><textarea id="qbf-preview" readonly spellcheck="false"></textarea></label>
+  <div id="qbf-error" class="qbf-error" role="alert" hidden></div>
+  <div class="qbf-foot"><button type="button" id="qbf-cancel" class="btn">Cancel</button><button type="button" id="qbf-send" class="btn btn-primary">Send</button></div>
 </dialog>
 <dialog id="sync-dialog" class="modal syncdlg" aria-labelledby="sync-title">
   <header class="modal-head"><span id="sync-title">Sync Input</span><button type="button" id="sync-close" class="pt-btn" aria-label="Close">×</button></header>

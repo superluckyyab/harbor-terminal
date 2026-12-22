@@ -99,7 +99,11 @@ async function startAgentBridge({ onRequest, tmpDir = os.tmpdir(), discoveryDir 
     const chunks = [];
     let size = 0;
     let done = false;
-    const deadline = setTimeout(() => { try { sock.destroy(); } catch { /* noop */ } }, DEADLINE_MS);
+    let dispatched = false;
+    const deadline = setTimeout(() => {
+      done = true;
+      try { sock.destroy(); } catch { /* noop */ }
+    }, DEADLINE_MS);
     deadline.unref?.();
     const finish = (reply) => {
       if (done) return;
@@ -111,7 +115,7 @@ async function startAgentBridge({ onRequest, tmpDir = os.tmpdir(), discoveryDir 
       } catch { try { sock.destroy(); } catch { /* noop */ } }
     };
     sock.on('data', (chunk) => {
-      if (done) return;
+      if (done || dispatched) return;
       size += chunk.length;
       // Byte bound applies even when the newline rides an oversize chunk.
       if (size > MAX_REQUEST) { finish({ ok: false, error: 'request too large' }); return; }
@@ -137,13 +141,18 @@ async function startAgentBridge({ onRequest, tmpDir = os.tmpdir(), discoveryDir 
         finish({ ok: false, error: 'unauthorized' });
         return;
       }
+      dispatched = true;
       let reply;
       try {
         reply = onRequest(req);
       } catch (err) {
         reply = { ok: false, error: String(err && err.message ? err.message : err).slice(0, 160) };
       }
-      finish(reply && typeof reply === 'object' ? reply : { ok: false, error: 'internal error' });
+      Promise.resolve(reply).then((result) => {
+        finish(result && typeof result === 'object' ? result : { ok: false, error: 'internal error' });
+      }).catch((err) => {
+        finish({ ok: false, error: String(err && err.message ? err.message : err).slice(0, 160) });
+      });
     });
     sock.on('error', () => {});
     sock.on('close', () => { clients.delete(sock); clearTimeout(deadline); });

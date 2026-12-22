@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   QUICKBAR_STORAGE_KEY, QUICKBAR_VERSION, MAX_GROUPS, MAX_COMMANDS,
-  MAX_TEXT, MAX_STORE_CHARS,
+  MAX_TEXT, MAX_STORE_CHARS, MAX_TEMPLATE_FIELDS, MAX_TEMPLATE_VALUE,
   loadQuickBar, saveQuickBar, sanitizeQuickBar, validateQuickBar,
   makeGroup, makeCommand, commandCount, commandsForSystem, emptyQuickBar,
+  parseQuickBarTemplate, resolveQuickBarTemplate,
 } from '../../src/renderer/quickbar.mjs';
 import { createQuickBar, initializeQuickBarStore } from '../../src/renderer/quickbar-ui.mjs';
 
@@ -21,25 +22,48 @@ function memStorage(seed) {
 function fakeQuickBarDom() {
   const elements = new Map();
   function element(tagName) {
+    const listeners = new Map();
+    const classes = new Set();
+    const attributes = new Map();
     return {
       tagName, children: [], hidden: false, disabled: false, value: '', checked: false,
-      open: false, textContent: '', addEventListener() {},
+      open: false, textContent: '', selectionStart: 0, selectionEnd: 0, listeners, dataset: {},
+      addEventListener(type, callback) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(callback);
+      },
+      removeEventListener(type, callback) { listeners.get(type)?.delete(callback); },
+      emit(type, event = {}) {
+        for (const callback of listeners.get(type) || []) callback({ target: this, preventDefault() {}, stopPropagation() {}, ...event });
+      },
+      click() { this.emit('click'); },
+      focus() {},
+      setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; },
+      classList: {
+        add: (value) => classes.add(value),
+        remove: (value) => classes.delete(value),
+        contains: (value) => classes.has(value),
+      },
       appendChild(child) { this.children.push(child); return child; },
       set innerHTML(value) { if (value === '') this.children = []; },
       get childElementCount() { return this.children.length; },
       get options() { return this.children.filter((child) => child.tagName === 'option'); },
-      setAttribute() {}, removeAttribute() {},
-      showModal() { this.open = true; }, close() { this.open = false; }, contains() { return false; },
+      setAttribute(name, value) { attributes.set(name, value); },
+      getAttribute(name) { return attributes.get(name); },
+      removeAttribute(name) { attributes.delete(name); },
+      showModal() { this.open = true; },
+      close() { this.open = false; this.emit('close'); },
+      contains() { return false; },
     };
   }
   function tagFor(id) {
-    if (id === 'qbm-text') return 'textarea';
+    if (['qbm-text', 'qbf-preview'].includes(id)) return 'textarea';
     if (['qb-group', 'qbm-group', 'qbm-icon', 'qbm-type', 'qbm-scope'].includes(id)) return 'select';
-    if (['qbm-label', 'qbm-multi', 'qbm-gtitle', 'qbm-alpha'].includes(id)) return 'input';
+    if (['qbm-label', 'qbm-multi', 'qbm-gtitle', 'qbm-alpha', 'qbm-template', 'qb-agent-access'].includes(id)) return 'input';
     if (['qbm-list'].includes(id)) return 'ul';
-    if (['qbm-error', 'quickbar', 'qb-buttons', 'qb-target'].includes(id)) return 'div';
+    if (['qbm-error', 'quickbar', 'qb-buttons', 'qb-target', 'qb-groups', 'qbf-fields'].includes(id)) return 'div';
     if (id === 'qb-options') return 'details';
-    if (id === 'qb-manager') return 'dialog';
+    if (['qb-manager', 'qb-fields-dialog'].includes(id)) return 'dialog';
     return 'button';
   }
   const $ = (id) => {
@@ -51,6 +75,9 @@ function fakeQuickBarDom() {
           .filter(([key, child]) => key.startsWith('qbm-')
             && ['button', 'input', 'select', 'textarea'].includes(child.tagName))
           .map(([, child]) => child);
+      }
+      if (id === 'qb-fields-dialog') {
+        node.querySelectorAll = () => [];
       }
       elements.set(id, node);
     }
@@ -138,6 +165,329 @@ test('system scope filter', () => {
   const store = { version: 1, groups: [g] };
   assert.deepEqual(commandsForSystem(store, 'linux').map((x) => x.command.label), ['all', 'lx']);
   assert.deepEqual(commandsForSystem(store, 'generic').map((x) => x.command.label), ['all']);
+});
+
+test('editable template fields support defaults, required names, repetition, and literal values', () => {
+  const text = 'ip route add {{route=10.0.0.0/24}} dev {{dev=eth0}} via {{route}} {{peer}}';
+  assert.deepEqual(parseQuickBarTemplate(text).map(({ name, defaultValue, required }) =>
+    [name, defaultValue, required]), [
+    ['route', '10.0.0.0/24', false],
+    ['dev', 'eth0', false],
+    ['peer', '', true],
+  ]);
+  assert.equal(resolveQuickBarTemplate(text, { route: '10.2.0.0/24', dev: 'enp1s0', peer: 'gw' }),
+    'ip route add 10.2.0.0/24 dev enp1s0 via 10.2.0.0/24 gw');
+  assert.throws(() => resolveQuickBarTemplate(text, { peer: '   ' }), /required/);
+  assert.equal(resolveQuickBarTemplate('echo {{value}}', { value: '\\n' }, true), 'echo \\n');
+  assert.equal(resolveQuickBarTemplate('echo\\n{{value=\\n}}', { value: '\\n' }, true),
+    'echo\n\\n');
+});
+
+test('template opt-in preserves literal commands and enforces field and resolved-text limits', () => {
+  const literal = makeCommand({ label: 'literal', text: 'echo {{route=default}}' });
+  assert.equal(literal.template, false);
+  assert.equal(validateQuickBar({ version: 1, groups: [{ name: 'g', commands: [literal] }] })
+    .groups[0].commands[0].text, 'echo {{route=default}}');
+  assert.throws(() => parseQuickBarTemplate(Array.from({ length: MAX_TEMPLATE_FIELDS + 1 },
+    (_, i) => `{{f${i}}}`).join(' ')), /at most 32/i);
+  assert.throws(() => parseQuickBarTemplate(`{{value=${'x'.repeat(MAX_TEMPLATE_VALUE + 1)}}}`), /at most/);
+  assert.throws(() => parseQuickBarTemplate('{{value=first\nsecond}}'), /one line/);
+  assert.throws(() => parseQuickBarTemplate('{{value=first\rsecond}}'), /one line/);
+  assert.throws(() => resolveQuickBarTemplate(Array(5).fill('{{value}}').join(''),
+    { value: 'x'.repeat(MAX_TEMPLATE_VALUE) }), /at most 4096/);
+  assert.throws(() => parseQuickBarTemplate('{{bad name}}'), /invalid field name/i);
+  assert.throws(() => parseQuickBarTemplate('{{open'), /unclosed/i);
+});
+
+test('Quick Bar menu switches between empty groups and All groups mode', async () => {
+  const previousDocument = globalThis.document;
+  const previousStorage = globalThis.localStorage;
+  const dom = fakeQuickBarDom();
+  globalThis.document = dom.document;
+  globalThis.localStorage = memStorage();
+  const empty = makeGroup('Empty');
+  const populated = makeGroup('Populated');
+  populated.commands.push(makeCommand({ label: 'list', text: 'ls' }));
+  const saved = {
+    version: 1,
+    groups: [empty, populated],
+    prefs: { multi: true, groupTitle: true, alpha: false },
+  };
+  try {
+    const quickBar = createQuickBar({
+      $: dom.$,
+      quickBarApi: {
+        async readQuickBar() { return saved; },
+        async writeQuickBar(value) { return value; },
+      },
+      setStatus() {},
+      promptDialog: async () => null,
+      target: () => null,
+      effectiveSystem: () => 'generic',
+      write: async () => true,
+    });
+    await quickBar.reload();
+    quickBar.setVisible(true, { announce: false });
+    const groups = dom.$('qb-groups');
+    assert.deepEqual(groups.children.map((button) => button.textContent), [
+      '✓ All groups', 'Empty', 'Populated',
+    ]);
+    groups.children[1].click();
+    assert.equal(groups.children[1].textContent, '✓ Empty');
+    assert.equal(dom.$('qb-buttons').childElementCount, 0);
+    groups.children[0].click();
+    assert.equal(groups.children[0].textContent, '✓ All groups');
+    assert.equal(dom.$('qb-buttons').children.some((child) => child.textContent === 'list'), true);
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+    if (previousStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = previousStorage;
+  }
+});
+
+test('template send modal previews fields and preserves literal user values', async () => {
+  const previousDocument = globalThis.document;
+  const previousStorage = globalThis.localStorage;
+  const dom = fakeQuickBarDom();
+  globalThis.document = dom.document;
+  globalThis.localStorage = memStorage();
+  const group = makeGroup('Network');
+  group.commands.push(makeCommand({
+    label: 'Route', text: 'echo {{value=default}}', escapes: true, template: true,
+  }));
+  const saved = {
+    version: 1, groups: [group],
+    prefs: { multi: false, groupTitle: true, alpha: false },
+  };
+  const target = {
+    id: 'target1234', nameSpan: { textContent: 'SSH' }, sessionReady: true,
+    kind: 'ssh', disposed: false, exited: false, localMode: false, readOnly: false,
+  };
+  const writes = [];
+  try {
+    const quickBar = createQuickBar({
+      $: dom.$,
+      quickBarApi: {
+        async readQuickBar() { return saved; },
+        async writeQuickBar(value) { return value; },
+      },
+      setStatus() {},
+      promptDialog: async () => { assert.fail('template modal is the only send review'); },
+      target: () => target,
+      effectiveSystem: () => 'generic',
+      write: async (id, text) => { writes.push([id, text]); return true; },
+    });
+    await quickBar.reload();
+    quickBar.setVisible(true, { announce: false });
+    dom.$('qb-buttons').children[0].click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(dom.$('qb-fields-dialog').open, true);
+    const input = dom.$('qbf-fields').children[0].children[1];
+    input.value = '\\n';
+    input.emit('input');
+    assert.equal(dom.$('qbf-preview').value, JSON.stringify('echo \\n'));
+    dom.$('qbf-send').click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes, [['target1234', 'echo \\n']]);
+    assert.equal(dom.$('qb-fields-dialog').open, false);
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+    if (previousStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = previousStorage;
+  }
+});
+
+test('dsh Quick Commands request grant, write, busy gates, and refreshes menu', async () => {
+  const previousDocument = globalThis.document;
+  const previousStorage = globalThis.localStorage;
+  const dom = fakeQuickBarDom();
+  globalThis.document = dom.document;
+  globalThis.localStorage = memStorage();
+  const group = makeGroup('Network');
+  group.commands.push(makeCommand({ label: 'list', text: 'ip addr' }));
+  const saved = {
+    version: 1, groups: [group],
+    prefs: { multi: true, groupTitle: true, alpha: false },
+  };
+  const replies = [];
+  const waiters = new Map();
+  const waitForReply = (id) => new Promise((resolve) => waiters.set(id, resolve));
+  let requestHandler;
+  let resolveWrite;
+  let markWriteStarted;
+  const writeStarted = new Promise((resolve) => { markWriteStarted = resolve; });
+  const agentWrites = [];
+  const statuses = [];
+  try {
+    const quickBar = createQuickBar({
+      $: dom.$,
+      quickBarApi: {
+        async readQuickBar() { return saved; },
+        async writeQuickBar(value) { return value; },
+        async agentQuickBarAccess(enabled) { return { ok: true, enabled }; },
+        onAgentQuickBarRequest(callback) { requestHandler = callback; },
+        async agentQuickBarReply(requestId, result) {
+          replies.push({ requestId, result });
+          waiters.get(requestId)?.(result);
+        },
+        agentQuickBarWrite(requestId, state) {
+          agentWrites.push({ requestId, state });
+          markWriteStarted();
+          return new Promise((resolve) => { resolveWrite = resolve; });
+        },
+      },
+      setStatus(message) { statuses.push(message); },
+      promptDialog: async () => null,
+      target: () => null,
+      effectiveSystem: () => 'generic',
+      write: async () => true,
+    });
+    await quickBar.reload();
+    quickBar.setVisible(true, { announce: false });
+
+    const listRequest = { op: 'quick-list', sessionId: 'session1234' };
+    const denied = waitForReply('denied');
+    requestHandler('denied', listRequest);
+    assert.match((await denied).error, /disabled/i);
+    assert.equal(agentWrites.length, 0);
+
+    dom.$('qb-agent-access').checked = true;
+    dom.$('qb-agent-access').emit('change');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(dom.$('qb-agent-access').checked, true);
+
+    const updated = waitForReply('edit');
+    requestHandler('edit', {
+      op: 'quick-edit',
+      sessionId: 'session1234',
+      operation: { op: 'group-add', name: 'From dsh' },
+    });
+    await writeStarted;
+    assert.equal(agentWrites.length, 1);
+    assert.equal(agentWrites[0].requestId, 'edit');
+    assert.equal(agentWrites[0].state.groups.some((row) => row.name === 'From dsh'), true);
+
+    quickBar.openManager();
+    assert.equal(dom.$('qb-manager').open, false);
+    assert.match(statuses.at(-1), /dsh is updating/i);
+
+    const busy = waitForReply('busy');
+    requestHandler('busy', listRequest);
+    assert.match((await busy).error, /busy/i);
+    resolveWrite(agentWrites[0].state);
+    assert.equal((await updated).ok, true);
+    assert.equal(dom.$('qb-groups').children.some((button) => button.textContent.includes('From dsh')), true);
+    assert.equal(replies.some(({ requestId, result }) => requestId === 'edit' && result.ok), true);
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+    if (previousStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = previousStorage;
+  }
+});
+
+test('template modal target change prevents a send', async () => {
+  const previousDocument = globalThis.document;
+  const previousStorage = globalThis.localStorage;
+  const dom = fakeQuickBarDom();
+  globalThis.document = dom.document;
+  globalThis.localStorage = memStorage();
+  const group = makeGroup('Network');
+  group.commands.push(makeCommand({
+    label: 'Route', text: 'ip route add {{route=10.0.0.0/24}}',
+    appendEnter: true, template: true,
+  }));
+  const saved = {
+    version: 1, groups: [group],
+    prefs: { multi: false, groupTitle: true, alpha: false },
+  };
+  const target = (id) => ({
+    id, nameSpan: { textContent: id }, sessionReady: true, kind: 'ssh',
+    disposed: false, exited: false, localMode: false, readOnly: false,
+  });
+  const firstTarget = target('target1234');
+  let currentTarget = firstTarget;
+  const writes = [];
+  try {
+    const quickBar = createQuickBar({
+      $: dom.$,
+      quickBarApi: {
+        async readQuickBar() { return saved; },
+        async writeQuickBar(value) { return value; },
+      },
+      setStatus() {},
+      promptDialog: async () => { assert.fail('template dialog is the only send review'); },
+      target: () => currentTarget,
+      effectiveSystem: () => 'generic',
+      write: async (...args) => { writes.push(args); return true; },
+    });
+    await quickBar.reload();
+    quickBar.setVisible(true, { announce: false });
+    dom.$('qb-buttons').children[0].click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(dom.$('qb-fields-dialog').open, true);
+    currentTarget = target('target5678');
+    dom.$('qbf-send').click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes, []);
+    assert.equal(dom.$('qb-fields-dialog').open, false);
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+    if (previousStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = previousStorage;
+  }
+});
+
+test('a 4096-character command may still append Enter', async () => {
+  const previousDocument = globalThis.document;
+  const previousStorage = globalThis.localStorage;
+  const dom = fakeQuickBarDom();
+  globalThis.document = dom.document;
+  globalThis.localStorage = memStorage();
+  const group = makeGroup('Long');
+  group.commands.push(makeCommand({
+    label: 'Long command', text: 'x'.repeat(MAX_TEXT), appendEnter: true, escapes: false,
+  }));
+  const saved = {
+    version: 1, groups: [group],
+    prefs: { multi: false, groupTitle: true, alpha: false },
+  };
+  const target = {
+    id: 'target1234', nameSpan: { textContent: 'SSH' }, sessionReady: true,
+    kind: 'ssh', disposed: false, exited: false, localMode: false, readOnly: false,
+  };
+  const writes = [];
+  let reviewCount = 0;
+  try {
+    const quickBar = createQuickBar({
+      $: dom.$,
+      quickBarApi: {
+        async readQuickBar() { return saved; },
+        async writeQuickBar(value) { return value; },
+      },
+      setStatus() {},
+      promptDialog: async () => { reviewCount += 1; return true; },
+      target: () => target,
+      effectiveSystem: () => 'generic',
+      write: async (...args) => { writes.push(args); return true; },
+    });
+    await quickBar.reload();
+    quickBar.setVisible(true, { announce: false });
+    dom.$('qb-buttons').children[0].click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(reviewCount, 1);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0][1].length, MAX_TEXT + 1);
+    assert.equal(writes[0][1].at(-1), '\r');
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+    if (previousStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = previousStorage;
+  }
 });
 
 test('malformed raw storage loads empty; strict booleans', () => {

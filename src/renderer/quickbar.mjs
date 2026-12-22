@@ -1,8 +1,8 @@
 import { interpretEscapes } from './terminal-text.mjs';
 // Quick Commands — pure data model and bounded storage sanitize for the
-// Quick Bar. No DOM. Commands carry a label, a fixed icon glyph, authored
-// text, an append-Enter flag, and a system scope; nothing is recorded from
-// terminals and no secret is ever auto-saved or auto-sent.
+// Quick Bar. No DOM. Commands carry authored text, optional editable fields,
+// append-Enter and system-scope metadata; nothing is recorded from terminals
+// and no secret is ever auto-saved or auto-sent.
 
 export const QUICKBAR_STORAGE_KEY = 'harbor.quickbar.v1';
 export const QUICKBAR_VERSION = 1;
@@ -11,6 +11,8 @@ export const MAX_COMMANDS = 80;      // total across all groups
 export const MAX_GROUP_NAME = 64;
 export const MAX_LABEL = 64;
 export const MAX_TEXT = 4096;        // serialized authored text per command
+export const MAX_TEMPLATE_FIELDS = 32;
+export const MAX_TEMPLATE_VALUE = 1024;
 export const MAX_STORE_CHARS = 128 * 1024; // aggregate serialized cap
 
 // Fixed set of original safe glyphs; '' means no icon.
@@ -61,6 +63,112 @@ export function cleanText(v) {
   return v;
 }
 
+const TEMPLATE_NAME = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+const TEMPLATE_FIELD_SOURCE = String.raw`\{\{((?:(?!\{\{|\}\})[\s\S])*)\}\}`;
+
+export function parseQuickBarTemplate(text) {
+  if (typeof text !== 'string') throw new Error('Template text must be text');
+  const fields = new Map();
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf('{{', pos);
+    const strayClose = text.indexOf('}}', pos);
+    if (start < 0) {
+      if (strayClose >= 0) throw new Error('Unmatched }} in command template');
+      break;
+    }
+    if (strayClose >= 0 && strayClose < start) {
+      throw new Error('Unmatched }} in command template');
+    }
+    const end = text.indexOf('}}', start + 2);
+    if (end < 0 || text.indexOf('{{', start + 2) >= 0
+        && text.indexOf('{{', start + 2) < end) {
+      throw new Error('Unclosed or nested command field');
+    }
+    const content = text.slice(start + 2, end);
+    const split = content.indexOf('=');
+    const name = split < 0 ? content : content.slice(0, split);
+    if (!TEMPLATE_NAME.test(name)) throw new Error(`Invalid field name "${name}"`);
+    const hasDefault = split >= 0;
+    const defaultValue = hasDefault ? content.slice(split + 1) : '';
+    if (defaultValue.includes('\r') || defaultValue.includes('\n')) {
+      throw new Error(`Field "${name}" default must be one line`);
+    }
+    if (defaultValue.length > MAX_TEMPLATE_VALUE || defaultValue.includes('\x00')) {
+      throw new Error(`Field "${name}" default must be at most ${MAX_TEMPLATE_VALUE} characters without NUL`);
+    }
+    if (!fields.has(name)) {
+      fields.set(name, { name, hasDefault, defaultValue });
+      if (fields.size > MAX_TEMPLATE_FIELDS) {
+        throw new Error(`At most ${MAX_TEMPLATE_FIELDS} distinct command fields`);
+      }
+    } else if (hasDefault) {
+      const field = fields.get(name);
+      if (field.hasDefault && field.defaultValue !== defaultValue) {
+        throw new Error(`Field "${name}" has conflicting defaults`);
+      }
+      field.hasDefault = true;
+      field.defaultValue = defaultValue;
+    }
+    pos = end + 2;
+  }
+  return [...fields.values()].map((field) => ({
+    ...field,
+    required: !field.hasDefault,
+  }));
+}
+
+export function validateQuickBarTemplate(text, escapes = false) {
+  const fields = parseQuickBarTemplate(text);
+  if (escapes) {
+    let pos = 0;
+    const fieldPattern = new RegExp(TEMPLATE_FIELD_SOURCE, 'g');
+    let match;
+    while ((match = fieldPattern.exec(text))) {
+      interpretEscapes(text.slice(pos, match.index));
+      pos = match.index + match[0].length;
+    }
+    interpretEscapes(text.slice(pos));
+  }
+  return fields;
+}
+
+export function resolveQuickBarTemplate(text, values = {}, escapes = false) {
+  if (values === null || typeof values !== 'object' || Array.isArray(values)) {
+    throw new Error('Template values must be an object');
+  }
+  const fields = validateQuickBarTemplate(text, escapes);
+  const resolvedValues = new Map();
+  for (const field of fields) {
+    const value = Object.hasOwn(values, field.name) ? values[field.name] : field.defaultValue;
+    if (typeof value !== 'string' || value.length > MAX_TEMPLATE_VALUE || value.includes('\x00')) {
+      throw new Error(`Field "${field.name}" must be at most ${MAX_TEMPLATE_VALUE} characters without NUL`);
+    }
+    if (field.required && !value.trim()) throw new Error(`Field "${field.name}" is required`);
+    resolvedValues.set(field.name, value);
+  }
+
+  let output = '';
+  let pos = 0;
+  const fieldPattern = new RegExp(TEMPLATE_FIELD_SOURCE, 'g');
+  let match;
+  while ((match = fieldPattern.exec(text))) {
+    const literal = text.slice(pos, match.index);
+    output += escapes ? interpretEscapes(literal) : literal;
+    const content = match[1];
+    const split = content.indexOf('=');
+    const name = split < 0 ? content : content.slice(0, split);
+    output += resolvedValues.get(name);
+    pos = match.index + match[0].length;
+  }
+  const tail = text.slice(pos);
+  output += escapes ? interpretEscapes(tail) : tail;
+  if (output.length > MAX_TEXT) {
+    throw new Error(`Resolved command must be at most ${MAX_TEXT} characters`);
+  }
+  return output;
+}
+
 export function cleanIcon(v) {
   if (v === undefined || v === null || v === '') return '';
   if (!ICONS.includes(v)) throw new Error('Unknown icon');
@@ -90,6 +198,7 @@ export function makeCommand(fields = {}) {
     appendEnter: fields.appendEnter === true,
     escapes: fields.escapes === true,
     scope: cleanScope(fields.scope),
+    template: fields.template === true,
   };
 }
 
@@ -129,7 +238,11 @@ export function validateQuickBar(draft) {
       if (!cmd.appendEnter && cmd.text.trim() === '') {
         throw new Error(`Command "${cmd.label}" needs text or Append Enter`);
       }
-      if (cmd.escapes) {
+      if (cmd.template) {
+        try { validateQuickBarTemplate(cmd.text, cmd.escapes); } catch (e) {
+          throw new Error(`Command "${cmd.label}": ${e.message}`);
+        }
+      } else if (cmd.escapes) {
         try { interpretEscapes(cmd.text); } catch (e) {
           throw new Error(`Command "${cmd.label}": ${e.message}`);
         }
@@ -189,7 +302,9 @@ export function sanitizeQuickBar(raw) {
             appendEnter: c.appendEnter === true,
             escapes: c.escapes === true,
             scope: COMMAND_SCOPES.includes(c.scope) ? c.scope : 'any',
+            template: c.template === true,
           };
+          if (cmd.template) validateQuickBarTemplate(cmd.text, cmd.escapes);
           if (ids.has(cmd.id)) cmd.id = crypto.randomUUID();
           ids.add(cmd.id);
           commands.push(cmd);

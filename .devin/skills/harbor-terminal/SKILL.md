@@ -29,6 +29,62 @@ The JSON fields are `ok`, `sessionId`, `connection` (`connecting` or `connected`
 
 The grant belongs to that terminal only. During automatic built-in SSH recovery, Harbor keeps the existing Start/Stop state but blocks writes and aborts pending proposals/results; it does not grant takeover again. Wait for `connected` before acting. The user's **Stop** button, closing or manually reconnecting the session, locking Harbor, or turning off Local CLI revokes the grant and aborts in-flight `run` commands. It does not carry over to duplicates or restored sessions. If denied, do not retry on a different terminal or try to bypass the grant; ask the user to press **Start** on the target pane.
 
+## Read and edit Quick Commands
+
+Quick Commands are not terminal commands. Before using dsh Quick Commands,
+the user must explicitly check **Allow dsh to read and edit Quick Commands**
+in the Quick Bar options menu. That memory-only grant resets when Harbor locks
+or Local CLI is disabled. Each request also requires the exact `SESSION_ID`
+to have a connected, user-started takeover. Never infer permission from
+another session's takeover. These operations only read or change Harbor's
+Quick Commands data; they never write to or execute commands in a terminal.
+
+```text
+node "<skill directory>/harbor-agent.cjs" quick-list SESSION_ID
+node "<skill directory>/harbor-agent.cjs" quick-list SESSION_ID --group GROUP_ID
+node "<skill directory>/harbor-agent.cjs" quick-list SESSION_ID --command COMMAND_ID
+```
+
+The default list returns bounded group ids/names and command ids/label
+previews with `scope`, `appendEnter`, and `template`, not command text.
+Summary labels are limited to 32 characters. `--group` returns one group's
+summaries; `--command` returns that one command's full fields, including
+`text` and `template`. IDs remain stable until the item is removed.
+
+Use exactly one JSON operation on stdin for an edit. The bridge's 16 KiB
+request-frame limit includes its protocol envelope, token, session id, and
+operation, so leave room for that overhead:
+
+```text
+node "<skill directory>/harbor-agent.cjs" quick-edit SESSION_ID --stdin
+```
+
+Group operation objects:
+
+```json
+{"op":"group-add","name":"Network"}
+{"op":"group-rename","groupId":"GROUP_ID","name":"Networking"}
+{"op":"group-remove","groupId":"GROUP_ID"}
+```
+
+Command operation objects:
+
+```json
+{"op":"command-add","groupId":"GROUP_ID","command":{"label":"Route","icon":"▶","text":"ip route add {{route=10.0.0.0/24}} dev {{dev=eth0}}","appendEnter":true,"escapes":false,"scope":"linux","template":true}}
+{"op":"command-update","commandId":"COMMAND_ID","fields":{"text":"ip route add {{route}} dev {{dev=eth0}}","template":true}}
+{"op":"command-remove","commandId":"COMMAND_ID"}
+```
+
+Allowed command fields are `label`, `icon`, `text`, `appendEnter`, `escapes`,
+`scope`, and `template`. Existing commands default to `template: false`.
+When enabled, `{{name=default}}` defines an editable field and `{{name}}` is
+required; repeated names share one value. Command update/remove operations
+must use the stable command id. Additions return their assigned id. The
+command text is bounded to 4096 characters (not KiB), and field defaults
+must fit on one line because they are shown in text inputs. The validated
+Quick Commands limits still apply. If the manager or a save is busy, wait
+and ask the user to retry; do not bypass the refusal.
+
 ## Execute commands on an authorized terminal
 
 Only targets reporting `canExec: true` accept direct execution. Use the exact selected session ID:

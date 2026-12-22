@@ -219,6 +219,68 @@ retry an `outcome-unknown` result; a timeout does not prove whether the
 remote command ran. Result material is kept in memory for at most five
 minutes and is removed when the session or Local CLI is revoked.
 
+## Read and edit Quick Commands
+
+Quick Commands are separate from terminal execution. In the Quick Bar options
+menu, explicitly enable **Allow dsh to read and edit Quick Commands**. This
+grant is memory-only and is cleared when Harbor locks or Local CLI is
+disabled. Each request also requires the exact target session to have a
+connected, user-started takeover. Quick Commands operations never write to a
+terminal or execute a command.
+
+List bounded group and command summaries:
+
+```sh
+node "<skill dir>/harbor-agent.cjs" quick-list SESSION_ID
+node "<skill dir>/harbor-agent.cjs" quick-list SESSION_ID --group GROUP_ID
+node "<skill dir>/harbor-agent.cjs" quick-list SESSION_ID --command COMMAND_ID
+```
+
+The default response contains group ids/names and command ids/label previews
+plus `scope`, `appendEnter`, and `template`, but not command text. Summary
+labels are limited to 32 characters; `--group` selects one group's summaries,
+and `--command` returns that single command's full fields, including its text
+and `template` flag. IDs are stable until that item is removed.
+
+`quick-edit` accepts exactly one JSON operation from stdin. The bridge limits
+the entire request frame to 16 KiB, including its protocol envelope, token,
+session id, and operation, so the stdin JSON must leave room for that overhead.
+The operation is applied to the validated Quick Commands store and saved
+atomically. Group operations:
+
+```json
+{"op":"group-add","name":"Network"}
+{"op":"group-rename","groupId":"GROUP_ID","name":"Networking"}
+{"op":"group-remove","groupId":"GROUP_ID"}
+```
+
+Command operations:
+
+```json
+{"op":"command-add","groupId":"GROUP_ID","command":{"label":"Route","icon":"▶","text":"ip route add {{route=10.0.0.0/24}} dev {{dev=eth0}}","appendEnter":true,"escapes":false,"scope":"linux","template":true}}
+{"op":"command-update","commandId":"COMMAND_ID","fields":{"text":"ip route add {{route}} dev {{dev=eth0}}","template":true}}
+{"op":"command-remove","commandId":"COMMAND_ID"}
+```
+
+Allowed command fields are `label`, `icon`, `text`, `appendEnter`, `escapes`,
+`scope`, and `template`. `template` defaults to false for existing commands;
+when true, `{{name=default}}` defines an editable field and `{{name}}` is
+required. Repeated names share one value. Updates and removals use stable
+command ids; additions return the new id. Command text is bounded to 4096
+characters (not KiB), and all ordinary group/command count and schema limits
+still apply. Field defaults must fit in a single line because they are shown
+in text inputs.
+
+Pass the JSON document on standard input:
+
+```sh
+printf '%s\n' '{"op":"group-add","name":"Network"}' |
+  node "<skill dir>/harbor-agent.cjs" quick-edit SESSION_ID --stdin
+```
+
+The renderer must not be editing Quick Commands while a dsh edit is applied.
+If the manager or a save is busy, the request is refused rather than merged.
+
 ## Terminal output, privacy, and history
 
 The CLI cannot read terminal screen contents or keyboard input. Command

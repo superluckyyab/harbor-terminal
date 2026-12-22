@@ -104,6 +104,8 @@ function createAgentControl({
   canInspect = () => false, // main-owned grant: exact live controllable entry
   getUpload = () => null,   // main-owned live upload display snapshot
   runResult = null,         // (exact entry, abort signal) -> bounded result
+  quickBarAccess = () => false,
+  quickBarRequest = () => ({ ok: false, error: 'Quick Commands access is unavailable' }),
   onResult = () => {},
   now = () => Date.now(),
   expiryMs = EXPIRY_MS,
@@ -346,6 +348,22 @@ function createAgentControl({
     handle(req) {
       if (!req || typeof req !== 'object') return { ok: false, error: 'bad request' };
       if (req.op === 'list') return { ok: true, sessions: this.list() };
+      if (req.op === 'quick-list' || req.op === 'quick-edit') {
+        const allowed = req.op === 'quick-list'
+          ? ['v', 'token', 'op', 'sessionId', 'groupId', 'commandId']
+          : ['v', 'token', 'op', 'sessionId', 'operation'];
+        if (Object.keys(req).some((key) => !allowed.includes(key))) {
+          return { ok: false, error: 'unsupported operation' };
+        }
+        if (quickBarAccess() !== true) {
+          return { ok: false, error: 'Quick Commands access is disabled' };
+        }
+        const status = this.inspect(req.sessionId);
+        if (!status.ok || status.connection !== 'connected') {
+          return { ok: false, error: 'session needs connected takeover for Quick Commands access' };
+        }
+        return quickBarRequest(req);
+      }
       if (req.op === 'exec') return this.exec(req.sessionId, req.command);
       if (req.op === 'propose') return this.propose(req.sessionId, req.command);
       if (req.op === 'propose-result') {

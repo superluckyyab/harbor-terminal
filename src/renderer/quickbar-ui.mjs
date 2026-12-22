@@ -6,10 +6,13 @@
 import {
   QUICKBAR_STORAGE_KEY, MAX_STORE_CHARS,
   MAX_GROUPS, MAX_COMMANDS, MAX_LABEL, MAX_TEXT,
+  MAX_TEMPLATE_VALUE,
   ICONS, COMMAND_SCOPES,
   sanitizeQuickBar, validateQuickBar, validateStoredQuickBar, makeGroup, makeCommand,
   commandCount, commandsForSystem, emptyQuickBar,
+  parseQuickBarTemplate, validateQuickBarTemplate, resolveQuickBarTemplate,
 } from './quickbar.mjs';
+import { applyQuickBarAgentEdit, listQuickBarAgent, validateQuickBarAgentRequest } from './quickbar-agent.mjs';
 import { interpretEscapes, needsSendReview } from './terminal-text.mjs';
 
 const VISIBLE_KEY = 'harbor.quickbar.visible';
@@ -48,6 +51,7 @@ export function createQuickBar(deps) {
   const targetEl = $('qb-target');
   const dlg = $('qb-manager');
   const errEl = $('qbm-error');
+  const agentAccessEl = $('qb-agent-access');
 
   let store = emptyQuickBar();
   let initialized = false;
@@ -62,6 +66,11 @@ export function createQuickBar(deps) {
   let savePromise = null;
   let reloadAfterLock = false;
   let suspended = false;
+  let activeGroupId = null;
+  let showAllGroups = false;
+  let agentQuickBarAccess = false;
+  let agentRequestBusy = false;
+  let activeFieldDialogResolve = null;
 
   function isLocked() {
     return suspended || (deps.isLocked ? deps.isLocked()
@@ -87,6 +96,10 @@ export function createQuickBar(deps) {
       store = next;
       initialized = true;
       initError = '';
+      if (!activeGroupId || !store.groups.some((g) => g.id === activeGroupId)) {
+        activeGroupId = store.groups[0]?.id || null;
+      }
+      showAllGroups = store.prefs.multi;
       if (!bar.hidden) renderBar();
       return true;
     }).catch((error) => {
@@ -138,6 +151,35 @@ export function createQuickBar(deps) {
     return cmds;
   }
 
+  function renderGroupMenu() {
+    const host = $('qb-groups');
+    host.innerHTML = '';
+    const addOption = (id, label, all = false) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'qb-group-option';
+      button.textContent = label;
+      button.setAttribute('aria-pressed', all ? String(showAllGroups) : String(!showAllGroups && id === activeGroupId));
+      button.addEventListener('click', () => {
+        if (all) {
+          showAllGroups = true;
+        } else {
+          activeGroupId = id;
+          showAllGroups = false;
+          groupSel.value = id;
+        }
+        renderBar();
+        closeOptions();
+      });
+      host.appendChild(button);
+    };
+    if (store.prefs.multi) addOption(null, `${showAllGroups ? '✓ ' : ''}All groups`, true);
+    for (const group of store.groups) {
+      const active = !showAllGroups && group.id === activeGroupId;
+      addOption(group.id, `${active ? '✓ ' : ''}${group.name}`);
+    }
+  }
+
   function renderBar() {
     if (!initialized || bar.hidden) return;
     {
@@ -146,20 +188,18 @@ export function createQuickBar(deps) {
       targetEl.textContent = t ? `→ ${t.nameSpan.textContent}` : '';
     }
     const liveT = target();
-    const prev = groupSel.value;
+    const prev = activeGroupId || groupSel.value;
     groupSel.innerHTML = '';
     for (const g of store.groups) {
       const o = document.createElement('option');
       o.value = g.id; o.textContent = g.name;
       groupSel.appendChild(o);
     }
-    const multi = store.prefs.multi && store.groups.length > 0;
+    if (![...groupSel.options].some((o) => o.value === prev)) activeGroupId = store.groups[0]?.id || null;
+    else activeGroupId = prev;
+    groupSel.value = activeGroupId || '';
+    const multi = store.prefs.multi && showAllGroups;
     groupSel.hidden = multi || store.groups.length < 2;
-    if (!multi) {
-      if (![...groupSel.options].some((o) => o.value === prev)) {
-        groupSel.value = store.groups[0] ? store.groups[0].id : '';
-      } else groupSel.value = prev;
-    }
     buttonsHost.innerHTML = '';
     const groups = multi ? store.groups
       : store.groups.filter((g) => g.id === groupSel.value);
@@ -192,9 +232,14 @@ export function createQuickBar(deps) {
     const empty = buttonsHost.childElementCount === 0;
     if (empty) groupSel.hidden = true;
     targetEl.hidden = empty;
+    renderGroupMenu();
   }
 
-  groupSel.addEventListener('change', renderBar);
+  groupSel.addEventListener('change', () => {
+    activeGroupId = groupSel.value || null;
+    showAllGroups = false;
+    renderBar();
+  });
   $('qb-gear').addEventListener('click', () => { closeOptions(); openManager(); });
   $('qb-hide').addEventListener('click', () => { closeOptions(); setVisible(false); });
   // The options menu closes on Escape, an outside click, or selecting an item.
@@ -206,6 +251,73 @@ export function createQuickBar(deps) {
   optionsDetails.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.stopPropagation(); closeOptions(); }
   });
+  agentAccessEl.addEventListener('change', async () => {
+    const requested = agentAccessEl.checked;
+    try {
+      const result = await api.agentQuickBarAccess(requested);
+      if (!result || result.ok !== true) throw new Error(result?.error || 'Local CLI access is unavailable');
+      syncAgentAccess(result.enabled);
+      setStatus(result.enabled
+        ? 'dsh can read and edit Quick Commands until Harbor locks or Local CLI is disabled.'
+        : 'dsh Quick Commands access disabled.');
+    } catch (error) {
+      syncAgentAccess(false);
+      setStatus(`Quick Commands dsh access was not changed: ${errorDetail(error)}.`, true);
+    }
+  });
+  api.onAgentQuickBarRequest?.((requestId, request) => {
+    void handleAgentQuickBarRequest(requestId, request);
+  });
+
+  function syncAgentAccess(enabled) {
+    agentQuickBarAccess = enabled === true;
+    agentAccessEl.checked = agentQuickBarAccess;
+  }
+
+  async function handleAgentQuickBarRequest(requestId, request) {
+    const reply = async (result) => {
+      try { await api.agentQuickBarReply(requestId, result); } catch { /* bridge request may have expired */ }
+    };
+    if (!agentQuickBarAccess || isLocked()) {
+      await reply({ ok: false, error: 'Quick Commands access is disabled' });
+      return;
+    }
+    if (dlg.open || $('qb-fields-dialog').open || saving || agentRequestBusy) {
+      await reply({ ok: false, error: 'Quick Commands manager is busy' });
+      return;
+    }
+    agentRequestBusy = true;
+    try {
+      const cleanRequest = validateQuickBarAgentRequest(request);
+      if (!initialized && !(await initialize())) throw new Error('Quick Commands are not available');
+      if (!agentQuickBarAccess || isLocked() || dlg.open || $('qb-fields-dialog').open || saving) {
+        throw new Error('Quick Commands access changed before the request could be applied');
+      }
+      if (cleanRequest.op === 'quick-list') {
+        await reply(listQuickBarAgent(store, cleanRequest));
+        return;
+      }
+      const edit = applyQuickBarAgentEdit(store, cleanRequest.operation);
+      if (!agentQuickBarAccess || isLocked()) throw new Error('Quick Commands access was revoked');
+      const saved = validateStoredQuickBar(
+        await api.agentQuickBarWrite(requestId, edit.state));
+      if (!agentQuickBarAccess || isLocked()) {
+        reloadAfterLock = true;
+        initialized = false;
+        throw new Error('Quick Commands access was revoked before the update completed');
+      }
+      store = saved;
+      if (!store.groups.some((group) => group.id === activeGroupId)) {
+        activeGroupId = store.groups[0]?.id || null;
+      }
+      renderBar();
+      await reply({ ok: true, result: edit.result, commandCount: commandCount(store) });
+    } catch (error) {
+      await reply({ ok: false, error: errorDetail(error) });
+    } finally {
+      agentRequestBusy = false;
+    }
+  }
 
   // ---------- sending ----------
 
@@ -227,12 +339,120 @@ export function createQuickBar(deps) {
     return null;
   }
 
+  function validSendTarget(t) {
+    return !isLocked() && t && !t.disposed && !t.exited && t.sessionReady && t.kind !== 'tunnel'
+      && !t.localMode && !t.readOnly;
+  }
+
+  function closeFieldDialog(result = null) {
+    const fieldDlg = $('qb-fields-dialog');
+    if (!fieldDlg.open) return;
+    const resolve = activeFieldDialogResolve;
+    activeFieldDialogResolve = null;
+    fieldDlg.close();
+    resolve?.(result);
+  }
+
+  function showCommandFields(cmd, targetName) {
+    const fields = parseQuickBarTemplate(cmd.text);
+    const fieldDlg = $('qb-fields-dialog');
+    const fieldsHost = $('qbf-fields');
+    const preview = $('qbf-preview');
+    const warning = $('qbf-warning');
+    $('qbf-target').textContent = `Send to ${targetName}:`;
+    const error = $('qbf-error');
+    const send = $('qbf-send');
+    const inputs = new Map();
+    fieldsHost.innerHTML = '';
+    error.textContent = '';
+    warning.hidden = true;
+    send.disabled = false;
+    for (const field of fields) {
+      const label = document.createElement('label');
+      label.className = 'qbf-field';
+      const caption = document.createElement('span');
+      caption.textContent = `${field.name}${field.required ? ' *' : ''}`;
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.maxLength = MAX_TEMPLATE_VALUE;
+      input.value = field.defaultValue;
+      input.required = field.required;
+      input.setAttribute('aria-label', field.name);
+      label.appendChild(caption);
+      label.appendChild(input);
+      fieldsHost.appendChild(label);
+      inputs.set(field.name, input);
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const cleanup = () => {
+        send.removeEventListener('click', onSend);
+        $('qbf-cancel').removeEventListener('click', onCancel);
+        $('qbf-close').removeEventListener('click', onCancel);
+        fieldDlg.removeEventListener('cancel', onCancelEvent);
+        inputs.forEach((input) => {
+          input.removeEventListener('input', updatePreview);
+          input.value = '';
+        });
+        fieldDlg.removeEventListener('close', onClose);
+        preview.value = '';
+      };
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        activeFieldDialogResolve = null;
+        if (fieldDlg.open) fieldDlg.close();
+        resolve(value);
+      };
+      const values = () => Object.fromEntries([...inputs].map(([name, input]) => [name, input.value]));
+      let resolvedText = null;
+      const updatePreview = () => {
+        try {
+          const text = resolveQuickBarTemplate(cmd.text, values(), cmd.escapes);
+          if (text.length > MAX_TEXT) throw new Error(`Resolved command must be at most ${MAX_TEXT} characters`);
+          const payload = text + (cmd.appendEnter ? '\r' : '');
+          resolvedText = text;
+          preview.value = JSON.stringify(payload);
+          error.textContent = '';
+          error.hidden = true;
+          warning.hidden = !needsSendReview(payload);
+          send.disabled = false;
+        } catch (e) {
+          resolvedText = null;
+          preview.value = '';
+          error.textContent = e.message;
+          error.hidden = false;
+          warning.hidden = true;
+          send.disabled = true;
+        }
+      };
+      const onSend = () => {
+        updatePreview();
+        if (resolvedText !== null) finish(resolvedText);
+      };
+      const onCancel = () => finish(null);
+      const onCancelEvent = (event) => { event.preventDefault(); onCancel(); };
+      const onClose = () => { if (!settled) finish(null); };
+      activeFieldDialogResolve = finish;
+      send.addEventListener('click', onSend);
+      $('qbf-cancel').addEventListener('click', onCancel);
+      $('qbf-close').addEventListener('click', onCancel);
+      fieldDlg.addEventListener('cancel', onCancelEvent);
+      fieldDlg.addEventListener('close', onClose);
+      inputs.forEach((input) => input.addEventListener('input', updatePreview));
+      updatePreview();
+      fieldDlg.showModal();
+      inputs.values().next().value?.focus();
+    });
+  }
+
   async function sendCommand(id) {
     const cmd = findCommand(id);
     if (!cmd) return;
     const t = target();
-    if (!t || t.disposed || t.exited || !t.sessionReady || t.kind === 'tunnel'
-      || t.localMode || t.readOnly) {
+    if (!validSendTarget(t)) {
       setStatus('Quick Bar: focus a live terminal first — commands go to the Sender target.', true);
       return;
     }
@@ -241,10 +461,30 @@ export function createQuickBar(deps) {
       return;
     }
     let text;
+    let fieldsReviewed = false;
     try {
-      text = cmd.escapes ? interpretEscapes(cmd.text) : cmd.text;
+      if (cmd.template) {
+        const fields = validateQuickBarTemplate(cmd.text, cmd.escapes);
+        if (fields.length) {
+          text = await showCommandFields(cmd, t.nameSpan.textContent);
+          if (text === null) return;
+          fieldsReviewed = true;
+          if (!scopeOk(cmd)) {
+            setStatus(`Quick Bar: "${cmd.label}" is now out of scope — nothing sent.`, true);
+            return;
+          }
+        } else {
+          text = resolveQuickBarTemplate(cmd.text, {}, cmd.escapes);
+        }
+      } else {
+        text = cmd.escapes ? interpretEscapes(cmd.text) : cmd.text;
+      }
     } catch (err) {
       setStatus(`Quick Bar: ${err.message}`, true);
+      return;
+    }
+    if (text.length > MAX_TEXT) {
+      setStatus(`Quick Bar: resolved command must be at most ${MAX_TEXT} characters.`, true);
       return;
     }
     if (cmd.appendEnter) text += '\r';
@@ -252,7 +492,7 @@ export function createQuickBar(deps) {
     const targetName = t.nameSpan.textContent;
     // Any payload that can submit/run (line break or control code) is
     // reviewed before it leaves the renderer.
-    if (needsSendReview(text)) {
+    if (needsSendReview(text) && !fieldsReviewed) {
       const preview = text.length > 120 ? `${text.slice(0, 120)}…` : text;
       const go = await promptDialog({
         title: 'Send Command',
@@ -260,18 +500,21 @@ export function createQuickBar(deps) {
         okLabel: 'Send',
       });
       if (go === null) return;
-      const now = target();
-      if (!now || now !== t || now.disposed || now.exited
-        || !now.sessionReady || now.localMode || now.readOnly) {
-        setStatus('Quick Bar: target changed or closed — nothing sent.', true);
-        return;
-      }
       // Re-check scope after the review dialog — the target's system could
       // have changed underneath the open prompt.
       if (!scopeOk(cmd)) {
         setStatus(`Quick Bar: "${cmd.label}" is now out of scope — nothing sent.`, true);
         return;
       }
+    }
+    const pinned = target();
+    if (!validSendTarget(pinned) || pinned !== t) {
+      setStatus('Quick Bar: target changed or closed — nothing sent.', true);
+      return;
+    }
+    if (!scopeOk(cmd)) {
+      setStatus(`Quick Bar: "${cmd.label}" is now out of scope — nothing sent.`, true);
+      return;
     }
     try {
       const ok = await (write ? write(targetId, text) : window.harbor.write(targetId, text));
@@ -371,9 +614,10 @@ export function createQuickBar(deps) {
     $('qbm-icon').value = c ? c.icon : '';
     $('qbm-text').value = c ? c.text : '';
     $('qbm-type').value = c ? (c.escapes ? 'send' : 'literal') + (c.appendEnter ? '-enter' : '') : 'send';
+    $('qbm-template').checked = c ? c.template : false;
     $('qbm-scope').value = c ? c.scope : 'any';
     const dis = !c;
-    for (const id of ['qbm-label', 'qbm-icon', 'qbm-text', 'qbm-type', 'qbm-scope']) {
+    for (const id of ['qbm-label', 'qbm-icon', 'qbm-text', 'qbm-type', 'qbm-template', 'qbm-field-insert', 'qbm-scope']) {
       $(id).disabled = dis;
     }
   }
@@ -395,6 +639,7 @@ export function createQuickBar(deps) {
     const typ = $('qbm-type').value;
     c.escapes = typ.startsWith('send');
     c.appendEnter = typ.endsWith('-enter');
+    c.template = $('qbm-template').checked;
     c.scope = $('qbm-scope').value;
   }
 
@@ -407,7 +652,10 @@ export function createQuickBar(deps) {
         if (!c.appendEnter && (!c.text || c.text.length === 0)) {
           throw new Error(`"${c.label}" has no send text — add text or enable Append Enter.`);
         }
-        if (c.escapes && c.text) {
+        if (c.template) {
+          try { validateQuickBarTemplate(c.text, c.escapes); }
+          catch (e2) { throw new Error(`"${c.label}": ${e2.message}`); }
+        } else if (c.escapes && c.text) {
           try { interpretEscapes(c.text); }
           catch (e2) { throw new Error(`"${c.label}": ${e2.message}`); }
         }
@@ -438,6 +686,10 @@ export function createQuickBar(deps) {
     if (isLocked()) return;
     if (saving) {
       setStatus('Quick Commands are being saved. Try again in a moment.', true);
+      return;
+    }
+    if (agentRequestBusy) {
+      setStatus('dsh is updating Quick Commands. Try again in a moment.', true);
       return;
     }
     if (!initialized) {
@@ -502,7 +754,10 @@ export function createQuickBar(deps) {
           initialized = false;
           return;
         }
+        const wasMulti = store.prefs.multi;
         store = saved;
+        if (wasMulti !== store.prefs.multi) showAllGroups = store.prefs.multi;
+        if (!store.groups.some((g) => g.id === activeGroupId)) activeGroupId = store.groups[0]?.id || null;
         renderBar();
         setStatus(`Quick Commands saved (${commandCount(store)} command(s)).`);
         managerGeneration += 1;
@@ -642,9 +897,54 @@ export function createQuickBar(deps) {
   for (const id of ['qbm-label', 'qbm-text']) {
     $(id).addEventListener('input', commitEditor);
   }
+  $('qbm-template').addEventListener('change', commitEditor);
   for (const id of ['qbm-icon', 'qbm-type', 'qbm-scope']) {
     $(id).addEventListener('change', commitEditor);
   }
+  $('qbm-field-insert').addEventListener('click', async () => {
+    if (!draft || !currentCommand()) return;
+    const editor = $('qbm-text');
+    const selected = editor.value.slice(editor.selectionStart, editor.selectionEnd);
+    if (selected.length > MAX_TEMPLATE_VALUE || selected.includes('\x00')) {
+      err(`Selected default must be at most ${MAX_TEMPLATE_VALUE} characters without NUL.`);
+      return;
+    }
+    const generation = managerGeneration;
+    const name = await promptDialog({
+      title: 'Insert Editable Field',
+      note: selected ? 'The selected text becomes the field default.' : 'Enter a name for the required field.',
+      input: true,
+      prefill: 'field',
+      maxLength: 64,
+      okLabel: 'Insert',
+    });
+    if (name === null || generation !== managerGeneration || !dlg.open || isLocked()) return;
+    const fieldName = name.trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(fieldName)) {
+      err('Field name must start with a letter or underscore and contain only letters, numbers, _ or -.');
+      return;
+    }
+    if (selected.includes('\r') || selected.includes('\n')) {
+      err('Field defaults must be a single line.');
+      return;
+    }
+    if (selected.includes('}}') || selected.includes('{{')) {
+      err('Selected default cannot contain {{ or }}.');
+      return;
+    }
+    const marker = selected ? `{{${fieldName}=${selected}}}` : `{{${fieldName}}}`;
+    const selectionStart = editor.selectionStart;
+    const selectionEnd = editor.selectionEnd;
+    const suffix = editor.value.slice(selectionEnd);
+    const nextText = editor.value.slice(0, selectionStart) + marker + suffix;
+    if (nextText.length > MAX_TEXT) { err(`Command text must be at most ${MAX_TEXT} characters.`); return; }
+    $('qbm-template').checked = true;
+    editor.value = nextText;
+    const cursor = selectionStart + marker.length;
+    editor.setSelectionRange(cursor, cursor);
+    commitEditor();
+    editor.focus();
+  });
   // populate fixed option sets
   {
     const iconSel = $('qbm-icon');
@@ -669,10 +969,13 @@ export function createQuickBar(deps) {
     renderBar,
     updateTarget,
     reload: initialize,
+    syncAgentAccess,
     suspend() {
       suspended = true;
       initGeneration += 1;
       managerGeneration += 1;
+      syncAgentAccess(false);
+      closeFieldDialog(null);
       if (saving) {
         reloadAfterLock = true;
         initialized = false;

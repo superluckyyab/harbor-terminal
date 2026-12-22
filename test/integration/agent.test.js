@@ -39,7 +39,9 @@ const liveEntry = (over = {}) => ({
 
 // Wired control with fakes; exposes the writes for assertions.
 function harness({ entries = {}, writes = [], locked = false, expiryMs,
-    canInspect = () => false, getUpload = () => null, runResult = null } = {}) {
+    canInspect = () => false, getUpload = () => null, runResult = null,
+    quickBarAccess = () => false,
+    quickBarRequest = () => ({ ok: false, error: 'Quick Commands access is unavailable' }) } = {}) {
   const map = new Map(Object.entries(entries));
   const ctl = createAgentControl({
     getEntry: (id) => map.get(id),
@@ -48,6 +50,8 @@ function harness({ entries = {}, writes = [], locked = false, expiryMs,
     locked: () => locked,
     writeLine: (entry, text) => { writes.push([entry, text]); return true; },
     runResult,
+    quickBarAccess,
+    quickBarRequest,
     expiryMs,
     now: () => 1700000000000,
   });
@@ -276,6 +280,85 @@ test('handle(): privileged renderer operations are never external operations', (
   ctl.destroy();
 });
 
+test('Quick Commands dsh CLI requires grant and connected takeover, validates edits, and never writes terminals', async (t) => {
+  const { validateQuickBarAgentRequest, listQuickBarAgent, applyQuickBarAgentEdit } =
+    await import('../../src/renderer/quickbar-agent.mjs');
+  const { makeCommand, makeGroup } = await import('../../src/renderer/quickbar.mjs');
+  const group = makeGroup('Network');
+  group.commands.push(makeCommand({
+    label: 'Route', text: 'ip route add {{route=10.0.0.0/24}} dev {{dev=eth0}}',
+    appendEnter: true, template: true, scope: 'linux',
+  }));
+  let saved = {
+    version: 1, groups: [group],
+    prefs: { multi: false, groupTitle: true, alpha: false },
+  };
+  let granted = false;
+  const ssh = liveEntry({
+    kind: 'ssh', builtinSsh: true, agentControl: 'ssh', takeover: true,
+    remote: { user: 'u', host: 'host', port: 22 },
+  });
+  const noTakeover = liveEntry({
+    kind: 'ssh', builtinSsh: true, agentControl: 'ssh',
+    remote: { user: 'u', host: 'other', port: 22 },
+  });
+  const { ctl, map, writes } = harness({
+    entries: { [sid(7)]: ssh, [sid(8)]: noTakeover },
+    canInspect: (entry) => entry.takeover === true,
+    quickBarAccess: () => granted,
+    quickBarRequest: async (request) => {
+      const clean = validateQuickBarAgentRequest(request);
+      if (clean.op === 'quick-list') return listQuickBarAgent(saved, clean);
+      const edit = applyQuickBarAgentEdit(saved, clean.operation);
+      saved = edit.state;
+      return { ok: true, result: edit.result, commandCount: saved.groups.reduce((n, g) => n + g.commands.length, 0) };
+    },
+  });
+  ready(ctl, [sid(7), sid(8)]);
+  const dir = await mkTmp();
+  const bridge = await startAgentBridge({
+    tmpDir: dir,
+    onRequest: (request) => ctl.handle(request),
+  });
+  t.after(async () => { ctl.destroy(); await bridge.stop(); });
+  const run = (...args) => execFileP(process.execPath,
+    [CLI, '--connection', bridge.connectionFile, ...args]);
+  const runStdin = (args, input) => execFileStdin(
+    [CLI, '--connection', bridge.connectionFile, ...args], input);
+
+  await assert.rejects(run('quick-list', sid(7)), (error) => {
+    assert.match(error.stdout, /access is disabled/);
+    return true;
+  });
+  granted = true;
+  await assert.rejects(run('quick-list', sid(8)), (error) => {
+    assert.match(error.stdout, /connected takeover/);
+    return true;
+  });
+  const summary = JSON.parse((await run('quick-list', sid(7))).stdout);
+  assert.equal(summary.groups[0].commands[0].text, undefined);
+  const groupSummary = JSON.parse((await run('quick-list', sid(7), '--group', group.id)).stdout);
+  assert.equal(groupSummary.groups.length, 1);
+  assert.equal(groupSummary.groups[0].id, group.id);
+  const detail = JSON.parse((await run('quick-list', sid(7), '--command', group.commands[0].id)).stdout);
+  assert.equal(detail.command.text, group.commands[0].text);
+  assert.equal(detail.command.template, true);
+
+  const update = JSON.stringify({
+    op: 'command-update', commandId: group.commands[0].id,
+    fields: { text: 'ip route add {{route}} dev {{dev=ens33}}', template: true },
+  });
+  const edited = JSON.parse((await runStdin(['quick-edit', sid(7), '--stdin'], update)).stdout);
+  assert.equal(edited.ok, true);
+  assert.equal(saved.groups[0].commands[0].id, group.commands[0].id);
+  assert.equal(saved.groups[0].commands[0].text, 'ip route add {{route}} dev {{dev=ens33}}');
+  await assert.rejects(runStdin(['quick-edit', sid(7), '--stdin'],
+    JSON.stringify({ op: 'command-update', commandId: group.commands[0].id, fields: { template: 1 } })));
+  assert.equal(saved.groups[0].commands[0].template, true, 'invalid edits leave saved state unchanged');
+  assert.equal(writes.length, 0, 'Quick Commands editing never sends terminal input');
+  await assert.rejects(run('quick-list', sid(7), '--group', 'bad/../id'));
+});
+
 // ---------- legacy audit-helper file tests (agent-audit.cjs is no longer
 // wired into the control path; these cover the retained pure helpers only) ----------
 
@@ -355,6 +438,48 @@ if (process.platform !== 'win32') {
       const s = net.createConnection(bridge.endpoint);
       s.on('connect', res); s.on('error', rej);
     }));
+  });
+
+  test('bridge ignores later chunks while the dispatched request replies asynchronously', async (t) => {
+    const dir = await mkTmp();
+    const seen = [];
+    let releaseReply;
+    let markDispatched;
+    const dispatched = new Promise((resolve) => { markDispatched = resolve; });
+    const bridge = await startAgentBridge({
+      tmpDir: dir,
+      onRequest: (req) => {
+        seen.push(req.op);
+        markDispatched();
+        return new Promise((resolve) => { releaseReply = resolve; });
+      },
+    });
+    t.after(() => bridge.stop());
+    const { token } = await readConnectionFile(bridge.connectionFile);
+    const socket = net.createConnection(bridge.endpoint);
+    let response = '';
+    const received = new Promise((resolve, reject) => {
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk) => { response += chunk; });
+      socket.on('close', () => resolve(response));
+      socket.on('error', reject);
+    });
+    await new Promise((resolve, reject) => {
+      socket.once('connect', () => {
+        socket.write(`${JSON.stringify({ v: 1, token, op: 'first' })}\n`, (error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+      socket.once('error', reject);
+    });
+    await dispatched;
+    socket.write(`${JSON.stringify({ v: 1, token, op: 'second' })}\n`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(seen, ['first']);
+    releaseReply({ ok: true, op: 'first' });
+    assert.deepEqual(JSON.parse((await received).trim()), { ok: true, op: 'first' });
+    assert.deepEqual(seen, ['first']);
   });
 }
 

@@ -77,6 +77,21 @@ contextBridge.exposeInMainWorld('harbor', {
     }
     return ipcRenderer.invoke(IPC.AGENT_REVIEW, id, action);
   },
+  agentQuickBarAccess: (enabled) => {
+    if (typeof navigator !== 'undefined' && navigator.userActivation
+      && navigator.userActivation.isActive === false) {
+      return Promise.reject(new Error('Quick Commands access requires a user gesture'));
+    }
+    return ipcRenderer.invoke(IPC.AGENT_QUICKBAR_ACCESS, enabled === true);
+  },
+  agentQuickBarWrite: (requestId, state) => ipcRenderer.invoke(IPC.AGENT_QUICKBAR_WRITE, requestId, state),
+  agentQuickBarReply: (requestId, result) => ipcRenderer.send(IPC.AGENT_QUICKBAR_REPLY, requestId, result),
+  onAgentQuickBarRequest: (cb) => {
+    if (typeof cb !== 'function') throw new Error('callback required');
+    const receive = (_event, requestId, request) => cb(requestId, request);
+    ipcRenderer.on(IPC.AGENT_QUICKBAR_REQUEST, receive);
+    return () => ipcRenderer.removeListener(IPC.AGENT_QUICKBAR_REQUEST, receive);
+  },
   onAgentChanged: (cb) => {
     if (typeof cb !== 'function') throw new Error('callback required');
     const fn = () => cb();
