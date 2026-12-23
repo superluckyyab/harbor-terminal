@@ -291,6 +291,20 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   await cdp('Input.insertText', { text: '[' });
   await waitFor('invalid regex clears markers', () => evaluate(
     `${count} === 'Invalid regex' && !document.querySelector('.search-hits')`));
+  await trustedClick('#search-regex');
+  for (const text of ['line500', 'line50']) {
+    await evaluate(`document.getElementById('search-input').select()`);
+    await cdp('Input.insertText', { text });
+    await trustedClick('#search-add');
+  }
+  assert.equal(await evaluate(`new Set([...document.querySelectorAll('.search-chip')]
+    .map(c => c.style.getPropertyValue('--chip-color'))).size`), 2, 'search terms get distinct colors');
+  await waitFor('pinned terms highlight without an active query', () => evaluate(
+    `!!document.querySelector('.pane.active .search-hits .xterm-find-result-decoration')`));
+  await trustedClick('.search-chip-remove');
+  await trustedClick('.search-chip-remove');
+  await waitFor('removed terms clear their highlights', () => evaluate(
+    `!document.querySelector('.search-chip') && !document.querySelector('.search-hits')`));
   await trustedClick('#search-close');
 
   // ---- terminal right-click properties menu ----
@@ -452,14 +466,11 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   await evaluate(`${byId('dock-tab-agent')}.click()`);
   await waitFor('agent dock visible', () => evaluate(
     `!document.getElementById('agent-box').hidden`));
-  assert.equal(await evaluate(`document.getElementById('agent-toggle').getAttribute('aria-checked')`),
-    'false', 'agent bridge starts disabled');
+  await waitFor('agent bridge starts enabled', () => evaluate(
+    `document.getElementById('agent-toggle').getAttribute('aria-checked') === 'true'`), 15000);
   const agentIdle = () => evaluate(`document.getElementById('agent-pending').hidden
     && !document.getElementById('agent-history') && !document.getElementById('agent-msg').textContent`);
   assert.equal(await agentIdle(), true, 'idle panel shows no instructions, pending rows or history');
-  await trustedClick('#agent-toggle');
-  await waitFor('agent bridge enabled', () => evaluate(
-    `document.getElementById('agent-toggle').getAttribute('aria-checked') === 'true'`), 15000);
   const agentState = await evaluate(`window.harbor.agentState()`);
   const { cliPath, connectionFile: connFile } = agentState;
   assert.ok(connFile && cliPath, 'agent state exposes cliPath + connection file');

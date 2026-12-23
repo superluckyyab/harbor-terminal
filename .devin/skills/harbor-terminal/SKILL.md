@@ -5,7 +5,7 @@ description: Find open Harbor Terminal sessions, inspect user-authorized SSH, Po
 
 # Harbor Terminal
 
-Use this skill for routine, authorized work on a terminal the user opened in Harbor. The user must enable **Local CLI** in Harbor's **Agent** panel. Run the companion `harbor-agent.cjs` using Node.js on the same machine, OS, and user account as Harbor. It is next to this `SKILL.md` in the downloaded folder. Use the skill's resource base to resolve its absolute path.
+Use this skill for routine, authorized work on a terminal the user opened in Harbor. **Local CLI** in Harbor's **Agent** panel must be on; it is on by default when Harbor opens. Run the companion `harbor-agent.cjs` using Node.js on the same machine, OS, and user account as Harbor. It is next to this `SKILL.md` in the downloaded folder. Use the skill's resource base to resolve its absolute path.
 
 ## Discover and select a terminal
 
@@ -32,9 +32,9 @@ The grant belongs to that terminal only. During automatic built-in SSH recovery,
 ## Read and edit Quick Commands
 
 Quick Commands are not terminal commands. Before using dsh Quick Commands,
-the user must explicitly check **Allow dsh to read and edit Quick Commands**
-in the Quick Bar options menu. That memory-only grant resets when Harbor locks
-or Local CLI is disabled. Each request also requires the exact `SESSION_ID`
+the user must explicitly check **Allow dsh access** in the Quick Bar options
+menu. That choice is saved across restarts, but has no effect while Harbor is
+locked or Local CLI is off. Each request also requires the exact `SESSION_ID`
 to have a connected, user-started takeover. Never infer permission from
 another session's takeover. These operations only read or change Harbor's
 Quick Commands data; they never write to or execute commands in a terminal.

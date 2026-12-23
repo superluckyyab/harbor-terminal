@@ -690,6 +690,7 @@ const agentIpc = registerAgentIpc({
   sftpTransfers,
   entryTextWrite,
   getQuickBarStore: storageIpc.getQuickBarStore,
+  getAgentPrefsFile: () => path.join(app.getPath('userData'), 'agent-prefs.v1.json'),
 });
 
 function abortSftpTransfer(wcId, sessionId = null) {
@@ -1864,9 +1865,11 @@ function publishLockState(state) {
     }
     if (sshPrompt) { try { sshPrompt.finish(null); } catch { /* gone */ } }
     // The agent bridge never outlives a lock: synchronous cut-off now,
-    // no stale descriptor, no pending proposals, no auto-restore.
+    // no stale descriptor, no pending proposals.
     agentIpc.disableSync();
     agentIpc.notifyChanged();
+  } else {
+    void agentIpc.restoreAfterUnlock();
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
@@ -1897,8 +1900,12 @@ app.whenReady().then(async () => {
   createWindow();
   // Boot-locked: force opaque + publish authoritative state immediately.
   if (screenLock && screenLock.state().locked) publishLockState(screenLock.state());
+  else void agentIpc.enable();
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+      if (!screenLock || !screenLock.state().locked) void agentIpc.restoreAfterUnlock();
+    }
   });
 });
 

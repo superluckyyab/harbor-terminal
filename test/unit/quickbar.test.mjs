@@ -5,7 +5,8 @@ import {
   MAX_TEXT, MAX_STORE_CHARS, MAX_TEMPLATE_FIELDS, MAX_TEMPLATE_VALUE,
   loadQuickBar, saveQuickBar, sanitizeQuickBar, validateQuickBar,
   makeGroup, makeCommand, commandCount, commandsForSystem, emptyQuickBar,
-  parseQuickBarTemplate, resolveQuickBarTemplate,
+  parseQuickBarTemplate, resolveQuickBarTemplate, validateStoredQuickBar,
+  applyQuickBarCommandEdit, resolveQuickBarCommandText, isActiveCommandHistoryEntry,
 } from '../../src/renderer/quickbar.mjs';
 import { createQuickBar, initializeQuickBarStore } from '../../src/renderer/quickbar-ui.mjs';
 
@@ -246,7 +247,106 @@ test('Quick Bar menu switches between empty groups and All groups mode', async (
   }
 });
 
-test('template send modal previews fields and preserves literal user values', async () => {
+test('command edits keep the five newest distinct versions and survive validation', () => {
+  let cmd = makeCommand({ label: 'Route', text: 'route add dev {{dev=eth0}} gw {{gw}}', template: true });
+  assert.throws(() => resolveQuickBarCommandText(cmd), /"gw" is required/);
+  cmd = applyQuickBarCommandEdit({ ...cmd, currentValues: { gw: '10.0.0.1' } }, { values: { dev: 'eth1', gw: '10.0.0.1' } });
+  assert.equal(resolveQuickBarCommandText(cmd), 'route add dev eth1 gw 10.0.0.1');
+  assert.deepEqual(cmd.history.map((h) => h.values.dev), ['eth1', 'eth0']);
+  for (let i = 2; i < 8; i++) cmd = applyQuickBarCommandEdit(cmd, { values: { dev: `eth${i}`, gw: '10.0.0.1' } });
+  assert.deepEqual(cmd.history.map((h) => h.values.dev), ['eth7', 'eth6', 'eth5', 'eth4', 'eth3']);
+  cmd = applyQuickBarCommandEdit(cmd, cmd.history[2]);
+  assert.deepEqual(cmd.history.map((h) => h.values.dev), ['eth5', 'eth7', 'eth6', 'eth4', 'eth3']);
+  assert.equal(isActiveCommandHistoryEntry(cmd, cmd.history[0]), true);
+  assert.equal(isActiveCommandHistoryEntry(cmd, cmd.history[1]), false);
+  const store = { version: 1, groups: [{ ...makeGroup('g'), commands: [cmd] }], prefs: emptyQuickBar().prefs };
+  assert.deepEqual(validateStoredQuickBar(JSON.parse(JSON.stringify(store))).groups[0].commands[0], cmd);
+
+  const literal = applyQuickBarCommandEdit(makeCommand({ label: 'l', text: 'ping a' }), { text: 'ping b' });
+  assert.equal(literal.text, 'ping b');
+  assert.deepEqual(literal.history, [{ text: 'ping b' }, { text: 'ping a' }]);
+  assert.throws(() => applyQuickBarCommandEdit(literal, { text: ' ' }), /needs text/);
+});
+
+test('click sends saved values; right-click edits, lists history above a divider, and never sends', async () => {
+  const previousDocument = globalThis.document;
+  const previousStorage = globalThis.localStorage;
+  const dom = fakeQuickBarDom();
+  globalThis.document = dom.document;
+  globalThis.localStorage = memStorage();
+  const group = makeGroup('Network');
+  group.commands.push(makeCommand({ label: 'Route', text: 'route add dev {{dev=eth0}}', template: true }));
+  let disk = { version: 1, groups: [group], prefs: { multi: false, groupTitle: true, alpha: false } };
+  const live = {
+    id: 'target1234', nameSpan: { textContent: 'SSH' }, sessionReady: true,
+    kind: 'ssh', disposed: false, exited: false, localMode: false, readOnly: false,
+  };
+  let current = live;
+  const writes = [];
+  let menu;
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const button = () => dom.$('qb-buttons').children[0];
+  const labels = () => menu.map((item) => item.label ?? item);
+  try {
+    const quickBar = createQuickBar({
+      $: dom.$,
+      quickBarApi: {
+        async readQuickBar() { return disk; },
+        async writeQuickBar(value) { disk = value; return value; },
+      },
+      setStatus() {},
+      promptDialog: async () => assert.fail('no review without Enter'),
+      showMenu: (_x, _y, items) => { menu = items; },
+      target: () => current,
+      effectiveSystem: () => 'generic',
+      write: async (_id, text) => { writes.push(text); return true; },
+    });
+    await quickBar.reload();
+    quickBar.setVisible(true, { announce: false });
+    button().click();
+    await tick();
+    assert.deepEqual(writes, ['route add dev eth0']);
+
+    // Editing works even while no terminal can receive the command.
+    current = null;
+    quickBar.renderBar();
+    assert.equal(button().getAttribute('aria-disabled'), 'true');
+    button().emit('contextmenu');
+    assert.deepEqual(labels(), ['Edit Command…']);
+    menu[0].action();
+    const input = dom.$('qbf-fields').children[0].children[1];
+    assert.equal(input.value, 'eth0');
+    input.value = 'eth1';
+    input.emit('input');
+    assert.equal(dom.$('qbf-preview').value, JSON.stringify('route add dev eth1'));
+    dom.$('qbf-send').click();
+    await tick();
+    assert.equal(dom.$('qb-fields-dialog').open, false);
+    assert.equal(disk.groups[0].commands[0].text, 'route add dev {{dev=eth0}}');
+    assert.equal(writes.length, 1);
+
+    current = live;
+    quickBar.renderBar();
+    button().click();
+    await tick();
+    assert.equal(writes.at(-1), 'route add dev eth1');
+    button().emit('contextmenu');
+    assert.deepEqual(labels(), ['✓ dev=eth1', 'dev=eth0', 'sep', 'Edit Command…']);
+    menu[1].action();
+    await tick();
+    assert.equal(writes.length, 2, 'picking a version does not send');
+    button().click();
+    await tick();
+    assert.equal(writes.at(-1), 'route add dev eth0');
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+    if (previousStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = previousStorage;
+  }
+});
+
+test('template editor previews fields and preserves literal user values', async () => {
   const previousDocument = globalThis.document;
   const previousStorage = globalThis.localStorage;
   const dom = fakeQuickBarDom();
@@ -273,21 +373,23 @@ test('template send modal previews fields and preserves literal user values', as
         async writeQuickBar(value) { return value; },
       },
       setStatus() {},
-      promptDialog: async () => { assert.fail('template modal is the only send review'); },
+      promptDialog: async () => { assert.fail('no review without Enter'); },
+      showMenu: (_x, _y, items) => items.at(-1).action(),
       target: () => target,
       effectiveSystem: () => 'generic',
       write: async (id, text) => { writes.push([id, text]); return true; },
     });
     await quickBar.reload();
     quickBar.setVisible(true, { announce: false });
-    dom.$('qb-buttons').children[0].click();
-    await new Promise((resolve) => setImmediate(resolve));
+    dom.$('qb-buttons').children[0].emit('contextmenu');
     assert.equal(dom.$('qb-fields-dialog').open, true);
     const input = dom.$('qbf-fields').children[0].children[1];
     input.value = '\\n';
     input.emit('input');
     assert.equal(dom.$('qbf-preview').value, JSON.stringify('echo \\n'));
     dom.$('qbf-send').click();
+    await new Promise((resolve) => setImmediate(resolve));
+    dom.$('qb-buttons').children[0].click();
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(writes, [['target1234', 'echo \\n']]);
     assert.equal(dom.$('qb-fields-dialog').open, false);
@@ -388,7 +490,7 @@ test('dsh Quick Commands request grant, write, busy gates, and refreshes menu', 
   }
 });
 
-test('template modal target change prevents a send', async () => {
+test('target change during template send review prevents a send', async () => {
   const previousDocument = globalThis.document;
   const previousStorage = globalThis.localStorage;
   const dom = fakeQuickBarDom();
@@ -409,6 +511,7 @@ test('template modal target change prevents a send', async () => {
   });
   const firstTarget = target('target1234');
   let currentTarget = firstTarget;
+  let reviews = 0;
   const writes = [];
   try {
     const quickBar = createQuickBar({
@@ -418,7 +521,7 @@ test('template modal target change prevents a send', async () => {
         async writeQuickBar(value) { return value; },
       },
       setStatus() {},
-      promptDialog: async () => { assert.fail('template dialog is the only send review'); },
+      promptDialog: async () => { reviews += 1; currentTarget = target('target5678'); return true; },
       target: () => currentTarget,
       effectiveSystem: () => 'generic',
       write: async (...args) => { writes.push(args); return true; },
@@ -427,12 +530,8 @@ test('template modal target change prevents a send', async () => {
     quickBar.setVisible(true, { announce: false });
     dom.$('qb-buttons').children[0].click();
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(dom.$('qb-fields-dialog').open, true);
-    currentTarget = target('target5678');
-    dom.$('qbf-send').click();
-    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(reviews, 1);
     assert.deepEqual(writes, []);
-    assert.equal(dom.$('qb-fields-dialog').open, false);
   } finally {
     if (previousDocument === undefined) delete globalThis.document;
     else globalThis.document = previousDocument;

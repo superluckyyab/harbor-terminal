@@ -6,9 +6,9 @@ receive per-command proposals that still require review in Harbor.
 
 ## Set up the skill once
 
-1. Open **Agent** in the lower group of Harbor's left sidebar and switch
-   **Local CLI** on. The switch is a real user gesture; the bridge never
-   starts on its own.
+1. **Local CLI** is on each time Harbor opens (after unlocking, if Screen
+   Lock is set). Open **Agent** in the lower group of Harbor's left sidebar
+   to switch it off until the next start. It never starts a takeover.
 2. Choose **Download Skill…** and pick the folder that holds your dsh
    skills — `~/.dsh/skills` or `$DSH_HOME/skills`. Harbor creates a new
    `harbor-terminal` folder inside it containing `SKILL.md` and the
@@ -222,9 +222,9 @@ minutes and is removed when the session or Local CLI is revoked.
 ## Read and edit Quick Commands
 
 Quick Commands are separate from terminal execution. In the Quick Bar options
-menu, explicitly enable **Allow dsh to read and edit Quick Commands**. This
-grant is memory-only and is cleared when Harbor locks or Local CLI is
-disabled. Each request also requires the exact target session to have a
+menu, explicitly enable **Allow dsh access**. This choice is saved across
+restarts until you clear it, but has no effect while Harbor is locked or
+Local CLI is off. Each request also requires the exact target session to have a
 connected, user-started takeover. Quick Commands operations never write to a
 terminal or execute a command.
 

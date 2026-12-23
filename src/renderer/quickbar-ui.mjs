@@ -10,7 +10,9 @@ import {
   ICONS, COMMAND_SCOPES,
   sanitizeQuickBar, validateQuickBar, validateStoredQuickBar, makeGroup, makeCommand,
   commandCount, commandsForSystem, emptyQuickBar,
-  parseQuickBarTemplate, validateQuickBarTemplate, resolveQuickBarTemplate,
+  parseQuickBarTemplate, validateQuickBarTemplate,
+  effectiveCommandValues, resolveQuickBarCommandText, applyQuickBarCommandEdit,
+  isActiveCommandHistoryEntry, formatCommandHistoryLabel,
 } from './quickbar.mjs';
 import { applyQuickBarAgentEdit, listQuickBarAgent, validateQuickBarAgentRequest } from './quickbar-agent.mjs';
 import { interpretEscapes, needsSendReview } from './terminal-text.mjs';
@@ -218,12 +220,22 @@ export function createQuickBar(deps) {
         b.dataset.cmdId = cmd.id;
         b.textContent = `${cmd.icon ? `${cmd.icon} ` : ''}${cmd.label}`;
         const scoped = cmd.scope === 'any' || cmd.scope === sys;
-        b.title = `${cmd.text.length > 80 ? `${cmd.text.slice(0, 80)}…` : cmd.text}`
+        let shown = cmd.text;
+        try { shown = resolveQuickBarCommandText({ ...cmd, escapes: false }); } catch { /* required value not set yet */ }
+        b.title = `${shown.length > 80 ? `${shown.slice(0, 80)}…` : shown}`
           + `\n(scope: ${SCOPE_LABELS[cmd.scope] || cmd.scope})`
+          + '\nRight-click to edit or pick a recent version'
           + (scoped ? '' : `\nUnavailable for the target system (${sys})`);
-        b.disabled = !scoped || !liveT;
+        // aria-disabled, not disabled: a disabled button swallows the
+        // right-click that opens its edit menu. sendCommand re-checks both.
+        b.setAttribute('aria-disabled', String(!scoped || !liveT));
         if (!liveT) b.title += '\nNo live target — focus a terminal first.';
         b.addEventListener('click', () => { void sendCommand(cmd.id); });
+        b.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          openCommandMenu(cmd.id, e.clientX, e.clientY);
+        });
         buttonsHost.appendChild(b);
       }
     }
@@ -258,10 +270,10 @@ export function createQuickBar(deps) {
       if (!result || result.ok !== true) throw new Error(result?.error || 'Local CLI access is unavailable');
       syncAgentAccess(result.enabled);
       setStatus(result.enabled
-        ? 'dsh can read and edit Quick Commands until Harbor locks or Local CLI is disabled.'
+        ? 'dsh can read and edit Quick Commands from a terminal it controls. This choice is remembered.'
         : 'dsh Quick Commands access disabled.');
     } catch (error) {
-      syncAgentAccess(false);
+      syncAgentAccess(agentQuickBarAccess);
       setStatus(`Quick Commands dsh access was not changed: ${errorDetail(error)}.`, true);
     }
   });
@@ -353,13 +365,70 @@ export function createQuickBar(deps) {
     resolve?.(result);
   }
 
-  function showCommandFields(cmd, targetName) {
-    const fields = parseQuickBarTemplate(cmd.text);
+  // Right-click menu: recent versions first, a divider, then Edit.
+  function openCommandMenu(id, x, y) {
+    const cmd = findCommand(id);
+    if (!cmd || isLocked()) return;
+    const items = (cmd.history || []).map((entry) => ({
+      label: `${isActiveCommandHistoryEntry(cmd, entry) ? '✓ ' : ''}${formatCommandHistoryLabel(cmd, entry)}`,
+      action: () => { void saveCommandEdit(id, entry); },
+    }));
+    if (items.length) items.push('sep');
+    items.push({ label: 'Edit Command…', action: () => { void editCommand(id); } });
+    deps.showMenu?.(x, y, items);
+  }
+
+  function editBlocked() {
+    if (isLocked()) return true;
+    if (!saving && !agentRequestBusy && !dlg.open && !$('qb-fields-dialog').open) return false;
+    setStatus('Quick Commands are busy. Try again in a moment.', true);
+    return true;
+  }
+
+  async function editCommand(id) {
+    const cmd = findCommand(id);
+    if (!cmd || editBlocked()) return;
+    const edit = await showCommandEditor(cmd);
+    if (edit) await saveCommandEdit(id, edit);
+  }
+
+  async function saveCommandEdit(id, edit) {
+    if (editBlocked()) return;
+    saving = true;
+    try {
+      const next = JSON.parse(JSON.stringify(store));
+      const group = next.groups.find((g) => g.commands.some((c) => c.id === id));
+      if (!group) throw new Error('the command no longer exists');
+      const index = group.commands.findIndex((c) => c.id === id);
+      group.commands[index] = applyQuickBarCommandEdit(group.commands[index], edit);
+      const clean = validateStoredQuickBar(next);
+      savePromise = Promise.resolve().then(() => api.writeQuickBar(clean));
+      const saved = validateStoredQuickBar(await savePromise);
+      if (isLocked()) {
+        reloadAfterLock = true;
+        initialized = false;
+        return;
+      }
+      store = saved;
+      renderBar();
+      setStatus(`Updated "${group.commands[index].label}". Click it to send.`);
+    } catch (error) {
+      setStatus(`Quick Command was not changed: ${errorDetail(error)}.`, true);
+    } finally {
+      saving = false;
+      savePromise = null;
+    }
+  }
+
+  // Resolves to { values } for template fields, { text } otherwise, or null.
+  function showCommandEditor(cmd) {
+    const fields = cmd.template ? parseQuickBarTemplate(cmd.text) : [];
+    const current = effectiveCommandValues(cmd);
     const fieldDlg = $('qb-fields-dialog');
     const fieldsHost = $('qbf-fields');
     const preview = $('qbf-preview');
     const warning = $('qbf-warning');
-    $('qbf-target').textContent = `Send to ${targetName}:`;
+    $('qbf-target').textContent = `${cmd.label} — saving does not send.`;
     const error = $('qbf-error');
     const send = $('qbf-send');
     const inputs = new Map();
@@ -367,22 +436,27 @@ export function createQuickBar(deps) {
     error.textContent = '';
     warning.hidden = true;
     send.disabled = false;
-    for (const field of fields) {
+    const addInput = (name, tag, value, maxLength, required) => {
       const label = document.createElement('label');
       label.className = 'qbf-field';
       const caption = document.createElement('span');
-      caption.textContent = `${field.name}${field.required ? ' *' : ''}`;
-      const input = document.createElement('input');
-      input.type = 'text';
-      input.maxLength = MAX_TEMPLATE_VALUE;
-      input.value = field.defaultValue;
-      input.required = field.required;
-      input.setAttribute('aria-label', field.name);
+      caption.textContent = `${name}${required ? ' *' : ''}`;
+      const input = document.createElement(tag);
+      if (tag === 'input') input.type = 'text';
+      input.maxLength = maxLength;
+      input.value = value;
+      input.required = required;
+      input.spellcheck = false;
+      input.setAttribute('aria-label', name);
       label.appendChild(caption);
       label.appendChild(input);
       fieldsHost.appendChild(label);
-      inputs.set(field.name, input);
+      inputs.set(name, input);
+    };
+    for (const field of fields) {
+      addInput(field.name, 'input', current[field.name], MAX_TEMPLATE_VALUE, field.required);
     }
+    if (!fields.length) addInput('Command', 'textarea', cmd.text, MAX_TEXT, false);
 
     return new Promise((resolve) => {
       let settled = false;
@@ -406,21 +480,23 @@ export function createQuickBar(deps) {
         if (fieldDlg.open) fieldDlg.close();
         resolve(value);
       };
-      const values = () => Object.fromEntries([...inputs].map(([name, input]) => [name, input.value]));
-      let resolvedText = null;
+      const readEdit = () => (fields.length
+        ? { values: Object.fromEntries([...inputs].map(([name, input]) => [name, input.value])) }
+        : { text: inputs.get('Command').value });
+      let validEdit = null;
       const updatePreview = () => {
         try {
-          const text = resolveQuickBarTemplate(cmd.text, values(), cmd.escapes);
-          if (text.length > MAX_TEXT) throw new Error(`Resolved command must be at most ${MAX_TEXT} characters`);
+          const edit = readEdit();
+          const text = resolveQuickBarCommandText(applyQuickBarCommandEdit(cmd, edit));
           const payload = text + (cmd.appendEnter ? '\r' : '');
-          resolvedText = text;
+          validEdit = edit;
           preview.value = JSON.stringify(payload);
           error.textContent = '';
           error.hidden = true;
           warning.hidden = !needsSendReview(payload);
           send.disabled = false;
         } catch (e) {
-          resolvedText = null;
+          validEdit = null;
           preview.value = '';
           error.textContent = e.message;
           error.hidden = false;
@@ -430,7 +506,7 @@ export function createQuickBar(deps) {
       };
       const onSend = () => {
         updatePreview();
-        if (resolvedText !== null) finish(resolvedText);
+        if (validEdit) finish(validEdit);
       };
       const onCancel = () => finish(null);
       const onCancelEvent = (event) => { event.preventDefault(); onCancel(); };
@@ -461,26 +537,10 @@ export function createQuickBar(deps) {
       return;
     }
     let text;
-    let fieldsReviewed = false;
     try {
-      if (cmd.template) {
-        const fields = validateQuickBarTemplate(cmd.text, cmd.escapes);
-        if (fields.length) {
-          text = await showCommandFields(cmd, t.nameSpan.textContent);
-          if (text === null) return;
-          fieldsReviewed = true;
-          if (!scopeOk(cmd)) {
-            setStatus(`Quick Bar: "${cmd.label}" is now out of scope — nothing sent.`, true);
-            return;
-          }
-        } else {
-          text = resolveQuickBarTemplate(cmd.text, {}, cmd.escapes);
-        }
-      } else {
-        text = cmd.escapes ? interpretEscapes(cmd.text) : cmd.text;
-      }
+      text = resolveQuickBarCommandText(cmd);
     } catch (err) {
-      setStatus(`Quick Bar: ${err.message}`, true);
+      setStatus(`Quick Bar: ${err.message} — right-click "${cmd.label}" to edit it.`, true);
       return;
     }
     if (text.length > MAX_TEXT) {
@@ -492,7 +552,7 @@ export function createQuickBar(deps) {
     const targetName = t.nameSpan.textContent;
     // Any payload that can submit/run (line break or control code) is
     // reviewed before it leaves the renderer.
-    if (needsSendReview(text) && !fieldsReviewed) {
+    if (needsSendReview(text)) {
       const preview = text.length > 120 ? `${text.slice(0, 120)}…` : text;
       const go = await promptDialog({
         title: 'Send Command',
@@ -633,6 +693,7 @@ export function createQuickBar(deps) {
   function commitEditor() {
     const c = currentCommand();
     if (!draft || !c) return;
+    const { text, template, escapes } = c;
     c.label = $('qbm-label').value;
     c.icon = $('qbm-icon').value;
     c.text = $('qbm-text').value;
@@ -641,6 +702,13 @@ export function createQuickBar(deps) {
     c.appendEnter = typ.endsWith('-enter');
     c.template = $('qbm-template').checked;
     c.scope = $('qbm-scope').value;
+    // Saved values and versions only fit the definition they came from.
+    if (c.template !== template || c.escapes !== escapes || (c.template && c.text !== text)) {
+      delete c.currentValues;
+      delete c.history;
+    } else if (!c.appendEnter && c.history) {
+      c.history = c.history.filter((entry) => entry.values || entry.text.trim());
+    }
   }
 
   // Friendly validation on top of the storage validator: catch the

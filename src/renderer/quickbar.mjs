@@ -13,6 +13,7 @@ export const MAX_LABEL = 64;
 export const MAX_TEXT = 4096;        // serialized authored text per command
 export const MAX_TEMPLATE_FIELDS = 32;
 export const MAX_TEMPLATE_VALUE = 1024;
+export const MAX_COMMAND_HISTORY = 5;
 export const MAX_STORE_CHARS = 128 * 1024; // aggregate serialized cap
 
 // Fixed set of original safe glyphs; '' means no icon.
@@ -185,12 +186,217 @@ function cleanId(v) {
   return typeof v === 'string' && /^[0-9a-zA-Z_-]{1,64}$/.test(v) ? v : null;
 }
 
+function cleanCurrentValues(raw, fieldNames, strict) {
+  if (raw === undefined) return {};
+  if (!isPlainObject(raw)) {
+    if (strict) throw new Error('Saved Quick Command values must be an object');
+    return {};
+  }
+  const values = {};
+  for (const [name, value] of Object.entries(raw)) {
+    if (!fieldNames.has(name) || typeof value !== 'string'
+        || value.length > MAX_TEMPLATE_VALUE || /[\x00\r\n]/.test(value)) {
+      if (strict) throw new Error(`Invalid saved value for Quick Command field "${name}"`);
+      continue;
+    }
+    values[name] = value;
+  }
+  return values;
+}
+
+function cleanCommandEditState(command, source, strict) {
+  const raw = { currentValues: source.currentValues, history: source.history };
+  delete command.currentValues;
+  delete command.history;
+  let fields = [];
+  if (command.template) fields = parseQuickBarTemplate(command.text);
+  const hasFields = command.template && fields.length > 0;
+  const fieldNames = new Set(fields.map((field) => field.name));
+  const currentValues = hasFields
+    ? cleanCurrentValues(raw.currentValues, fieldNames, strict)
+    : {};
+  if (!hasFields && raw.currentValues !== undefined
+      && isPlainObject(raw.currentValues) && Object.keys(raw.currentValues).length > 0 && strict) {
+    throw new Error('Saved field values require template fields');
+  }
+
+  let entries = raw.history;
+  if (entries === undefined) entries = [];
+  if (!Array.isArray(entries)) {
+    if (strict) throw new Error('Quick Command history must be a list');
+    entries = [];
+  }
+  if (entries.length > MAX_COMMAND_HISTORY && strict) {
+    throw new Error(`At most ${MAX_COMMAND_HISTORY} recent edits per command`);
+  }
+  const history = [];
+  const seen = new Set();
+  for (const entry of entries.slice(0, MAX_COMMAND_HISTORY)) {
+    try {
+      if (!isPlainObject(entry)) throw new Error('History entry must be an object');
+      let clean;
+      if (hasFields) {
+        if (Object.keys(entry).length !== 1 || !Object.hasOwn(entry, 'values')) {
+          throw new Error('Template history entry must contain only values');
+        }
+        const values = cleanCurrentValues(entry.values, fieldNames, true);
+        resolveQuickBarTemplate(command.text, values, command.escapes);
+        const normalized = {};
+        for (const field of fields) {
+          normalized[field.name] = Object.hasOwn(values, field.name) ? values[field.name] : field.defaultValue;
+        }
+        clean = { values: normalized };
+      } else {
+        if (Object.keys(entry).length !== 1 || !Object.hasOwn(entry, 'text')) {
+          throw new Error('Literal history entry must contain only text');
+        }
+        const text = cleanText(entry.text);
+        if (!command.appendEnter && text.trim() === '') {
+          throw new Error('History command text cannot be empty');
+        }
+        if (command.template) validateQuickBarTemplate(text, command.escapes);
+        else if (command.escapes) interpretEscapes(text);
+        clean = { text };
+      }
+      const key = JSON.stringify(clean);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      history.push(clean);
+    } catch (error) {
+      if (strict) throw error;
+    }
+  }
+  if (Object.keys(currentValues).length) command.currentValues = currentValues;
+  if (history.length) command.history = history;
+  return command;
+}
+
+export function effectiveCommandValues(command) {
+  if (!isPlainObject(command) || !command.template) return {};
+  const fields = parseQuickBarTemplate(command.text);
+  const raw = isPlainObject(command.currentValues) ? command.currentValues : {};
+  const out = {};
+  for (const field of fields) {
+    out[field.name] = Object.hasOwn(raw, field.name) && typeof raw[field.name] === 'string'
+      ? raw[field.name]
+      : field.defaultValue;
+  }
+  return out;
+}
+
+export function resolveQuickBarCommandText(command) {
+  if (!isPlainObject(command)) throw new Error('Command must be an object');
+  if (command.template) {
+    return resolveQuickBarTemplate(command.text, effectiveCommandValues(command), command.escapes);
+  }
+  return command.escapes ? interpretEscapes(command.text) : command.text;
+}
+
+function snapshotCommandState(command, fields) {
+  if (command.template && fields.length > 0) {
+    return { values: effectiveCommandValues(command) };
+  }
+  return { text: command.text };
+}
+
+export function isActiveCommandHistoryEntry(command, entry) {
+  if (!isPlainObject(command) || !isPlainObject(entry)) return false;
+  const fields = command.template ? parseQuickBarTemplate(command.text) : [];
+  if (command.template && fields.length > 0) {
+    if (!isPlainObject(entry.values)) return false;
+    const current = effectiveCommandValues(command);
+    return fields.every((field) => {
+      const candidate = Object.hasOwn(entry.values, field.name) ? entry.values[field.name] : field.defaultValue;
+      return current[field.name] === candidate;
+    });
+  }
+  return typeof entry.text === 'string' && entry.text === command.text;
+}
+
+export function formatCommandHistoryLabel(command, entry, maxChars = 48) {
+  const fields = command.template ? parseQuickBarTemplate(command.text) : [];
+  let raw;
+  if (command.template && fields.length > 0 && isPlainObject(entry?.values)) {
+    raw = fields.map((field) => {
+      const val = Object.hasOwn(entry.values, field.name) ? entry.values[field.name] : field.defaultValue;
+      return `${field.name}=${val}`;
+    }).join(', ');
+  } else {
+    raw = String(entry?.text ?? '').replace(/\r\n|\r|\n/g, ' ↵ ');
+  }
+  const chars = Array.from(raw);
+  return chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : raw;
+}
+
+export function applyQuickBarCommandEdit(command, edit) {
+  if (!isPlainObject(command) || !isPlainObject(edit)) {
+    throw new Error('Command edit requires a command and edit payload');
+  }
+  const next = JSON.parse(JSON.stringify(command));
+  const fields = next.template ? parseQuickBarTemplate(next.text) : [];
+  const hasFields = next.template && fields.length > 0;
+  const fieldNames = new Set(fields.map((field) => field.name));
+  const previous = snapshotCommandState(next, fields);
+  let targetEntry;
+  if (hasFields) {
+    const cleaned = cleanCurrentValues(edit.values, fieldNames, true);
+    const normalized = {};
+    for (const field of fields) {
+      normalized[field.name] = Object.hasOwn(cleaned, field.name) ? cleaned[field.name] : field.defaultValue;
+    }
+    resolveQuickBarTemplate(next.text, normalized, next.escapes);
+    const storedOverrides = {};
+    for (const field of fields) {
+      if (normalized[field.name] !== field.defaultValue) {
+        storedOverrides[field.name] = normalized[field.name];
+      }
+    }
+    if (Object.keys(storedOverrides).length > 0) next.currentValues = storedOverrides;
+    else delete next.currentValues;
+    targetEntry = { values: normalized };
+  } else {
+    const text = cleanText(edit.text);
+    if (!next.appendEnter && text.trim() === '') {
+      throw new Error(`Command "${next.label}" needs text or Append Enter`);
+    }
+    if (next.template) validateQuickBarTemplate(text, next.escapes);
+    else if (next.escapes) interpretEscapes(text);
+    next.text = text;
+    delete next.currentValues;
+    if (next.template && parseQuickBarTemplate(text).length > 0) {
+      // Fields were just introduced: earlier whole-text versions no longer fit.
+      delete next.history;
+      return cleanCommandEditState(next, next, true);
+    }
+    targetEntry = { text };
+  }
+
+  const existingHistory = Array.isArray(next.history) ? next.history : [];
+  const changed = JSON.stringify(targetEntry) !== JSON.stringify(previous);
+  if (changed || existingHistory.length > 0) {
+    const candidates = existingHistory.length > 0
+      ? [targetEntry, ...existingHistory]
+      : [targetEntry, previous];
+    const deduped = [];
+    const seen = new Set();
+    for (const item of candidates) {
+      const key = JSON.stringify(item);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(item);
+      if (deduped.length >= MAX_COMMAND_HISTORY) break;
+    }
+    next.history = deduped;
+  }
+  return cleanCommandEditState(next, next, true);
+}
+
 export function makeGroup(name) {
   return { id: crypto.randomUUID(), name: cleanGroupName(name), commands: [] };
 }
 
 export function makeCommand(fields = {}) {
-  return {
+  const command = {
     id: fields.id && cleanId(fields.id) ? fields.id : crypto.randomUUID(),
     label: cleanLabel(fields.label || 'command'),
     icon: cleanIcon(fields.icon),
@@ -200,6 +406,9 @@ export function makeCommand(fields = {}) {
     scope: cleanScope(fields.scope),
     template: fields.template === true,
   };
+  if (Object.hasOwn(fields, 'currentValues')) command.currentValues = fields.currentValues;
+  if (Object.hasOwn(fields, 'history')) command.history = fields.history;
+  return command;
 }
 
 export function commandCount(store) {
@@ -230,7 +439,8 @@ export function validateQuickBar(draft) {
     if (total > MAX_COMMANDS) throw new Error(`At most ${MAX_COMMANDS} commands total`);
     const commands = [];
     for (const c of g.commands) {
-      const cmd = makeCommand(isPlainObject(c) ? c : {});
+      const raw = isPlainObject(c) ? c : {};
+      const cmd = makeCommand(raw);
       if (ids.has(cmd.id)) cmd.id = crypto.randomUUID();
       ids.add(cmd.id);
       // Draft validation catches unusable commands at OK time (the draft
@@ -247,6 +457,7 @@ export function validateQuickBar(draft) {
           throw new Error(`Command "${cmd.label}": ${e.message}`);
         }
       }
+      cleanCommandEditState(cmd, raw, true);
       commands.push(cmd);
     }
     groups.push({ id: cleanId(g.id) || crypto.randomUUID(), name, commands });
@@ -305,6 +516,7 @@ export function sanitizeQuickBar(raw) {
             template: c.template === true,
           };
           if (cmd.template) validateQuickBarTemplate(cmd.text, cmd.escapes);
+          cleanCommandEditState(cmd, c, false);
           if (ids.has(cmd.id)) cmd.id = crypto.randomUUID();
           ids.add(cmd.id);
           commands.push(cmd);

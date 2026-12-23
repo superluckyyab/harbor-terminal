@@ -11,35 +11,51 @@ const crypto = require('node:crypto');
 const IPC = require('../../shared/ipc-channels.cjs');
 const { startAgentBridge, defaultAgentDiscoveryDir } = require('../../core/agent/bridge.cjs');
 const { createAgentControl } = require('../../core/agent/control.cjs');
+const { readAgentPrefs, saveAgentPrefs } = require('../../core/agent/prefs.cjs');
 const { captureExecResult } = require('../../core/agent/result.cjs');
 const { runPowerShellResult } = require('../../core/agent/local-run.cjs');
 const { runSerialResult } = require('../../core/agent/serial-run.cjs');
 
 function registerAgentIpc({
   isOwnFrame, sessions, getMainWindow, getScreenLock, sftpTransfers, entryTextWrite,
-  getQuickBarStore,
+  getQuickBarStore, getAgentPrefsFile,
 }) {
   const getWin = getMainWindow;
 
-// ---- local agent CLI bridge + scoped control (default off) ----
+// ---- local agent CLI bridge + scoped control (default on when unlocked) ----
 // A same-machine Harness hands proposals to Harbor over a private IPC socket;
 // a trusted in-app Approve releases those lines. A built-in SSH or fixed-path
 // Windows PowerShell entry with its exact user-started takeover grant also
 // accepts direct exec writes without review.
 // The bridge token never leaves this process — renderers get sanitized
 // state only. Disabled, locked, destroyed window, or quit all stop the
-// bridge and clear pending proposals with no auto-restore.
+// bridge and clear pending proposals.
 
 let _agentCtl = null;
+let quickBarAccessLoaded = false;
 let quickBarAccessEnabled = false;
+let localCliAutoEnable = true;
 let quickBarRequestModel = null;
 const quickBarRequests = new Map();
 const QUICKBAR_REQUEST_MAX = 4;
 const QUICKBAR_REQUEST_TIMEOUT = 2200;
 const QUICKBAR_REPLY_MAX = 28 * 1024;
 
+function resolveAgentPrefsFile() {
+  if (typeof getAgentPrefsFile === 'function') return getAgentPrefsFile();
+  return path.join(app.getPath('userData'), 'agent-prefs.v1.json');
+}
+
+function currentQuickBarAccess() {
+  if (!quickBarAccessLoaded) {
+    quickBarAccessEnabled = readAgentPrefs(resolveAgentPrefsFile()).quickBarAccess;
+    quickBarAccessLoaded = true;
+  }
+  return quickBarAccessEnabled;
+}
+
 function quickBarRequestIsLive(ctx, event = null) {
-  if (!ctx || quickBarRequests.get(ctx.id) !== ctx || !quickBarAccessEnabled
+  if (!ctx || quickBarRequests.get(ctx.id) !== ctx || !currentQuickBarAccess()
       || !agentBridge || agentBridgeTicket !== ctx.ticket
       || !getWin() || getWin().isDestroyed()
       || (getScreenLock() && getScreenLock().state().locked)
@@ -64,7 +80,7 @@ async function dispatchQuickBarRequest(req, ticket) {
   } catch (error) {
     return { ok: false, error: String(error?.message || error).slice(0, 160) };
   }
-  if (!quickBarAccessEnabled || !agentBridge || agentBridgeTicket !== ticket
+  if (!currentQuickBarAccess() || !agentBridge || agentBridgeTicket !== ticket
       || !getWin() || getWin().isDestroyed()) {
     return { ok: false, error: 'Quick Commands access was revoked' };
   }
@@ -139,7 +155,7 @@ function agentCtl() {
         const channel = await entry.pty.openExec(command, signal);
         return captureExecResult(channel, signal);
       },
-      quickBarAccess: () => quickBarAccessEnabled && agentBridge !== null,
+      quickBarAccess: () => currentQuickBarAccess() && agentBridge !== null,
       quickBarRequest: (req) => dispatchQuickBarRequest(req, agentBridgeTicket),
       onResult: agentNotifyResult,
       writeLine: (entry, text, sessionId) => {
@@ -247,7 +263,7 @@ function agentSnapshot() {
     cliPath: agentCliPath(),
     connectionFile: agentBridge ? agentBridge.connectionFile : null,
     error: agentBridgeError,
-    quickBarAccess: quickBarAccessEnabled,
+    quickBarAccess: currentQuickBarAccess(),
     sessions: agentCtl().list(),
     proposals: agentCtl().pendingList(),
   };
@@ -306,7 +322,6 @@ async function agentEnable() {
 // before any teardown await. Returns the bridge to stop (or null).
 function agentDisableNow() {
   agentEpoch += 1;
-  quickBarAccessEnabled = false;
   for (const ctx of [...quickBarRequests.values()]) {
     settleQuickBarRequest(ctx, { ok: false, error: 'Quick Commands access was revoked' });
   }
@@ -336,6 +351,7 @@ ipcMain.handle(IPC.AGENT_SET_ENABLED, async (event, enabled) => {
   if (!getWin().isFocused() && !event.sender.isFocused()) {
     return { ok: false, error: 'window not focused' };
   }
+  localCliAutoEnable = enabled;
   if (enabled) await agentEnable();
   else await agentDisable();
   // Revalidate after the await: a lock may have landed mid-enable.
@@ -345,7 +361,9 @@ ipcMain.handle(IPC.AGENT_SET_ENABLED, async (event, enabled) => {
   return snap;
 });
 
-ipcMain.handle(IPC.AGENT_STATE, (event) => {
+ipcMain.handle(IPC.AGENT_STATE, async (event) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  if (agentEnabling) await agentEnabling.promise;
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   return agentSnapshot();
 });
@@ -356,11 +374,14 @@ ipcMain.handle(IPC.AGENT_QUICKBAR_ACCESS, (event, enabled) => {
   if (!getWin().isFocused() && !event.sender.isFocused()) {
     return { ok: false, error: 'window not focused' };
   }
-  if (enabled && agentBridge === null) {
-    return { ok: false, error: 'enable Local CLI in the Agent panel first' };
+  try {
+    const saved = saveAgentPrefs(resolveAgentPrefsFile(), { quickBarAccess: enabled });
+    quickBarAccessEnabled = saved.quickBarAccess;
+    quickBarAccessLoaded = true;
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err).slice(0, 160) };
   }
-  quickBarAccessEnabled = enabled;
-  if (!enabled) {
+  if (!quickBarAccessEnabled) {
     for (const ctx of [...quickBarRequests.values()]) {
       settleQuickBarRequest(ctx, { ok: false, error: 'Quick Commands access was revoked' });
     }
@@ -454,6 +475,8 @@ ipcMain.handle(IPC.AGENT_TAKEOVER, (event, id, enable) => {
 
   return {
     notifyChanged: agentNotifyChanged,
+    enable: agentEnable,
+    restoreAfterUnlock: () => (localCliAutoEnable ? agentEnable() : Promise.resolve()),
     disable: agentDisable,
     disableSync: agentDisableSync,
     dropSession: (id) => _agentCtl?.dropSession(id),

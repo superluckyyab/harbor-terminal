@@ -125,7 +125,8 @@ export function listQuickBarAgent(store, selector = {}) {
     for (const group of clean.groups) {
       const command = group.commands.find((item) => item.id === selector.commandId);
       if (command) {
-        return { ok: true, group: { id: group.id, name: group.name }, command };
+        const { currentValues, history, ...publicCommand } = command;
+        return { ok: true, group: { id: group.id, name: group.name }, command: publicCommand };
       }
     }
     throw new Error('No Quick Command has that id');
@@ -176,7 +177,13 @@ export function applyQuickBarAgentEdit(store, operation) {
     const group = next.groups.find((item) => item.commands.some((c) => c.id === edit.commandId));
     if (!group) throw new Error('No Quick Command has that id');
     const index = group.commands.findIndex((item) => item.id === edit.commandId);
-    group.commands[index] = makeCommand({ ...group.commands[index], ...edit.fields, id: edit.commandId });
+    const previous = group.commands[index];
+    const updated = makeCommand({ ...previous, ...edit.fields, id: edit.commandId });
+    if (['text', 'template', 'escapes', 'appendEnter'].some((key) => updated[key] !== previous[key])) {
+      delete updated.currentValues;
+      delete updated.history;
+    }
+    group.commands[index] = updated;
   } else if (edit.op === 'command-remove') {
     const group = next.groups.find((item) => item.commands.some((c) => c.id === edit.commandId));
     if (!group) throw new Error('No Quick Command has that id');

@@ -10,6 +10,7 @@ import { entryKindFor, entryCompatible, bindingFingerprint, findBinding, setBind
 import { initOneKeysUI, openManager, wireManagerControls, askAccountResponses, closeManager, refreshOneKeys, getOneKeys } from './onekeys-ui.mjs';
 import terminalSettings from '../core/terminal/settings.cjs';
 import { createQuickBar } from './quickbar-ui.mjs';
+import { createPinnedSearches, normalizePinnedSearchTerm, searchDecorationsForSwatch } from './pinned-search.mjs';
 import { planSend, runSend, preparePaste, bracketWrap,
   SENDER_MAX_TEXT } from './sender-text.mjs';
 import { planSchedule, runScheduledSend, previewPayload } from './scheduled-send.mjs';
@@ -56,6 +57,11 @@ const searchCount = $('search-count');
 const searchLimit = 5000;
 let searchTarget = null;
 let searchTimer;
+let searchTermsShown = '';
+const pinnedSearches = createPinnedSearches({
+  createAddon: createPinnedHighlighter,
+  onChange: () => { updateSearchHits(); renderSearchTerms(); },
+});
 const splitBtn = $('btn-split');
 const modalOverlay = $('modal-overlay');
 const emptyState = $('empty-state');
@@ -2807,7 +2813,8 @@ function wireSearch(record) {
   const { term, search, termHost } = record;
   search.onDidChangeResults(({ resultIndex, resultCount }) => {
     if (record !== searchTarget || !searchInput.value || searchInput.hasAttribute('aria-invalid')) return;
-    termHost.classList.toggle('search-hits', resultCount > 0);
+    record.searchActiveHits = resultCount > 0;
+    updateSearchHits();
     const total = resultCount === searchLimit ? searchLimit + '+' : String(resultCount);
     searchCount.textContent = resultIndex < 0 ? total : (resultIndex + 1) + ' / ' + total;
   });
@@ -2822,7 +2829,8 @@ function wireSearch(record) {
     // SearchAddon 0.16 exposes counts publicly but only its decorations
     // retain the live marker lines as the buffer scrolls.
     let distance = 7 * length / rect.height;
-    for (const { decoration } of search._decorationManager?._highlightDecorations ?? []) {
+    const painted = [search, ...(record === searchTarget ? pinnedSearches.addons.map((a) => a.search) : [])];
+    for (const { decoration } of painted.flatMap((s) => s._decorationManager?._highlightDecorations ?? [])) {
       const candidate = decoration.marker.line;
       if (candidate >= 0 && Math.abs(candidate - row) < distance) {
         distance = Math.abs(candidate - row);
@@ -2842,14 +2850,115 @@ function wireSearch(record) {
   });
 }
 
+// Highlights one pinned term without touching the selection or viewport.
+// SearchAddon's public find methods always select a match, so this calls its
+// highlight pass directly and repeats it after output or a resize.
+function createPinnedHighlighter(record, term, reportCount) {
+  const search = new SearchAddon({ highlightLimit: searchLimit });
+  record.term.loadAddon(search);
+  const options = { decorations: searchDecorationsForSwatch(term, searchDecorations) };
+  let timer;
+  const find = () => {
+    if (record.disposed) return;
+    search._highlightAllMatches(term.value, options);
+    reportCount(search._resultTracker._searchResults.length);
+  };
+  const later = () => { clearTimeout(timer); timer = setTimeout(find, 200); };
+  const listeners = [record.term.onWriteParsed(later), record.term.onResize(later)];
+  return {
+    search,
+    find,
+    dispose() {
+      clearTimeout(timer);
+      for (const listener of listeners) listener.dispose();
+      search.dispose();
+    },
+  };
+}
+
+function updateSearchHits() {
+  if (!searchTarget || searchTarget.disposed) return;
+  searchTarget.termHost.classList.toggle('search-hits',
+    Boolean(searchTarget.searchActiveHits) || pinnedSearches.hasHits);
+}
+
+// Rebuilt only when the chips change, so live output cannot replace a chip
+// between pointer down and up.
+function renderSearchTerms() {
+  const query = searchRegex.getAttribute('aria-pressed') === 'true' ? '' : searchInput.value.toLowerCase();
+  const { terms } = pinnedSearches;
+  const shown = JSON.stringify([query && terms.findIndex((t) => t.value.toLowerCase() === query), terms]);
+  if (shown === searchTermsShown) return;
+  searchTermsShown = shown;
+  $('search-terms').replaceChildren(...terms.map(({ value, color }) => {
+    const chip = document.createElement('span');
+    chip.className = 'search-chip';
+    chip.classList.toggle('active', value.toLowerCase() === query);
+    chip.style.setProperty('--chip-color', color);
+    const select = document.createElement('button');
+    select.type = 'button';
+    select.className = 'search-chip-select';
+    select.title = `Go to next "${value}"`;
+    const label = document.createElement('span');
+    label.className = 'search-chip-label';
+    label.textContent = value;
+    const swatch = document.createElement('span');
+    swatch.className = 'search-chip-color';
+    select.append(label, swatch);
+    select.addEventListener('click', () => { useSearchTerm(value); doSearch('next'); });
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'search-chip-remove';
+    remove.textContent = '×';
+    remove.setAttribute('aria-label', `Remove search ${value}`);
+    remove.addEventListener('click', () => removeSearchTerm(value));
+    chip.append(select, remove);
+    return chip;
+  }));
+}
+
+function useSearchTerm(value) {
+  searchRegex.setAttribute('aria-pressed', 'false');
+  searchInput.value = value;
+}
+
+function addSearchTerm(value) {
+  const result = pinnedSearches.add(value);
+  if (!result.ok) { setStatus(result.error, true); return false; }
+  // The active search keeps its old color until its highlights are redrawn.
+  if (searchInput.value.toLowerCase() === result.term.value.toLowerCase()) {
+    if (searchTarget && !searchTarget.disposed) searchTarget.search.clearDecorations();
+    doSearch('refresh');
+  }
+  return true;
+}
+
+function removeSearchTerm(value) {
+  pinnedSearches.remove(value);
+  if (searchInput.value.toLowerCase() !== value.toLowerCase()) return;
+  searchInput.value = '';
+  clearSearch();
+}
+
+// Context-menu entry: search the terminal that was right-clicked.
+function addSelectionToSearch(t, value) {
+  if (t.disposed) return;
+  setWorkbenchTarget(t.id);
+  searchBar.hidden = false;
+  syncSearchTarget();
+  if (addSearchTerm(value)) setStatus(`Highlighting "${value}".`);
+}
+
 function clearSearch() {
   clearTimeout(searchTimer);
   searchCount.textContent = '';
   searchInput.removeAttribute('aria-invalid');
+  pinnedSearches.setActiveQuery('');
   if (!searchTarget || searchTarget.disposed) return;
   searchTarget.search.clearDecorations();
-  if (searchTarget.termHost.classList.contains('search-hits')) searchTarget.term.clearSelection();
-  searchTarget.termHost.classList.remove('search-hits');
+  if (searchTarget.searchActiveHits) searchTarget.term.clearSelection();
+  searchTarget.searchActiveHits = false;
+  updateSearchHits();
 }
 
 function syncSearchTarget() {
@@ -2857,7 +2966,10 @@ function syncSearchTarget() {
   if (target && !target.pane.matches('.active, .split-secondary')) target = centerTabs.get(activeId) ?? null;
   if (target === searchTarget) return;
   clearSearch();
+  searchTarget?.termHost.classList.remove('search-hits');
   searchTarget = target;
+  if (target) pinnedSearches.activate(target);
+  else pinnedSearches.deactivate();
   if (target && searchInput.value) doSearch('refresh');
 }
 
@@ -2877,6 +2989,10 @@ function toggleSearch(show) {
 
 function doSearch(direction) {
   clearTimeout(searchTimer);
+  // Prev/Next with an empty box walks the newest pinned term.
+  if (!searchInput.value && direction !== 'refresh' && pinnedSearches.terms.length) {
+    useSearchTerm(pinnedSearches.terms.at(-1).value);
+  }
   const q = searchInput.value;
   if (!searchTarget || !q) return clearSearch();
   const regex = searchRegex.getAttribute('aria-pressed') === 'true';
@@ -2889,7 +3005,10 @@ function doSearch(direction) {
     }
   }
   searchInput.removeAttribute('aria-invalid');
-  const options = { regex, incremental: direction === 'refresh', decorations: searchDecorations };
+  pinnedSearches.setActiveQuery(q, regex);
+  renderSearchTerms();
+  const decorations = searchDecorationsForSwatch(pinnedSearches.swatchFor(q, regex), searchDecorations);
+  const options = { regex, incremental: direction === 'refresh', decorations };
   const { search } = searchTarget;
   if (direction === 'prev') search.findPrevious(q, options);
   else search.findNext(q, options);
@@ -3237,8 +3356,12 @@ function showTerminalMenu(t, e) {
   let hasSelection = false;
   try { hasSelection = t.term.hasSelection(); } catch { hasSelection = false; }
   const writable = !t.exited && t.sessionReady && !t.readOnly && !t.localMode;
+  const keyword = hasSelection ? normalizePinnedSearchTerm(t.term.getSelection()) : null;
+  const pinned = keyword !== null && pinnedSearches.has(keyword);
   showPopupMenu(e.clientX, e.clientY, [
     { label: 'Copy', disabled: !hasSelection, action: () => void copyTerminalSelection(t) },
+    { label: pinned ? 'Remove from Search' : 'Add to Search', disabled: keyword === null,
+      action: () => (pinned ? removeSearchTerm(keyword) : addSelectionToSearch(t, keyword)) },
     { label: 'Paste…', disabled: !writable, action: () => void openPasteDialog(undefined, t, { quick: true }) },
     { label: 'Select All', action: () => { try { t.term.selectAll(); t.term.focus(); } catch { /* gone */ } } },
     'sep',
@@ -4643,6 +4766,17 @@ $('btn-find2').addEventListener('click', () => toggleSearch());
 $('search-close').addEventListener('click', () => toggleSearch(false));
 $('search-next').addEventListener('click', () => doSearch('next'));
 $('search-prev').addEventListener('click', () => doSearch('prev'));
+$('search-add').addEventListener('click', () => {
+  if (searchRegex.getAttribute('aria-pressed') === 'true') {
+    setStatus('Search terms are plain text. Turn off regular expressions to add one.', true);
+    return;
+  }
+  if (addSearchTerm(searchInput.value)) {
+    searchInput.value = '';
+    clearSearch();
+  }
+  searchInput.focus();
+});
 searchInput.addEventListener('input', () => {
   clearTimeout(searchTimer);
   if (!searchInput.value) return clearSearch();
@@ -5530,7 +5664,7 @@ window.harbor.onOneKeyPasswordStatus((_id, result) => {
 wireManagerControls();
 $('btn-onekey-manager').addEventListener('click', (e) => openManager(e.currentTarget));
 quickBar = createQuickBar({
-  $, setStatus, promptDialog, target: quickCommandTarget,
+  $, setStatus, promptDialog, target: quickCommandTarget, showMenu: showPopupMenu,
   effectiveSystem: (t) => terminalSettings.effectiveSystem(
     t.request && t.request.system, t.kind,
     window.harbor.isMac ? 'darwin' : 'win32',
@@ -5654,7 +5788,8 @@ const screenLockUI = initScreenLockUI({
     void quickBar?.resume();
     layoutPanes();
     refreshDocks();
-    agentDock?.reload(); // bridge stayed off — state view just refreshes
+    agentDock?.reload();
+    syncAgentState();
     void refreshOneKeys();
   },
   onReady: () => {
@@ -5675,7 +5810,7 @@ const screenLockUI = initScreenLockUI({
 });
 
 // Keep pane strips truthful when the bridge dies or state changes elsewhere.
-window.harbor.onAgentChanged?.(() => {
+function syncAgentState() {
   void window.harbor.agentState?.().then((state) => {
     if (!state) return;
     quickBar?.syncAgentAccess(state.quickBarAccess === true);
@@ -5686,7 +5821,9 @@ window.harbor.onAgentChanged?.(() => {
     updateCtxRow();
     updateBottomTakeover();
   }).catch(() => {});
-});
+}
+window.harbor.onAgentChanged?.(syncAgentState);
+syncAgentState(); // Local CLI may have started before this listener existed
 
 agentDock = initAgentDock({
   $, api: window.harbor,
