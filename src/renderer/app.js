@@ -4508,7 +4508,7 @@ function closePopupMenu() {
 // Small trusted-click popup used by saved sessions and terminals. Every
 // label is textContent; the exact record/profile is captured by the caller,
 // so later focus changes cannot retarget the action.
-function showPopupMenu(x, y, items) {
+function showPopupMenu(x, y, items, { above = false } = {}) {
   closePopupMenu();
   closeMenus();
   const el = document.createElement('div');
@@ -4562,7 +4562,8 @@ function showPopupMenu(x, y, items) {
   add(window, 'resize', closePopupMenu);
   const r = el.getBoundingClientRect();
   el.style.left = `${Math.max(2, Math.min(x, window.innerWidth - r.width - 2))}px`;
-  el.style.top = `${Math.max(2, Math.min(y, window.innerHeight - r.height - 2))}px`;
+  const top = above ? y - r.height : y;
+  el.style.top = `${Math.max(2, Math.min(top, window.innerHeight - r.height - 2))}px`;
   const first = el.querySelector('button:not(:disabled)');
   if (first) first.focus();
   return closePopupMenu;

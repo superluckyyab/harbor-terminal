@@ -20,6 +20,12 @@ function endpoint({host, port, user}) {
   return `${user ? `${user}@` : ''}${host.includes(':') ? `[${host}]` : host}:${port}`;
 }
 
+function usernameRestart(choice) {
+  const error = new Error('SSH authentication needs a fresh username');
+  error.sshUsernameRestart = choice;
+  return error;
+}
+
 // Strip ANSI/control characters from server-supplied prompt text.
 function cleanText(value, max) {
   return String(value ?? '')
@@ -66,7 +72,7 @@ async function readPrivateKey(file, passphrase) {
 // Per-endpoint auth state machine fed through ssh2's authHandler.
 function createAuthHandler(peer, remote, {
   home, localUser, agent, ask, oneKeyAnswers, oneKeyRejected, onPasswordChoice, onPasswordRejected,
-  signal, closeOnError,
+  signal, closeOnError, onUsernameRestart, onIdentityChoice, manualChoice,
 }) {
   const username = peer.user || localUser;
   const explicit = typeof peer.identityFile === 'string' && peer.identityFile !== '';
@@ -75,12 +81,14 @@ function createAuthHandler(peer, remote, {
   let triedSavedPassword = false;
   let passwordFromOneKey = false;
   let passwordAttemptPending = false;
+  let manualIdentityAsked = false;
+  let partialSuccessSeen = false;
   const usedSavedPrompts = new Set();
   const keyFiles = explicit
     ? [peer.identityFile]
     : DEFAULT_KEYS.map((n) => path.join(home, '.ssh', n));
 
-  async function loadKey(file) {
+  async function loadKey(file, fatal = explicit) {
     let pass;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
@@ -91,6 +99,8 @@ function createAuthHandler(peer, remote, {
             endpoint: endpoint(peer),
             instruction: 'This private key is encrypted.',
             prompts: [{ text: 'Passphrase', echo: false }],
+            authMethods: ['passphrase'],
+            replyMethods: ['passphrase'],
           }, signal);
           if (!answers || signal.aborted) {
             answers?.fill('');
@@ -100,14 +110,46 @@ function createAuthHandler(peer, remote, {
           answers.fill('');
           continue;
         }
-        if (explicit) throw new Error('Identity file could not be used');
+        if (fatal) throw new Error('Identity file could not be used');
         return null; // default keys: unreadable/unparseable just skips
       }
     }
     return null;
   }
 
-  async function chooseAuth(methods, partial) {
+  async function useIdentity(choice, usernameLocked = false) {
+    if (choice.username !== username) {
+      if (usernameLocked) {
+        choice.answers?.fill?.('');
+        throw new Error('SSH username cannot change after partial authentication');
+      }
+      throw usernameRestart(choice);
+    }
+    const key = await loadKey(choice.identityFile, true);
+    if (!key || signal.aborted) throw new Error('SSH authentication canceled');
+    onIdentityChoice?.(choice);
+    return { type: 'publickey', username, key };
+  }
+
+  function recordPasswordChoice(choice) {
+    passwordFromOneKey = choice?.kind === 'onekey';
+    const choiceUsername = typeof choice?.username === 'string' ? choice.username : username;
+    onPasswordChoice?.(choice ? { ...choice, username: choiceUsername } : choice);
+  }
+
+  function passwordMethod(answers) {
+    if (!Array.isArray(answers) || answers.length !== 1 || signal.aborted) {
+      answers?.fill?.('');
+      throw new Error('SSH authentication canceled');
+    }
+    onIdentityChoice?.(null);
+    passwordAttemptPending = true;
+    const password = Buffer.from(answers[0]);
+    answers.fill('');
+    return { type: 'password', username, password };
+  }
+
+  async function chooseAuth(methods, partial, usernameLocked) {
     if (methods !== null && passwordAttemptPending) {
       if (!partial) {
         if (passwordFromOneKey) oneKeyRejected?.();
@@ -115,6 +157,35 @@ function createAuthHandler(peer, remote, {
       }
       passwordFromOneKey = false;
       passwordAttemptPending = false;
+    }
+    if (manualChoice) {
+      const matches = manualChoice.kind === 'identity'
+        ? methods.includes('publickey')
+        : manualChoice.kind === 'password' && methods.includes('password');
+      if (!matches) {
+        manualChoice.answers?.fill?.('');
+        manualChoice = null;
+      }
+    }
+    if (manualChoice?.kind === 'identity' && methods.includes('publickey')) {
+      const choice = manualChoice;
+      manualChoice = null;
+      return useIdentity(choice, usernameLocked);
+    }
+    if (manualChoice?.kind === 'password' && methods.includes('password')) {
+      const choice = manualChoice;
+      manualChoice = null;
+      const answers = choice.answers;
+      if (!Array.isArray(answers) || answers.length !== 1 || signal.aborted) {
+        answers?.fill?.('');
+        throw new Error('SSH authentication canceled');
+      }
+      passwordAttempts += 1;
+      recordPasswordChoice({
+        kind: 'manual', username, password: answers[0], remember: choice.remember === true,
+      });
+      passwordFromOneKey = false;
+      return passwordMethod(answers);
     }
     if (methods.includes('publickey')) {
       if (!explicit && !agentTried && agent) {
@@ -128,13 +199,35 @@ function createAuthHandler(peer, remote, {
         if (key) return { type: 'publickey', username, key };
         if (signal.aborted) throw new Error('SSH authentication canceled');
       }
+      if (peer === remote && !manualIdentityAsked
+          && !methods.includes('password') && !methods.includes('keyboard-interactive')) {
+        manualIdentityAsked = true;
+        const choice = await ask({
+          endpoint: endpoint(peer),
+          username,
+          instruction: '',
+          prompts: [],
+          authMethods: methods,
+          identityChoice: true,
+          usernameChangeAllowed: !usernameLocked,
+        }, signal);
+        if (!choice || signal.aborted) throw new Error('SSH authentication canceled');
+        if (typeof choice.identityFile === 'string' && typeof choice.username === 'string') {
+          return useIdentity({ kind: 'identity', ...choice }, usernameLocked);
+        }
+        throw new Error('SSH authentication canceled');
+      }
     }
     if (methods.includes('password') && passwordAttempts < 3) {
-      passwordAttempts += 1;
       const existingChallenge = {
         endpoint: endpoint(peer),
-        instruction: 'Enter your SSH password.',
+        username,
+        instruction: '',
         prompts: [{ text: 'Password', echo: false }],
+        authMethods: methods,
+        replyMethods: ['password'],
+        identityChoice: peer === remote && methods.includes('publickey'),
+        usernameChangeAllowed: !usernameLocked && peer === remote,
         ...(peer === remote ? { passwordUsername: username } : {}),
       };
       let answers = null;
@@ -144,22 +237,45 @@ function createAuthHandler(peer, remote, {
         passwordFromOneKey = Boolean(answers);
       }
       if (!answers && !signal.aborted) {
-        answers = await ask(existingChallenge, signal, (choice) => {
-          passwordFromOneKey = choice?.kind === 'onekey';
-          onPasswordChoice?.(choice ? { ...choice, username } : choice);
-        });
+        const reply = await ask(existingChallenge, signal);
+        if (reply && typeof reply === 'object' && !Array.isArray(reply)) {
+          if (typeof reply.identityFile === 'string' && typeof reply.username === 'string') {
+            return useIdentity({ kind: 'identity', ...reply }, usernameLocked);
+          }
+          if (reply.kind === 'onekey' && Array.isArray(reply.answers)) {
+            recordPasswordChoice(reply);
+            answers = reply.answers;
+          } else if (typeof reply.username === 'string' && Array.isArray(reply.answers)) {
+            if (reply.username !== username) {
+              if (usernameLocked) {
+                reply.answers.fill('');
+                throw new Error('SSH username cannot change after partial authentication');
+              }
+              throw usernameRestart({
+                kind: 'password', username: reply.username,
+                answers: reply.answers, remember: reply.remember === true,
+              });
+            }
+            recordPasswordChoice({
+              kind: 'manual', username, password: reply.answers[0],
+              remember: reply.remember === true,
+            });
+            answers = reply.answers;
+          }
+        } else {
+          answers = reply;
+        }
       }
       if (!answers || signal.aborted) {
         answers?.fill('');
         throw new Error('SSH authentication canceled');
       }
-      const password = Buffer.from(answers[0]);
-      answers.fill('');
-      passwordAttemptPending = true;
-      return { type: 'password', username, password };
+      passwordAttempts += 1;
+      return passwordMethod(answers);
     }
     if (methods.includes('keyboard-interactive') && keyboardAttempts < 2) {
       keyboardAttempts += 1;
+      onIdentityChoice?.(null);
       return {
         type: 'keyboard-interactive',
         username,
@@ -175,7 +291,9 @@ function createAuthHandler(peer, remote, {
           if (list.length === 0) { done([]); return; }
           const challenge = {
             endpoint: endpoint(peer),
-            instruction: cleanText(instructions || name, MAX_INSTRUCTION) || 'Authenticate.',
+            instruction: cleanText(instructions || name, MAX_INSTRUCTION),
+            authMethods: ['keyboard-interactive'],
+            replyMethods: ['keyboard-interactive'],
             prompts: list.map((p) => ({
               text: cleanText(p && p.prompt, MAX_PROMPT) || 'Input',
               echo: p && p.echo === true,
@@ -205,12 +323,23 @@ function createAuthHandler(peer, remote, {
     return false;
   }
 
-  return function authHandler(methods, _partial, next) {
+  return function authHandler(methods, partial, next) {
     if (methods === null) return { type: 'none', username };
-    chooseAuth(methods, _partial).then((method) => {
+    if (partial) partialSuccessSeen = true;
+    chooseAuth(methods, partial, partialSuccessSeen).then((method) => {
       try { if (!signal.aborted) next(method); }
       finally { if (method?.type === 'password') method.password.fill(0); }
-    }, closeOnError);
+    }, (error) => {
+      if (error?.sshUsernameRestart && !signal.aborted) {
+        if (onUsernameRestart) onUsernameRestart(error.sshUsernameRestart);
+        else {
+          error.sshUsernameRestart.answers?.fill?.('');
+          closeOnError(new Error('SSH username change could not be completed'));
+        }
+      } else {
+        closeOnError(error);
+      }
+    });
     return undefined;
   };
 }

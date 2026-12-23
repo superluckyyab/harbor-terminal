@@ -1,7 +1,6 @@
 // Quick Bar UI — the hidden-by-default command row plus the Quick
 // Commands manager dialog. Authored commands are sent to exactly the
-// currently captured Sender target (one live terminal, never a broadcast);
-// dangerous payloads (control codes / append Enter) get a review prompt.
+// currently captured Sender target (one live terminal, never a broadcast).
 
 import {
   QUICKBAR_STORAGE_KEY, MAX_STORE_CHARS,
@@ -10,12 +9,12 @@ import {
   ICONS, COMMAND_SCOPES,
   sanitizeQuickBar, validateQuickBar, validateStoredQuickBar, makeGroup, makeCommand,
   commandCount, commandsForSystem, emptyQuickBar,
-  parseQuickBarTemplate, validateQuickBarTemplate,
+  parseQuickBarTemplate, validateQuickBarTemplate, detectQuickBarTemplate,
   effectiveCommandValues, resolveQuickBarCommandText, applyQuickBarCommandEdit,
   isActiveCommandHistoryEntry, formatCommandHistoryLabel,
 } from './quickbar.mjs';
 import { applyQuickBarAgentEdit, listQuickBarAgent, validateQuickBarAgentRequest } from './quickbar-agent.mjs';
-import { interpretEscapes, needsSendReview } from './terminal-text.mjs';
+import { interpretEscapes } from './terminal-text.mjs';
 
 const VISIBLE_KEY = 'harbor.quickbar.visible';
 const SCOPE_LABELS = {
@@ -48,7 +47,6 @@ export function createQuickBar(deps) {
   const { $, setStatus, promptDialog, target, effectiveSystem, write } = deps;
   const api = deps.quickBarApi || window.harbor;
   const bar = $('quickbar');
-  const groupSel = $('qb-group');
   const buttonsHost = $('qb-buttons');
   const targetEl = $('qb-target');
   const dlg = $('qb-manager');
@@ -168,7 +166,6 @@ export function createQuickBar(deps) {
         } else {
           activeGroupId = id;
           showAllGroups = false;
-          groupSel.value = id;
         }
         renderBar();
         closeOptions();
@@ -190,21 +187,11 @@ export function createQuickBar(deps) {
       targetEl.textContent = t ? `→ ${t.nameSpan.textContent}` : '';
     }
     const liveT = target();
-    const prev = activeGroupId || groupSel.value;
-    groupSel.innerHTML = '';
-    for (const g of store.groups) {
-      const o = document.createElement('option');
-      o.value = g.id; o.textContent = g.name;
-      groupSel.appendChild(o);
-    }
-    if (![...groupSel.options].some((o) => o.value === prev)) activeGroupId = store.groups[0]?.id || null;
-    else activeGroupId = prev;
-    groupSel.value = activeGroupId || '';
+    if (!store.groups.some((g) => g.id === activeGroupId)) activeGroupId = store.groups[0]?.id || null;
     const multi = store.prefs.multi && showAllGroups;
-    groupSel.hidden = multi || store.groups.length < 2;
     buttonsHost.innerHTML = '';
     const groups = multi ? store.groups
-      : store.groups.filter((g) => g.id === groupSel.value);
+      : store.groups.filter((g) => g.id === activeGroupId);
     for (const g of groups) {
       if (multi && store.prefs.groupTitle) {
         const h = document.createElement('span');
@@ -228,13 +215,13 @@ export function createQuickBar(deps) {
           + (scoped ? '' : `\nUnavailable for the target system (${sys})`);
         // aria-disabled, not disabled: a disabled button swallows the
         // right-click that opens its edit menu. sendCommand re-checks both.
-        b.setAttribute('aria-disabled', String(!scoped || !liveT));
-        if (!liveT) b.title += '\nNo live target — focus a terminal first.';
+        b.setAttribute('aria-disabled', String(!scoped || !validSendTarget(liveT)));
+        if (!validSendTarget(liveT)) b.title += '\nNo live target — focus a terminal first.';
         b.addEventListener('click', () => { void sendCommand(cmd.id); });
         b.addEventListener('contextmenu', (e) => {
           e.preventDefault();
           e.stopPropagation();
-          openCommandMenu(cmd.id, e.clientX, e.clientY);
+          openCommandMenu(cmd.id, b.getBoundingClientRect());
         });
         buttonsHost.appendChild(b);
       }
@@ -242,16 +229,10 @@ export function createQuickBar(deps) {
     // Empty groups show only the options icon — no placeholder text, and
     // the group picker/target stay hidden until a command exists.
     const empty = buttonsHost.childElementCount === 0;
-    if (empty) groupSel.hidden = true;
     targetEl.hidden = empty;
     renderGroupMenu();
   }
 
-  groupSel.addEventListener('change', () => {
-    activeGroupId = groupSel.value || null;
-    showAllGroups = false;
-    renderBar();
-  });
   $('qb-gear').addEventListener('click', () => { closeOptions(); openManager(); });
   $('qb-hide').addEventListener('click', () => { closeOptions(); setVisible(false); });
   // The options menu closes on Escape, an outside click, or selecting an item.
@@ -366,7 +347,7 @@ export function createQuickBar(deps) {
   }
 
   // Right-click menu: recent versions first, a divider, then Edit.
-  function openCommandMenu(id, x, y) {
+  function openCommandMenu(id, rect) {
     const cmd = findCommand(id);
     if (!cmd || isLocked()) return;
     const items = (cmd.history || []).map((entry) => ({
@@ -375,7 +356,7 @@ export function createQuickBar(deps) {
     }));
     if (items.length) items.push('sep');
     items.push({ label: 'Edit Command…', action: () => { void editCommand(id); } });
-    deps.showMenu?.(x, y, items);
+    deps.showMenu?.(rect.left, rect.top, items, { above: true });
   }
 
   function editBlocked() {
@@ -427,14 +408,11 @@ export function createQuickBar(deps) {
     const fieldDlg = $('qb-fields-dialog');
     const fieldsHost = $('qbf-fields');
     const preview = $('qbf-preview');
-    const warning = $('qbf-warning');
-    $('qbf-target').textContent = `${cmd.label} — saving does not send.`;
     const error = $('qbf-error');
     const send = $('qbf-send');
     const inputs = new Map();
     fieldsHost.innerHTML = '';
     error.textContent = '';
-    warning.hidden = true;
     send.disabled = false;
     const addInput = (name, tag, value, maxLength, required) => {
       const label = document.createElement('label');
@@ -493,14 +471,12 @@ export function createQuickBar(deps) {
           preview.value = JSON.stringify(payload);
           error.textContent = '';
           error.hidden = true;
-          warning.hidden = !needsSendReview(payload);
           send.disabled = false;
         } catch (e) {
           validEdit = null;
           preview.value = '';
           error.textContent = e.message;
           error.hidden = false;
-          warning.hidden = true;
           send.disabled = true;
         }
       };
@@ -550,23 +526,6 @@ export function createQuickBar(deps) {
     if (cmd.appendEnter) text += '\r';
     const targetId = t.id;
     const targetName = t.nameSpan.textContent;
-    // Any payload that can submit/run (line break or control code) is
-    // reviewed before it leaves the renderer.
-    if (needsSendReview(text)) {
-      const preview = text.length > 120 ? `${text.slice(0, 120)}…` : text;
-      const go = await promptDialog({
-        title: 'Send Command',
-        note: `Send to ${targetName}:\n${JSON.stringify(preview)}`,
-        okLabel: 'Send',
-      });
-      if (go === null) return;
-      // Re-check scope after the review dialog — the target's system could
-      // have changed underneath the open prompt.
-      if (!scopeOk(cmd)) {
-        setStatus(`Quick Bar: "${cmd.label}" is now out of scope — nothing sent.`, true);
-        return;
-      }
-    }
     const pinned = target();
     if (!validSendTarget(pinned) || pinned !== t) {
       setStatus('Quick Bar: target changed or closed — nothing sent.', true);
@@ -674,10 +633,9 @@ export function createQuickBar(deps) {
     $('qbm-icon').value = c ? c.icon : '';
     $('qbm-text').value = c ? c.text : '';
     $('qbm-type').value = c ? (c.escapes ? 'send' : 'literal') + (c.appendEnter ? '-enter' : '') : 'send';
-    $('qbm-template').checked = c ? c.template : false;
     $('qbm-scope').value = c ? c.scope : 'any';
     const dis = !c;
-    for (const id of ['qbm-label', 'qbm-icon', 'qbm-text', 'qbm-type', 'qbm-template', 'qbm-field-insert', 'qbm-scope']) {
+    for (const id of ['qbm-label', 'qbm-icon', 'qbm-text', 'qbm-type', 'qbm-field-insert', 'qbm-scope']) {
       $(id).disabled = dis;
     }
   }
@@ -700,8 +658,8 @@ export function createQuickBar(deps) {
     const typ = $('qbm-type').value;
     c.escapes = typ.startsWith('send');
     c.appendEnter = typ.endsWith('-enter');
-    c.template = $('qbm-template').checked;
     c.scope = $('qbm-scope').value;
+    c.template = c.text !== text ? detectQuickBarTemplate(c.text) : template;
     // Saved values and versions only fit the definition they came from.
     if (c.template !== template || c.escapes !== escapes || (c.template && c.text !== text)) {
       delete c.currentValues;
@@ -965,7 +923,6 @@ export function createQuickBar(deps) {
   for (const id of ['qbm-label', 'qbm-text']) {
     $(id).addEventListener('input', commitEditor);
   }
-  $('qbm-template').addEventListener('change', commitEditor);
   for (const id of ['qbm-icon', 'qbm-type', 'qbm-scope']) {
     $(id).addEventListener('change', commitEditor);
   }
@@ -1006,7 +963,6 @@ export function createQuickBar(deps) {
     const suffix = editor.value.slice(selectionEnd);
     const nextText = editor.value.slice(0, selectionStart) + marker + suffix;
     if (nextText.length > MAX_TEXT) { err(`Command text must be at most ${MAX_TEXT} characters.`); return; }
-    $('qbm-template').checked = true;
     editor.value = nextText;
     const cursor = selectionStart + marker.length;
     editor.setSelectionRange(cursor, cursor);

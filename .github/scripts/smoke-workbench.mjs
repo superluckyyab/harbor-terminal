@@ -712,23 +712,13 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     `[...document.querySelectorAll('#qb-buttons .qb-cmd')].some(b => b.textContent.includes('Fixture command'))`));
   // Select the bottom shell through its real tab handler: focus() alone can
   // be a no-op if the textarea was already focused while the Sender target
-  // changed underneath it. literal-enter needs the review prompt.
+  // changed underneath it.
   const chooseBottomShell = `document.querySelector('#bottom-tabs .tab')?.click()`;
   await evaluate(chooseBottomShell);
   await evaluate(`[...document.querySelectorAll('#qb-buttons .qb-cmd')].find(b => b.textContent.includes('Fixture command')).click()`);
-  await waitFor('send review prompt', () => evaluate(`Boolean(document.getElementById('prompt-dialog').open)`));
-  await trustedClick('#prompt-cancel'); // canceled once — nothing sent
-  await waitFor('prompt closed', () => evaluate(`!document.getElementById('prompt-dialog').open`));
-  await sleep(120); // let the native close event/listener teardown finish before reusing the modal
-  assert.equal(await evaluate(
-    `[...document.querySelectorAll('#bottom-area .xterm-rows > div')]
-      .some(row => row.textContent.trim() === '__harbor_quick_ok__')`),
-    false, 'canceled review sends nothing');
-  await evaluate(chooseBottomShell);
-  await evaluate(`[...document.querySelectorAll('#qb-buttons .qb-cmd')].find(b => b.textContent.includes('Fixture command')).click()`);
-  await waitFor('send review prompt 2', () => evaluate(`Boolean(document.getElementById('prompt-dialog').open)`));
-  await trustedClick('#prompt-ok');
-  await waitFor('send review prompt 2 closed', () => evaluate(`!document.getElementById('prompt-dialog').open`));
+  await sleep(120);
+  assert.equal(await evaluate(`Boolean(document.getElementById('prompt-dialog').open)`),
+    false, 'Quick Bar Enter sends do not open a confirmation dialog');
   try {
     await waitFor('quick output in bottom shell', () => evaluate(
       `[...document.querySelectorAll('#bottom-area .xterm-rows > div')]

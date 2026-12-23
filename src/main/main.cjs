@@ -3,7 +3,9 @@
 const { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, session, shell, powerMonitor } = require('electron');
 const IPC = require('../shared/ipc-channels.cjs');
 const path = require('node:path');
-const { resolveSession, validateSerialPath } = require('../core/storage/options.cjs');
+const {
+  resolveSession, validateSerialPath, validateUsername, validateIdentityFile,
+} = require('../core/storage/options.cjs');
 const { makeDecoder, encodeText } = require('../core/terminal/codec.cjs');
 const sftp = require('../core/transfer/sftp/client.cjs');
 const { createTimestampedLog, autoLogFileName } = require('../core/terminal/log.cjs');
@@ -220,13 +222,14 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
       owns: (sig) => sshAccess() && !sig?.aborted,
     })
     : null;
+  let localSshUser = '';
+  try { localSshUser = os.userInfo().username || ''; } catch { /* unavailable */ }
+  const originalSshUsername = descriptor.remote?.user || localSshUser;
   const sshPasswordEndpoint = (remote, choice) => {
-    let localUser = '';
-    try { localUser = os.userInfo().username || ''; } catch { /* unavailable */ }
     return {
-      protocol: 'ssh', host: remote.host, user: choice?.username || remote.user || localUser,
+      protocol: 'ssh', host: remote.host, user: choice?.username || remote.user || localSshUser,
       port: remote.port, jumpHost: remote.jump?.host || '',
-      jumpUser: remote.jump?.user || localUser, jumpPort: remote.jump?.port || '',
+      jumpUser: remote.jump?.user || localSshUser, jumpPort: remote.jump?.port || '',
     };
   };
   const runtime = await createRuntime({
@@ -236,14 +239,15 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
       sshHostsDir(), peer, key,
       (fingerprint, kind, previous) => confirmSshHost(sshOwner, id, peer, fingerprint, sig, kind, previous),
       () => sshAccess() && !sig.aborted),
-    ask: (challenge, sig, onOneKeySelected) => askSsh(sshOwner, id, challenge, sig,
-      sshPasswordChoice, sshAccess, onOneKeySelected),
+    ask: (challenge, sig) => askSsh(sshOwner, id, challenge, sig,
+      sshPasswordChoice, sshAccess),
     oneKeyAnswers: async (username, prompts, sig) => {
       if (prompts === null && sshPasswordChoice) {
         const saved = await sshPasswordChoice.remembered(username, sig);
         if (saved) return saved;
       }
       if (typeof request.oneKeyId === 'string') {
+        if (username !== originalSshUsername) return null;
         return getOneKeyStore().answers(request.oneKeyId, username, prompts,
           () => sshAccess() && !sig.aborted);
       }
@@ -257,8 +261,13 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
         : null;
     },
     oneKeyRejected: () => sshPasswordChoice?.clear(),
+    onConnectionReady: (remote) => {
+      if (!sshAccess()) throw new Error('SSH connection no longer owned');
+      entry.remote = { ...remote };
+    },
     onAuthSuccess: async (remote, choice) => {
       const owner = sshOwner;
+      if (sessions.get(id) === entry) entry.remote = { ...remote };
       const passwordVault = createPasswordVault({
         store: getOneKeyStore(),
         owns: () => isOwnFrame(owner) && sessions.get(id) === entry,
@@ -560,7 +569,7 @@ function sshHostsDir() {
 }
 
 async function askSsh(
-  event, id, challenge, signal, passwordChoice, ownsSession, onPasswordChoice, allowOneKeys = true,
+  event, id, challenge, signal, passwordChoice, ownsSession, allowOneKeys = true,
 ) {
   const live = () => isOwnFrame(event) && ownsSession() && !signal.aborted;
   if (!live() || sshPrompt) return null;
@@ -581,30 +590,31 @@ async function askSsh(
         passwordChoice.choose(reply.oneKeyId, username, [...oneKeyIds], signal)
           .then((answers) => {
             if (answers) {
-              onPasswordChoice?.({
-                kind: 'onekey', oneKeyId: reply.oneKeyId, remember: reply.remember === true,
+              resolve({
+                kind: 'onekey', oneKeyId: reply.oneKeyId,
+                answers, remember: reply.remember === true, username,
               });
-              resolve(answers);
               return;
             }
             if (!live()) { resolve(null); return; }
             passwordChoice.clear();
-            askSsh(event, id, challenge, signal, passwordChoice, ownsSession, onPasswordChoice, false)
+            askSsh(event, id, challenge, signal, passwordChoice, ownsSession, false)
               .then(resolve, () => resolve(null));
           }, () => {
             passwordChoice.clear();
             if (!live()) resolve(null);
-            else askSsh(event, id, challenge, signal, passwordChoice, ownsSession, onPasswordChoice, false)
+            else askSsh(event, id, challenge, signal, passwordChoice, ownsSession, false)
               .then(resolve, () => resolve(null));
           });
         return;
       }
       if (reply && username !== null && Array.isArray(reply.answers)) {
         passwordChoice?.clear();
-        onPasswordChoice?.({
-          kind: 'manual', password: reply.answers[0], remember: reply.remember === true,
-        });
-        resolve(reply.answers);
+        resolve(reply);
+        return;
+      }
+      if (reply && typeof reply.identityFile === 'string') {
+        resolve(reply);
         return;
       }
       if (Array.isArray(reply) && username !== null) passwordChoice?.clear();
@@ -614,6 +624,11 @@ async function askSsh(
     sshPrompt = {
       id, token, frame: event.senderFrame, count: challenge.prompts.length, finish,
       oneKeyIds, passwordUsername: username,
+      username: challenge.username || username,
+      allowedMethods: new Set(Array.isArray(challenge.authMethods) ? challenge.authMethods : []),
+      replyMethods: new Set(Array.isArray(challenge.replyMethods) ? challenge.replyMethods : []),
+      identityChoice: challenge.identityChoice === true,
+      usernameChangeAllowed: challenge.usernameChangeAllowed === true,
     };
     signal.addEventListener('abort', abort, { once: true });
     try {
@@ -629,23 +644,48 @@ ipcMain.handle(IPC.SSH_REPLY, (event, id, token, answers) => {
   const prompt = sshPrompt;
   if (!prompt || prompt.id !== id || prompt.token !== token || prompt.frame !== event.senderFrame) return false;
   if (answers !== null && !Array.isArray(answers)) {
-    if (!answers || typeof answers !== 'object' || !prompt.passwordUsername) return false;
+    if (!answers || typeof answers !== 'object') return false;
     const keys = Object.keys(answers).sort().join(',');
-    if (keys === 'oneKeyId,remember' && typeof answers.oneKeyId === 'string'
+    if (keys === 'oneKeyId,remember' && prompt.passwordUsername
+        && prompt.replyMethods.has('password')
+        && typeof answers.oneKeyId === 'string'
         && typeof answers.remember === 'boolean' && prompt.oneKeyIds.has(answers.oneKeyId)) {
       prompt.finish({ oneKeyId: answers.oneKeyId, remember: answers.remember });
       return true;
     }
-    if (keys === 'answers,remember' && Array.isArray(answers.answers)
+    if (keys === 'answers,remember,username' && prompt.passwordUsername
+        && prompt.replyMethods.has('password')
+        && Array.isArray(answers.answers)
         && answers.answers.length === prompt.count && typeof answers.remember === 'boolean'
         && answers.answers.every((x) => typeof x === 'string'
           && Buffer.byteLength(x, 'utf8') <= 4096 && !/[\x00\r\n]/.test(x))) {
-      prompt.finish(answers);
+      let username;
+      try { username = validateUsername(answers.username); } catch { return false; }
+      if (!username) return false;
+      if (!prompt.usernameChangeAllowed && username !== prompt.username) return false;
+      prompt.finish({ username, answers: answers.answers, remember: answers.remember });
+      return true;
+    }
+    if (keys === 'identityFile,username' && prompt.allowedMethods.has('publickey')
+        && prompt.identityChoice && typeof answers.username === 'string'
+        && typeof answers.identityFile === 'string') {
+      let username;
+      let identityFile;
+      try {
+        username = validateUsername(answers.username);
+        identityFile = validateIdentityFile(answers.identityFile);
+      } catch { return false; }
+      if (!username) return false;
+      if (!prompt.usernameChangeAllowed && username !== prompt.username) return false;
+      prompt.finish({ username, identityFile });
       return true;
     }
     return false;
   }
-  if (answers !== null && (!Array.isArray(answers) || answers.length !== prompt.count
+  if (answers !== null && (!(prompt.replyMethods.has('keyboard-interactive')
+      || prompt.replyMethods.has('passphrase')
+      || (prompt.replyMethods.has('password') && !prompt.passwordUsername))
+    || !Array.isArray(answers) || answers.length !== prompt.count
     || answers.some(x => typeof x !== 'string' || Buffer.byteLength(x, 'utf8') > 4096 || /[\x00\r\n]/.test(x)))) return false;
   prompt.finish(answers);
   return true;

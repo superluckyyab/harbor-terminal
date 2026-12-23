@@ -25,19 +25,28 @@ const HOST_KEY = crypto.generateKeyPairSync('rsa', {
 
 // One isolated server per test; records auth methods, shell bytes, and
 // window changes for assertions.
-function startServer(t, { password = 'testpass', onShell } = {}) {
-  const seen = { methods: [], windowChange: null, pty: null, echoed: [], execs: [] };
+function startServer(t, {
+  password = 'testpass', user = null, publickey = false, authMethods = null,
+  acceptPublickey = true, onShell,
+} = {}) {
+  const seen = { methods: [], users: [], windowChange: null, pty: null, echoed: [], execs: [] };
   const conns = new Set();
   let acceptedPassword = password;
+  const offered = authMethods || (publickey ? ['publickey'] : ['password']);
   const server = new Server({ hostKeys: [HOST_KEY] }, (client) => {
     conns.add(client);
     client.on('close', () => conns.delete(client));
     client.on('error', () => {}); // expected on refused/aborted handshakes
     client.on('authentication', (ctx) => {
       seen.methods.push(ctx.method);
-      if (ctx.method === 'password' && ctx.password === acceptedPassword) return ctx.accept();
-      if (ctx.method === 'none') return ctx.reject(['password']);
-      ctx.reject(['password'], true);
+      seen.users.push(ctx.username);
+      if (ctx.method === 'password' && offered.includes('password')
+          && (!user || ctx.username === user)
+          && ctx.password === acceptedPassword) return ctx.accept();
+      if (ctx.method === 'publickey' && offered.includes('publickey')
+          && publickey && acceptPublickey) return ctx.accept();
+      if (ctx.method === 'none') return ctx.reject(offered);
+      ctx.reject(offered);
     });
     client.on('ready', () => {
       client.on('session', (accept) => {
@@ -120,6 +129,93 @@ test('password auth: verify before ask, exactly one prompt, binary echo, resize'
   }
   assert.equal(seen.windowChange.cols, 133);
   assert.equal(seen.windowChange.rows, 43);
+});
+
+test('manual password username change restarts a fresh client and remembers the new account', async (t) => {
+  const { port, seen } = await startServer(t, { user: 'new-user' });
+  const { calls, deps } = depsFor(t, {
+    ask: async (challenge) => {
+      calls.ask.push(challenge);
+      return { username: 'new-user', answers: ['testpass'], remember: true };
+    },
+  });
+  let connectedRemote;
+  let remembered;
+  deps.onConnectionReady = (remote) => { connectedRemote = { ...remote }; };
+  deps.onAuthSuccess = (remote, choice) => {
+    remembered = {
+      remote: { ...remote },
+      username: choice.username,
+      password: Buffer.from(choice.password),
+    };
+  };
+  const tr = createSshTransport({ host: '127.0.0.1', user: 'old-user', port }, deps);
+  await tr.start();
+  t.after(() => tr.kill());
+  assert.equal(calls.ask.length, 1);
+  assert.equal(calls.ask[0].usernameChangeAllowed, true);
+  assert.deepEqual(seen.users, ['old-user', 'new-user', 'new-user']);
+  assert.equal(calls.verify, 2, 'the fresh connection rechecks the host key');
+  assert.equal(connectedRemote.user, 'new-user');
+  assert.equal(remembered.remote.user, 'new-user');
+  assert.equal(remembered.username, 'new-user');
+  assert.equal(remembered.password.toString('utf8'), 'testpass');
+  remembered.password.fill(0);
+});
+
+test('manual identity choice restarts publickey-only authentication with a new client', async (t) => {
+  const { port, seen } = await startServer(t, { user: 'key-user', publickey: true });
+  const { utils } = require('ssh2');
+  const { private: privateKey } = utils.generateKeyPairSync('ed25519');
+  const { calls, deps, dir } = depsFor(t, {
+    ask: async (challenge) => {
+      calls.ask.push(challenge);
+      return { username: 'key-user', identityFile: path.join(dir, 'manual-key') };
+    },
+  });
+  fs.writeFileSync(path.join(dir, 'manual-key'), privateKey);
+  let connectedRemote;
+  deps.onConnectionReady = (remote) => { connectedRemote = { ...remote }; };
+  const tr = createSshTransport({ host: '127.0.0.1', user: 'old-user', port }, deps);
+  await tr.start();
+  t.after(() => tr.kill());
+  assert.equal(calls.ask.length, 1);
+  assert.equal(calls.ask[0].identityChoice, true);
+  assert.equal(seen.methods.filter((method) => method === 'none').length, 2);
+  assert.ok(seen.methods.includes('publickey'));
+  assert.deepEqual(seen.users.slice(0, 2), ['old-user', 'key-user']);
+  assert.ok(seen.users.slice(2).every((username) => username === 'key-user'));
+  assert.equal(calls.verify, 2);
+  assert.equal(connectedRemote.user, 'key-user');
+  assert.equal(connectedRemote.identityFile, path.join(dir, 'manual-key'));
+});
+
+test('a rejected manual identity is not retained when password auth succeeds', async (t) => {
+  const { port, seen } = await startServer(t, {
+    user: 'user', publickey: true, acceptPublickey: false,
+    authMethods: ['publickey', 'password'],
+  });
+  const { utils } = require('ssh2');
+  const { private: privateKey } = utils.generateKeyPairSync('ed25519');
+  const { calls, deps, dir } = depsFor(t, {
+    ask: async (challenge) => {
+      calls.ask.push(challenge);
+      if (calls.ask.length === 1) {
+        return { username: 'user', identityFile: path.join(dir, 'rejected-key') };
+      }
+      return { username: 'user', answers: ['testpass'], remember: false };
+    },
+  });
+  fs.writeFileSync(path.join(dir, 'rejected-key'), privateKey);
+  let connectedRemote;
+  deps.onConnectionReady = (remote) => { connectedRemote = { ...remote }; };
+  const tr = createSshTransport({ host: '127.0.0.1', user: 'user', port }, deps);
+  await tr.start();
+  t.after(() => tr.kill());
+  assert.equal(calls.ask.length, 2);
+  assert.ok(seen.methods.includes('publickey'));
+  assert.ok(seen.methods.includes('password'));
+  assert.equal(connectedRemote.identityFile, undefined);
 });
 
 test('openSftp: real SFTP subsystem on the same authenticated connection', async (t) => {

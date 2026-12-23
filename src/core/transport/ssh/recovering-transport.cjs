@@ -43,6 +43,7 @@ function createRecoveringSshTransport(remote, dependencies, {
   let timer = null;
   let started = false;
   let finalExit = false;
+  let activeRemote = { ...remote };
 
   function wipePins() {
     for (const key of pinnedKeys.values()) key.fill(0);
@@ -82,9 +83,13 @@ function createRecoveringSshTransport(remote, dependencies, {
   }
 
   function makeAttempt() {
-    const transport = createTransport(remote, {
+    const transport = createTransport(activeRemote, {
       ...dependencies,
       verifyHost: verifyPinnedHost,
+      onConnectionReady: (nextRemote) => {
+        activeRemote = { ...nextRemote };
+        dependencies.onConnectionReady?.(activeRemote);
+      },
     });
     transport.resize(cols, rows);
     const attempt = { transport, ready: false, exit: null };

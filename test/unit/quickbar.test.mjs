@@ -7,6 +7,7 @@ import {
   makeGroup, makeCommand, commandCount, commandsForSystem, emptyQuickBar,
   parseQuickBarTemplate, resolveQuickBarTemplate, validateStoredQuickBar,
   applyQuickBarCommandEdit, resolveQuickBarCommandText, isActiveCommandHistoryEntry,
+  formatCommandHistoryLabel, detectQuickBarTemplate,
 } from '../../src/renderer/quickbar.mjs';
 import { createQuickBar, initializeQuickBarStore } from '../../src/renderer/quickbar-ui.mjs';
 
@@ -39,6 +40,7 @@ function fakeQuickBarDom() {
       },
       click() { this.emit('click'); },
       focus() {},
+      getBoundingClientRect() { return { left: 31, top: 44, width: 120, height: 28 }; },
       setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; },
       classList: {
         add: (value) => classes.add(value),
@@ -268,6 +270,30 @@ test('command edits keep the five newest distinct versions and survive validatio
   assert.throws(() => applyQuickBarCommandEdit(literal, { text: ' ' }), /needs text/);
 });
 
+test('history labels contain only fields that vary among retained versions', () => {
+  let cmd = makeCommand({
+    label: 'Route',
+    text: 'a very long unchanged route prefix {{dev=eth0}} {{gateway=10.0.0.1}}',
+    template: true,
+  });
+  cmd = applyQuickBarCommandEdit(cmd, { values: { dev: 'eth1', gateway: '10.0.0.1' } });
+  assert.deepEqual(cmd.history.map((entry) => formatCommandHistoryLabel(cmd, entry)), [
+    'dev=eth1', 'dev=eth0',
+  ]);
+  const single = makeCommand({
+    label: 'Route', text: '{{dev=eth0}} {{gateway=10.0.0.1}}', template: true,
+  });
+  single.history = [{ values: { dev: 'eth0', gateway: '10.0.0.1' } }];
+  assert.equal(formatCommandHistoryLabel(single, single.history[0]), 'dev=eth0, gateway=10.0.0.1');
+  assert.equal(formatCommandHistoryLabel({ template: false }, { text: 'awk { print $1 }}' }), 'awk { print $1 }}');
+});
+
+test('template detection opts into valid fields but keeps a literal unmatched close', () => {
+  assert.equal(detectQuickBarTemplate('echo {{name=default}}'), true);
+  assert.equal(detectQuickBarTemplate('awk \'{ print $1 }}\''), false);
+  assert.equal(detectQuickBarTemplate('echo {{broken'), true);
+});
+
 test('click sends saved values; right-click edits, lists history above a divider, and never sends', async () => {
   const previousDocument = globalThis.document;
   const previousStorage = globalThis.localStorage;
@@ -275,7 +301,9 @@ test('click sends saved values; right-click edits, lists history above a divider
   globalThis.document = dom.document;
   globalThis.localStorage = memStorage();
   const group = makeGroup('Network');
-  group.commands.push(makeCommand({ label: 'Route', text: 'route add dev {{dev=eth0}}', template: true }));
+  group.commands.push(makeCommand({
+    label: 'Route', text: 'route add dev {{dev=eth0}}', template: true, appendEnter: true,
+  }));
   let disk = { version: 1, groups: [group], prefs: { multi: false, groupTitle: true, alpha: false } };
   const live = {
     id: 'target1234', nameSpan: { textContent: 'SSH' }, sessionReady: true,
@@ -284,6 +312,7 @@ test('click sends saved values; right-click edits, lists history above a divider
   let current = live;
   const writes = [];
   let menu;
+  let menuPlacement;
   const tick = () => new Promise((resolve) => setImmediate(resolve));
   const button = () => dom.$('qb-buttons').children[0];
   const labels = () => menu.map((item) => item.label ?? item);
@@ -295,8 +324,11 @@ test('click sends saved values; right-click edits, lists history above a divider
         async writeQuickBar(value) { disk = value; return value; },
       },
       setStatus() {},
-      promptDialog: async () => assert.fail('no review without Enter'),
-      showMenu: (_x, _y, items) => { menu = items; },
+      promptDialog: async () => assert.fail('Quick Bar Enter sends do not open a review'),
+      showMenu: (x, y, items, options) => {
+        menu = items;
+        menuPlacement = { x, y, options };
+      },
       target: () => current,
       effectiveSystem: () => 'generic',
       write: async (_id, text) => { writes.push(text); return true; },
@@ -305,20 +337,25 @@ test('click sends saved values; right-click edits, lists history above a divider
     quickBar.setVisible(true, { announce: false });
     button().click();
     await tick();
-    assert.deepEqual(writes, ['route add dev eth0']);
+    assert.deepEqual(writes, ['route add dev eth0\r']);
+    assert.equal(dom.elements.has('qb-group'), false, 'group switching is in the options menu');
 
     // Editing works even while no terminal can receive the command.
     current = null;
     quickBar.renderBar();
     assert.equal(button().getAttribute('aria-disabled'), 'true');
+    button().click();
+    await tick();
+    assert.equal(writes.length, 1, 'an invalid target cannot send');
     button().emit('contextmenu');
     assert.deepEqual(labels(), ['Edit Command…']);
+    assert.deepEqual(menuPlacement, { x: 31, y: 44, options: { above: true } });
     menu[0].action();
     const input = dom.$('qbf-fields').children[0].children[1];
     assert.equal(input.value, 'eth0');
     input.value = 'eth1';
     input.emit('input');
-    assert.equal(dom.$('qbf-preview').value, JSON.stringify('route add dev eth1'));
+    assert.equal(dom.$('qbf-preview').value, JSON.stringify('route add dev eth1\r'));
     dom.$('qbf-send').click();
     await tick();
     assert.equal(dom.$('qb-fields-dialog').open, false);
@@ -329,7 +366,7 @@ test('click sends saved values; right-click edits, lists history above a divider
     quickBar.renderBar();
     button().click();
     await tick();
-    assert.equal(writes.at(-1), 'route add dev eth1');
+    assert.equal(writes.at(-1), 'route add dev eth1\r');
     button().emit('contextmenu');
     assert.deepEqual(labels(), ['✓ dev=eth1', 'dev=eth0', 'sep', 'Edit Command…']);
     menu[1].action();
@@ -337,7 +374,7 @@ test('click sends saved values; right-click edits, lists history above a divider
     assert.equal(writes.length, 2, 'picking a version does not send');
     button().click();
     await tick();
-    assert.equal(writes.at(-1), 'route add dev eth0');
+    assert.equal(writes.at(-1), 'route add dev eth0\r');
   } finally {
     if (previousDocument === undefined) delete globalThis.document;
     else globalThis.document = previousDocument;
@@ -490,7 +527,7 @@ test('dsh Quick Commands request grant, write, busy gates, and refreshes menu', 
   }
 });
 
-test('target change during template send review prevents a send', async () => {
+test('Quick Bar sends Enter directly and refuses an invalid target', async () => {
   const previousDocument = globalThis.document;
   const previousStorage = globalThis.localStorage;
   const dom = fakeQuickBarDom();
@@ -511,7 +548,6 @@ test('target change during template send review prevents a send', async () => {
   });
   const firstTarget = target('target1234');
   let currentTarget = firstTarget;
-  let reviews = 0;
   const writes = [];
   try {
     const quickBar = createQuickBar({
@@ -521,7 +557,7 @@ test('target change during template send review prevents a send', async () => {
         async writeQuickBar(value) { return value; },
       },
       setStatus() {},
-      promptDialog: async () => { reviews += 1; currentTarget = target('target5678'); return true; },
+      promptDialog: async () => assert.fail('Quick Bar sends do not open a review'),
       target: () => currentTarget,
       effectiveSystem: () => 'generic',
       write: async (...args) => { writes.push(args); return true; },
@@ -530,8 +566,13 @@ test('target change during template send review prevents a send', async () => {
     quickBar.setVisible(true, { announce: false });
     dom.$('qb-buttons').children[0].click();
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(reviews, 1);
-    assert.deepEqual(writes, []);
+    assert.deepEqual(writes, [['target1234', 'ip route add 10.0.0.0/24\r']]);
+    currentTarget = { ...firstTarget, disposed: true };
+    quickBar.renderBar();
+    assert.equal(dom.$('qb-buttons').children[0].getAttribute('aria-disabled'), 'true');
+    dom.$('qb-buttons').children[0].click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(writes.length, 1);
   } finally {
     if (previousDocument === undefined) delete globalThis.document;
     else globalThis.document = previousDocument;
@@ -559,7 +600,6 @@ test('a 4096-character command may still append Enter', async () => {
     kind: 'ssh', disposed: false, exited: false, localMode: false, readOnly: false,
   };
   const writes = [];
-  let reviewCount = 0;
   try {
     const quickBar = createQuickBar({
       $: dom.$,
@@ -568,7 +608,7 @@ test('a 4096-character command may still append Enter', async () => {
         async writeQuickBar(value) { return value; },
       },
       setStatus() {},
-      promptDialog: async () => { reviewCount += 1; return true; },
+      promptDialog: async () => assert.fail('Quick Bar Enter sends do not open a review'),
       target: () => target,
       effectiveSystem: () => 'generic',
       write: async (...args) => { writes.push(args); return true; },
@@ -577,7 +617,6 @@ test('a 4096-character command may still append Enter', async () => {
     quickBar.setVisible(true, { announce: false });
     dom.$('qb-buttons').children[0].click();
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(reviewCount, 1);
     assert.equal(writes.length, 1);
     assert.equal(writes[0][1].length, MAX_TEXT + 1);
     assert.equal(writes[0][1].at(-1), '\r');

@@ -7,9 +7,9 @@ export function initSshAuth({ $, api, blocked }) {
   const fieldsEl = $('ssh-auth-fields');
   const oneKeyWrap = $('ssh-auth-onekey-wrap');
   const oneKeySelect = $('ssh-auth-onekey');
-  const oneKeyNote = $('ssh-auth-onekey-note');
   const rememberWrap = $('ssh-auth-remember-wrap');
   const rememberCheck = $('ssh-auth-remember');
+  const identityChoice = '__manual_identity__';
   let active = null;
 
   function resetEye(input, button) {
@@ -26,14 +26,17 @@ export function initSshAuth({ $, api, blocked }) {
   function clearFields() {
     if (active) {
       for (const input of active.inputs) { input.value = ''; input.type = 'password'; input.remove(); }
+      active.usernameInput && (active.usernameInput.value = '');
+      active.identityFile = null;
+      active.identityName?.remove();
+      active.identityButton?.remove();
       active = null;
     }
     fieldsEl.innerHTML = '';
     fieldsEl.hidden = false;
-    oneKeySelect.replaceChildren(new Option('Manual password', ''));
+    oneKeySelect.replaceChildren();
     oneKeySelect.value = '';
     oneKeyWrap.hidden = true;
-    oneKeyNote.hidden = true;
     rememberCheck.checked = false;
     rememberWrap.hidden = true;
     endpointEl.textContent = '';
@@ -62,19 +65,29 @@ export function initSshAuth({ $, api, blocked }) {
     e.preventDefault();
     if (!active || !e.isTrusted) return;
     const remember = rememberCheck.checked;
-    if (oneKeySelect.value) {
+    if (oneKeySelect.value === identityChoice) {
+      if (!active.usernameInput?.value.trim() || !active.identityFile) return;
+      reply({ username: active.usernameInput.value, identityFile: active.identityFile });
+    } else if (oneKeySelect.value) {
       reply({ oneKeyId: oneKeySelect.value, remember });
     } else if (active.passwordChoice) {
-      reply({ answers: active.inputs.map((input) => input.value), remember });
+      if (!active.usernameInput?.value.trim()) return;
+      reply({
+        username: active.usernameInput.value,
+        answers: active.inputs.map((input) => input.value),
+        remember,
+      });
     } else {
       reply(active.inputs.map((input) => input.value));
     }
   }
   form.addEventListener('submit', submit);
 
-  oneKeySelect.addEventListener('change', () => {
+  function syncChoice() {
     if (!active) return;
-    const usingSaved = Boolean(oneKeySelect.value);
+    const mode = oneKeySelect.value;
+    const usingSaved = mode !== '' && mode !== identityChoice;
+    const usingIdentity = mode === identityChoice;
     for (const input of active.inputs) {
       input.value = '';
       input.disabled = usingSaved;
@@ -82,9 +95,20 @@ export function initSshAuth({ $, api, blocked }) {
       if (eye) resetEye(input, eye);
       else input.type = 'password';
     }
-    fieldsEl.hidden = usingSaved;
-    oneKeyNote.hidden = !usingSaved;
-  });
+    if (active.usernameInput) {
+      active.usernameInput.disabled = usingSaved;
+      active.usernameInput.value = usingSaved ? active.defaultUsername : active.usernameInput.value;
+    }
+    if (active.usernameLabel) active.usernameLabel.hidden = usingSaved;
+    active.identityFile = null;
+    if (active.identityName) active.identityName.textContent = 'No identity file selected';
+    if (active.identityButton) active.identityButton.hidden = !usingIdentity;
+    if (active.identityName) active.identityName.hidden = !usingIdentity;
+    for (const label of active.answerLabels) label.hidden = usingSaved || usingIdentity;
+    fieldsEl.hidden = false;
+    rememberWrap.hidden = !active.passwordChoice || usingIdentity;
+  }
+  oneKeySelect.addEventListener('change', syncChoice);
 
   function cancel(e) {
     e?.preventDefault?.();
@@ -100,14 +124,38 @@ export function initSshAuth({ $, api, blocked }) {
 
   function show(id, challenge) {
     if (!challenge || typeof challenge.token !== 'string'
-        || !Array.isArray(challenge.prompts) || challenge.prompts.length === 0) return;
+        || !Array.isArray(challenge.prompts)) return;
+    const passwordChoice = typeof challenge.passwordUsername === 'string';
+    const canChooseIdentity = challenge.identityChoice === true;
+    if (!challenge.prompts.length && !passwordChoice && !canChooseIdentity) return;
     if (blocked()) {
       api.replySsh(id, challenge.token, null).catch(() => {});
       return;
     }
     clearFields();
-    const passwordChoice = typeof challenge.passwordUsername === 'string';
     const inputs = [];
+    const answerLabels = [];
+    const defaultUsername = String(challenge.username || challenge.passwordUsername || '');
+    let usernameInput = null;
+    let usernameLabel = null;
+    if (passwordChoice || canChooseIdentity) {
+      usernameLabel = document.createElement('label');
+      usernameLabel.className = 'field';
+      const caption = document.createElement('span');
+      caption.textContent = 'Username';
+      usernameInput = document.createElement('input');
+      usernameInput.type = 'text';
+      usernameInput.required = true;
+      usernameInput.autocomplete = 'username';
+      usernameInput.maxLength = 64;
+      usernameInput.pattern = '[A-Za-z0-9_][A-Za-z0-9_.\\-]{0,63}';
+      usernameInput.spellcheck = false;
+      usernameInput.value = defaultUsername;
+      usernameInput.readOnly = challenge.usernameChangeAllowed === false;
+      usernameInput.setAttribute('aria-label', 'Username');
+      usernameLabel.append(caption, usernameInput);
+      fieldsEl.appendChild(usernameLabel);
+    }
     for (const p of challenge.prompts.slice(0, 8)) {
       const label = document.createElement('label');
       label.className = 'field';
@@ -137,23 +185,84 @@ export function initSshAuth({ $, api, blocked }) {
       } else label.append(caption, input);
       fieldsEl.appendChild(label);
       inputs.push(input);
+      answerLabels.push(label);
     }
     const choices = Array.isArray(challenge.oneKeys) ? challenge.oneKeys : [];
+    if (passwordChoice && (choices.length || canChooseIdentity)) {
+      const manual = document.createElement('option');
+      manual.value = '';
+      manual.textContent = 'Manual password';
+      oneKeySelect.appendChild(manual);
+    }
+    if (canChooseIdentity) {
+      const identity = document.createElement('option');
+      identity.value = identityChoice;
+      identity.textContent = 'Manual private key';
+      oneKeySelect.appendChild(identity);
+    }
     if (passwordChoice) {
       for (const choice of choices) {
         if (typeof choice?.id === 'string' && typeof choice.name === 'string') {
-          oneKeySelect.add(new Option(choice.name, choice.id));
+          const option = document.createElement('option');
+          option.value = choice.id;
+          option.textContent = choice.name;
+          oneKeySelect.appendChild(option);
         }
       }
-      oneKeyWrap.hidden = false;
-      rememberWrap.hidden = false;
-      oneKeyNote.textContent = 'This OneKey is reused for password-only automatic reconnects on this tab.';
     }
-    endpointEl.textContent = `Authenticate to ${String(challenge.endpoint || 'the server')}`;
-    instructionEl.textContent = String(challenge.instruction || '').slice(0, 512);
-    active = { id, token: challenge.token, inputs, passwordChoice };
+    const identityName = document.createElement('span');
+    identityName.className = 'note';
+    identityName.textContent = 'No identity file selected';
+    identityName.hidden = true;
+    const identityButton = document.createElement('button');
+    identityButton.type = 'button';
+    identityButton.className = 'pt-btn';
+    identityButton.textContent = 'Browse…';
+    identityButton.hidden = true;
+    fieldsEl.append(identityButton, identityName);
+    endpointEl.textContent = String(challenge.endpoint || 'the server').replace(/^[^@]+@/, '');
+    const instruction = String(challenge.instruction || '');
+    instructionEl.textContent = /^Enter your SSH password\.?$/i.test(instruction)
+      ? '' : instruction.slice(0, 512);
+    instructionEl.hidden = !instructionEl.textContent;
+    active = {
+      id, token: challenge.token, inputs, passwordChoice, usernameInput, usernameLabel, defaultUsername,
+      identityFile: null, identityName, identityButton, answerLabels,
+    };
+    const state = active;
+    identityButton.addEventListener('click', async () => {
+      if (active !== state || !dlg.open) return;
+      try {
+        const result = await api.chooseIdentity();
+        if (active !== state || !result || result.canceled || typeof result.path !== 'string') return;
+        state.identityFile = result.path;
+        state.identityName.textContent = result.path.split(/[\\/]/).pop();
+      } catch { /* canceled or unavailable chooser */ }
+    });
+    usernameInput?.addEventListener('input', () => {
+      if (active !== state) return;
+      if (oneKeySelect.value && oneKeySelect.value !== identityChoice) {
+        oneKeySelect.value = '';
+        syncChoice();
+      } else if (oneKeySelect.value === identityChoice) {
+        state.identityFile = null;
+        state.identityName.textContent = 'No identity file selected';
+      } else {
+        for (const input of inputs) input.value = '';
+      }
+      for (const option of [...oneKeySelect.options]) {
+        if (option.value && option.value !== identityChoice) option.remove();
+      }
+    });
+    const hasMethodPicker = passwordChoice && (choices.length > 0 || canChooseIdentity)
+      || (!passwordChoice && canChooseIdentity);
+    oneKeyWrap.hidden = !hasMethodPicker;
+    if (canChooseIdentity && !passwordChoice) {
+      oneKeySelect.value = identityChoice;
+    }
+    if (hasMethodPicker || passwordChoice) syncChoice();
     if (!dlg.open) dlg.showModal();
-    inputs[0]?.focus();
+    (usernameInput || inputs[0])?.focus();
   }
 
   return {

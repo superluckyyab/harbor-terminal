@@ -19,7 +19,8 @@ function localUserName() {
 }
 
 async function createRuntime({
-  descriptor, request, verifyHost, ask, oneKeyAnswers, oneKeyRejected, onAuthSuccess, revalidateSerial,
+  descriptor, request, verifyHost, ask, oneKeyAnswers, oneKeyRejected,
+  onAuthSuccess, onConnectionReady, revalidateSerial,
 }) {
   // Legacy (non-UTF-8) encodings are only honored for PTY kinds on
   // platforms with raw PTY bytes (validated in resolveSession); ConPTY is
@@ -51,6 +52,7 @@ async function createRuntime({
       oneKeyAnswers,
       oneKeyRejected,
       onAuthSuccess,
+      onConnectionReady,
     });
   } else if (descriptor.executable) {
     // local / ssh / sftp / tmux / tunnel: PTY-backed interactive process;

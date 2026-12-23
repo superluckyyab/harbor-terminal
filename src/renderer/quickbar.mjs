@@ -119,6 +119,11 @@ export function parseQuickBarTemplate(text) {
   }));
 }
 
+export function detectQuickBarTemplate(text) {
+  if (typeof text !== 'string' || !text.includes('{{')) return false;
+  try { return parseQuickBarTemplate(text).length > 0; } catch { return true; }
+}
+
 export function validateQuickBarTemplate(text, escapes = false) {
   const fields = parseQuickBarTemplate(text);
   if (escapes) {
@@ -317,7 +322,16 @@ export function formatCommandHistoryLabel(command, entry, maxChars = 48) {
   const fields = command.template ? parseQuickBarTemplate(command.text) : [];
   let raw;
   if (command.template && fields.length > 0 && isPlainObject(entry?.values)) {
-    raw = fields.map((field) => {
+    const history = Array.isArray(command.history) ? command.history : [];
+    const rows = history
+      .filter((item) => isPlainObject(item?.values))
+      .map((item) => item.values);
+    rows.push(effectiveCommandValues(command));
+    const varying = fields.filter((field) => new Set(rows.map((values) => (
+      Object.hasOwn(values, field.name) ? values[field.name] : field.defaultValue
+    ))).size > 1);
+    const shownFields = varying.length ? varying : fields;
+    raw = shownFields.map((field) => {
       const val = Object.hasOwn(entry.values, field.name) ? entry.values[field.name] : field.defaultValue;
       return `${field.name}=${val}`;
     }).join(', ');

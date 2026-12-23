@@ -182,7 +182,6 @@
       <button type="button" class="pt-btn" id="qb-hide">Hide Quick Bar</button>
     </div>
   </details>
-  <select id="qb-group" class="qb-group" aria-label="Quick command group"></select>
   <div id="qb-buttons" class="qb-buttons" role="toolbar" aria-label="Quick commands"></div>
   <span class="qb-target quiet" id="qb-target"></span>
 </div>
@@ -493,7 +492,6 @@
     <div class="qbm-right">
       <label class="qbm-field"><span>Label:</span><span class="qbm-labelrow"><input id="qbm-label" type="text" maxlength="64" spellcheck="false" aria-label="Command label"><select id="qbm-icon" title="Icon glyph" aria-label="Icon glyph"></select></span></label>
       <label class="qbm-field"><span>Type:</span><select id="qbm-type" aria-label="Command type"><option value="send">Send Text</option><option value="literal">Send Literal Text</option><option value="send-enter">Send Text + Enter</option><option value="literal-enter">Send Literal Text + Enter</option></select></label>
-      <label class="qbm-opt"><input type="checkbox" id="qbm-template"> Use editable fields</label>
       <div class="qbm-text-tools"><button type="button" id="qbm-field-insert" class="pt-btn">Insert field…</button><span>Use {{name=default}} or required {{name}}; repeated names share a value.</span></div>
       <label class="qbm-field qbm-text"><span>Text:</span><textarea id="qbm-text" rows="6" maxlength="4096" spellcheck="false" aria-label="Command text" title="Never store passwords or secrets here — they are kept in plain text. Commands are sent to the single focused target terminal — never broadcast, never recorded, never executed automatically."></textarea></label>
     </div>
@@ -519,8 +517,6 @@
 </dialog>
 <dialog id="qb-fields-dialog" class="modal qbf" aria-labelledby="qbf-title">
   <header class="modal-head"><span id="qbf-title">Edit Command</span><button type="button" id="qbf-close" class="pt-btn" aria-label="Cancel">×</button></header>
-  <p id="qbf-target" class="qbf-target quiet"></p>
-  <p id="qbf-warning" class="qbf-warning" hidden>This command contains a control character or Enter.</p>
   <div id="qbf-fields" class="qbf-fields"></div>
   <label class="qbf-preview"><span>Resolved preview (JSON-escaped, complete payload)</span><textarea id="qbf-preview" readonly spellcheck="false"></textarea></label>
   <div id="qbf-error" class="qbf-error" role="alert" hidden></div>
@@ -682,13 +678,12 @@
   <form id="ssh-auth-form" class="search-online-body" autocomplete="off">
     <div class="note" id="ssh-auth-endpoint"></div>
     <div class="note" id="ssh-auth-instruction"></div>
-    <label class="field" id="ssh-auth-onekey-wrap" hidden><span>OneKey:</span><select id="ssh-auth-onekey"><option value="">Manual password</option></select></label>
-    <div class="note" id="ssh-auth-onekey-note" hidden>This password will be reused for automatic reconnects on this tab.</div>
+    <label class="field" id="ssh-auth-onekey-wrap" hidden><span>Authentication method:</span><select id="ssh-auth-onekey"></select></label>
     <div id="ssh-auth-fields"></div>
     <label class="check" id="ssh-auth-remember-wrap" hidden><input type="checkbox" id="ssh-auth-remember"> Remember password</label>
-    <div class="pt-actions">
-      <button type="submit" id="ssh-auth-go" class="pt-btn accent">Connect</button>
+    <div class="pt-actions ssh-auth-actions">
       <button type="button" id="ssh-auth-cancel" class="pt-btn">Cancel</button>
+      <button type="submit" id="ssh-auth-go" class="pt-btn accent">Connect</button>
     </div>
   </form>
 </dialog>

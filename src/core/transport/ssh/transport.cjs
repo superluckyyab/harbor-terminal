@@ -15,6 +15,7 @@ const LOGIN_MS = 120_000;
 const MAX_RAW_QUEUE = 20 * 1024 * 1024;
 const MAX_TEXT_QUEUE = 256 * 1024;
 const OPEN_MS = 15_000;
+const MAX_USERNAME_RESTARTS = 2;
 
 
 // Callback-adapter used for connect/shell/subsystem/exec/forwardOut opens:
@@ -64,7 +65,8 @@ function asChildChannel(stream) {
 // deps:  {term, home, localUser, agent, verifyHost(peer,key,signal), ask(challenge,signal)}
 function createSshTransport(remote, {
   term, home, localUser, agent, verifyHost, ask,
-  oneKeyAnswers = async () => null, oneKeyRejected = () => {}, onAuthSuccess = () => {},
+  oneKeyAnswers = async () => null, oneKeyRejected = () => {},
+  onAuthSuccess = () => {}, onConnectionReady = () => {},
 }) {
   const controller = new AbortController();
   const signal = controller.signal;
@@ -76,12 +78,20 @@ function createSshTransport(remote, {
   let sessionReady = false;
   let cols = 80, rows = 24;
   let mainClient = null;
+  let connectedRemote = remote;
+  let pendingManualChoice = null;
   let exitCode = null, exitSignal = null;
-  const passwordAttempt = createPasswordChoiceAttempt((choice) => onAuthSuccess(remote, choice));
+  const passwordAttempt = createPasswordChoiceAttempt((choice) => onAuthSuccess(connectedRemote, choice));
+
+  function clearManualChoice() {
+    pendingManualChoice?.answers?.fill?.('');
+    pendingManualChoice = null;
+  }
 
   function closeOnError(err) {
     if (closed) return;
     closed = true;
+    clearManualChoice();
     passwordAttempt.clear();
     if (!controller.signal.aborted) {
       controller.abort(err instanceof Error ? err : new Error('SSH session closed'));
@@ -102,30 +112,50 @@ function createSshTransport(remote, {
   }
 
 
-  function makeAuth(peer) {
-    return createAuthHandler(peer, remote, {
+  function makeAuth(peer, authRemote, manualChoice, onUsernameRestart) {
+    return createAuthHandler(peer, authRemote, {
       home, localUser, agent, ask, oneKeyAnswers, oneKeyRejected, signal, closeOnError,
-      onPasswordChoice: peer === remote ? (choice) => passwordAttempt.select(choice) : undefined,
-      onPasswordRejected: peer === remote ? passwordAttempt.reject : undefined,
+      manualChoice,
+      onUsernameRestart,
+      onIdentityChoice: peer === authRemote ? (choice) => {
+        connectedRemote = { ...authRemote, user: choice?.username || authRemote.user || localUser };
+        if (choice?.identityFile) connectedRemote.identityFile = choice.identityFile;
+        else delete connectedRemote.identityFile;
+      } : undefined,
+      onPasswordChoice: peer === authRemote ? (choice) => passwordAttempt.select(choice) : undefined,
+      onPasswordRejected: peer === authRemote ? passwordAttempt.reject : undefined,
     });
   }
 
   // ---- one authenticated connection to a peer ----
-  function connect(peer, sock) {
+  function connect(peer, sock, authRemote = remote, manualChoice = null) {
     const client = new Client();
     clients.push(client);
-    const authHandler = makeAuth(peer);
+    let retiring = false;
     client.once('ready', () => {
-      if (peer === remote) passwordAttempt.ready().catch(() => {});
+      if (peer === authRemote) passwordAttempt.ready().catch(() => {});
     });
     client.on('error', (err) => {
+      if (retiring) return;
       if (err && err.level === 'agent') return; // missing/dead agent is nonfatal
       closeOnError(err);
     });
-    client.once('close', () => closeOnError(new Error('SSH connection closed')));
+    client.once('close', () => {
+      if (!retiring) closeOnError(new Error('SSH connection closed'));
+    });
     return guarded((done) => {
+      const authHandler = makeAuth(peer, authRemote, manualChoice, (choice) => {
+        if (retiring || signal.aborted) return;
+        retiring = true;
+        const err = new Error('SSH username changed; restarting authentication');
+        err.sshUsernameRestart = choice;
+        done(err);
+        client.destroy();
+      });
       client.once('ready', () => done(null, client));
-      client.once('error', (err) => { if (!err || err.level !== 'agent') done(err || new Error('SSH connection failed')); });
+      client.once('error', (err) => {
+        if (!retiring && (!err || err.level !== 'agent')) done(err || new Error('SSH connection failed'));
+      });
       client.on('change password', () => done(new Error('Server requested a password change')));
       client.connect({
         host: peer.host,
@@ -165,15 +195,58 @@ function createSshTransport(remote, {
 
   async function startInner() {
     let sock;
+    let jumpClient = null;
     if (remote.jump && remote.jump.host) {
       const jumpPeer = { host: remote.jump.host, port: remote.jump.port, user: remote.jump.user };
-      const jumpClient = await connect(jumpPeer);
-      sock = await guarded((done) => {
-        jumpClient.forwardOut('127.0.0.1', 0, remote.host, remote.port, done);
-      }, { signal, dispose: (ch) => ch.destroy() });
+      jumpClient = await connect(jumpPeer);
+    }
+    const openForward = (peer) => guarded((done) => {
+      jumpClient.forwardOut('127.0.0.1', 0, peer.host, peer.port, done);
+    }, { signal, dispose: (ch) => ch.destroy() });
+    if (jumpClient) {
+      sock = await openForward(remote);
       sock.on('error', closeOnError);
     }
-    mainClient = await connect(remote, sock);
+
+    let authRemote = { ...remote };
+    let restarts = 0;
+    for (;;) {
+      const choice = pendingManualChoice;
+      connectedRemote = {
+        ...authRemote,
+        user: authRemote.user || localUser,
+        ...(choice?.kind === 'identity' ? { identityFile: choice.identityFile } : {}),
+      };
+      try {
+        mainClient = await connect(authRemote, sock, authRemote, choice);
+        clearManualChoice();
+        try { await onConnectionReady(connectedRemote); } catch { /* session state is best effort */ }
+        break;
+      } catch (error) {
+        const next = error?.sshUsernameRestart;
+        if (!next) {
+          clearManualChoice();
+          throw error;
+        }
+        if (restarts >= MAX_USERNAME_RESTARTS || signal.aborted) {
+          next.answers?.fill?.('');
+          clearManualChoice();
+          throw new Error('SSH username change could not be completed');
+        }
+        restarts += 1;
+        clearManualChoice();
+        pendingManualChoice = next;
+        authRemote = { ...remote, user: next.username };
+        delete authRemote.identityFile;
+        if (jumpClient) {
+          try { sock?.destroy(); } catch { /* retired */ }
+          sock = await openForward(authRemote);
+          sock.on('error', closeOnError);
+        } else {
+          sock = undefined;
+        }
+      }
+    }
     stream = await guarded((done) => {
       mainClient.shell({ term: term || 'xterm-256color', cols, rows }, (err, channel) => {
         // ssh2 may parse exit-status in the same packet as shell success,
