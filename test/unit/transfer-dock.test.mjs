@@ -121,11 +121,15 @@ const base = (phase, token, extra = {}) => ({
 
 test('waiting -> running -> done renders one row; next transfer replaces it', () => {
   const h = harness();
+  assert.equal(h.dock.isBusy(), false);
   h.emit(base('waiting', 'a'));
+  assert.equal(h.dock.isBusy(), true);
   assert.equal(h.els['transfer-dock'].hidden, false);
   h.emit(base('running', 'a'));
+  assert.equal(h.dock.isBusy(), true);
   assert.equal(h.jobEl().dataset.phase, 'running');
   h.emit(base('done', 'a'));
+  assert.equal(h.dock.isBusy(), false);
   assert.equal(h.jobEl().dataset.phase, 'done');
   h.emit(base('waiting', 'b'));
   assert.equal(h.els['transfer-jobs'].children.length, 1);

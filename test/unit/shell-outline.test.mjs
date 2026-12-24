@@ -70,11 +70,14 @@ function feedCommand(f, prompt, cmd) {
 test('OSC133 A/B/C records only the synthetic command text', async () => {
   const f = fakeTerm();
   let calls = 0;
-  const o = attachShellOutline(f.term, () => { calls += 1; });
+  let sequence = 0;
+  const o = attachShellOutline(f.term, () => { calls += 1; }, () => ++sequence);
   feedCommand(f, '$ ', 'echo hello');
   assert.equal(o.entries.length, 1);
   assert.equal(o.entries[0].label, 'echo hello');
   assert.equal(o.entries[0].kind, 'command');
+  assert.equal(o.entries[0].sequence, 1);
+  assert.ok(Number.isFinite(o.entries[0].createdAt));
   await Promise.resolve(); // onChange is microtask-scheduled
   assert.equal(calls, 1);
   o.dispose();

@@ -134,6 +134,7 @@ export function createTransferDock({ $, api, fmtBytes, setStatus, layout, onStar
     visibility(false);
   });
   return {
+    isBusy: () => Boolean(current && !FINAL.has(current.phase)),
     // Drop a completed row so another protocol's bar (e.g. automatic
     // ZMODEM) can take the slot — never touches an active transfer.
     dismissFinished: clearFinished,

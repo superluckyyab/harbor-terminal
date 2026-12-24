@@ -634,7 +634,7 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 .menubar, .pane-head, .dock-list, .tab-bar, .ctx-row,
 .search-bar, .bottom-head, .dock-tab, .mb-tool, .pt-btn,
 .dock-empty,
-#explorer-filter, #session-filter, #outline-filter {
+#explorer-filter, #session-filter, #outline-filter, #outline-mark-name {
   font-family: Menlo, Consolas, monospace;
   font-size: var(--ui-font-size);
 }
@@ -648,13 +648,16 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 .pt-btn { padding: 0 5px; }
 
 /* thin underline dock filters (no boxed chrome; dialogs keep readable boxes) */
-#explorer-filter, #session-filter, #outline-filter {
+#explorer-filter, #session-filter, #outline-filter, #outline-mark-name {
   border: none; border-bottom: 1px solid var(--border);
   background: transparent; height: 24px; margin: 0 6px; padding: 0 4px;
   flex-shrink: 0;
 }
+#outline-filter, #outline-mark-name {
+  flex: 1 1 0; min-width: 0; flex-shrink: 1;
+}
 #explorer-filter::placeholder, #session-filter::placeholder,
-#outline-filter::placeholder {
+#outline-filter::placeholder, #outline-mark-name::placeholder {
   color: var(--muted); opacity: 1;
 }
 
@@ -710,13 +713,14 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 }
 @media (max-height: 480px) {
   .workbench .pane-head { height: 20px; flex-basis: 20px; }
-  #explorer-filter, #session-filter, #outline-filter { height: 20px; }
+  #explorer-filter, #session-filter, #outline-filter, #outline-mark-name { height: 20px; }
   .workbench .dock-list, .workbench .dock-list li { padding-block: 0; }
   .workbench .dock-body { padding: 0 6px; }
   #dock-left .dock-tabs { height: 22px; flex-basis: 22px; }
   #dock-left .pane-head { display: none; }
   #dock-left .dock-filter-row { margin: 2px 0; }
-  #dock-left #explorer-filter, #dock-left #session-filter, #dock-left #outline-filter { height: 18px; }
+  #dock-left #explorer-filter, #dock-left #session-filter, #dock-left #outline-filter,
+  #dock-left #outline-mark-name { height: 18px; }
 }
 
 /* caret-row tint, scoped to the xterm row containing the cursor */
@@ -1390,8 +1394,26 @@ body.dock-dragging:has(.grip-bottom.dragging, .grip-left-split.dragging) { curso
 .agent-msg:empty { display: none; }
 .agent-msg.bad { color: var(--err, #e88); }
 .outline-target { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.outline-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.outline-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .outline-source { flex: 0 0 14px; text-align: center; font: bold 12px/1 monospace; }
 .outline-manual::before { content: ">_"; color: var(--pink); }
 .outline-dsh::before { content: "◆"; color: var(--accent); }
 .outline-nojump { opacity: .55; }
+.outline-footer {
+  flex: 0 0 auto; display: flex; justify-content: flex-end; align-items: center;
+  flex-wrap: wrap; gap: 5px 12px; padding: 3px 8px;
+  border-top: 1px solid var(--border); font: var(--ui-font-size) Menlo, Consolas, monospace;
+}
+.outline-toggle { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.outline-toggle .okm-switch { flex: 0 0 30px; }
+#outline-body .dock-list { overflow: visible; flex: none; }
+#outline-body .dock-list .state { flex: 0 0 auto; margin-left: 0; }
+#outline-body .outline-time {
+  flex: 0 0 auto; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+#outline-body .outline-time[data-color="0"] { color: var(--accent); }
+#outline-body .outline-time[data-color="1"] { color: var(--blue); }
+#outline-body .outline-time[data-color="2"] { color: var(--pink); }
+#outline-body .outline-time[data-color="3"] { color: var(--green); }
+#outline-body .outline-time[data-color="4"] { color: var(--yellow); }
+#outline-body .outline-time[data-color="5"] { color: var(--danger); }

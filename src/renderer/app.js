@@ -20,6 +20,11 @@ import { createSendTrigger, validateTriggerPattern, TRIGGER_REPLY_MAX } from './
 import { initScreenLockUI } from './screen-lock-ui.mjs';
 import { initSshAuth } from './ssh-auth-ui.mjs';
 import { attachShellOutline, pastedCommandMarker } from './shell-outline.mjs';
+import {
+  formatOutlineTime, isSafeOutlineCommand, orderOutlineEntries, outlineBookmarkLabel,
+  outlineFollowScrollTop, outlineReplayDecision, pairOutlineEntries,
+  readOutlineTimePreference, writeOutlineTimePreference,
+} from './outline-ux.mjs';
 import { createTypedCommandRecorder } from './typed-outline.mjs';
 import { wireTerminalHints } from './terminal-hints.mjs';
 import { createAgentSentView } from './agent-sent-view.mjs';
@@ -80,6 +85,12 @@ const tunnelsOverlay = $('tunnels-overlay');
 const tunnelList = $('tunnel-list');
 const outlineBody = $('outline-body');
 const outlineFilter = $('outline-filter');
+const outlineMarkName = $('outline-mark-name');
+const outlineResend = $('outline-resend');
+const outlineFollow = $('outline-follow');
+const outlineTime = $('outline-time');
+try { outlineTime.checked = readOutlineTimePreference(localStorage); }
+catch { outlineTime.checked = false; }
 const senderInput = $('sender-input');
 const senderEnter = $('sender-enter');
 const senderSend = $('sender-send');
@@ -1625,6 +1636,155 @@ function outlineTargetRecord() {
   return workbenchTargetRecord();
 }
 
+let outlineFollowGeneration = 0;
+let outlineReplayBusy = false;
+let outlineObservedList = null;
+
+function scheduleOutlineFollow(target = outlineTargetRecord()) {
+  const generation = ++outlineFollowGeneration;
+  requestAnimationFrame(() => {
+    if (generation !== outlineFollowGeneration || !outlineFollow.checked
+      || outlineTargetRecord() !== target || !outlineBody.getClientRects().length) return;
+    outlineBody.scrollTop = outlineFollowScrollTop(
+      true, outlineBody.scrollTop, outlineBody.scrollHeight, outlineBody.clientHeight,
+    );
+  });
+}
+
+function settleOutlineRebuild(target, previousScrollTop) {
+  if (outlineFollow.checked) {
+    scheduleOutlineFollow(target);
+    return;
+  }
+  outlineFollowGeneration += 1;
+  outlineBody.scrollTop = outlineFollowScrollTop(
+    false, previousScrollTop, outlineBody.scrollHeight, outlineBody.clientHeight,
+  );
+}
+
+const outlineBodyResize = new ResizeObserver(() => {
+  if (outlineFollow.checked) scheduleOutlineFollow();
+});
+outlineBodyResize.observe(outlineBody);
+
+function outlineReplayBusyFor(t) {
+  return !!senderJob || pasteBusy || scpBusy || !!modemRun || !!autoZState
+    || !!transferDock?.isBusy?.() || !!t?.sendTrigger || !!t?.syncChannel
+    || !!(t?.accountArm && !t.accountArm.done);
+}
+
+function outlineReplayAction(entry, t, trusted, approved = false) {
+  return outlineReplayDecision({
+    entry,
+    resend: outlineResend.checked,
+    trusted,
+    target: t,
+    currentTarget: outlineTargetRecord(),
+    locked: document.body.classList.contains('screen-is-locked'),
+    busy: outlineReplayBusyFor(t),
+    bufferType: t?.term?.buffer?.active?.type,
+    approved,
+  });
+}
+
+function outlineJump(entry, t) {
+  if (!t || t !== outlineTargetRecord() || t.disposed) {
+    setStatus('Outline target changed — no action taken.', true);
+    return;
+  }
+  if (!entry.marker || entry.marker.isDisposed) {
+    setStatus(entry.marker ? 'Scrollback trimmed — cannot jump to this Outline entry.'
+      : 'This Outline entry has no terminal line to jump to.', true);
+    return;
+  }
+  try { t.term.scrollToLine(entry.marker.line); }
+  catch { setStatus('Could not jump to this Outline entry.', true); }
+}
+
+async function activateOutlineEntry(event, entry, t) {
+  if (!event.isTrusted) return;
+  if (entry.kind !== 'command') {
+    outlineJump(entry, t);
+    return;
+  }
+  if (outlineReplayBusy) {
+    setStatus('Outline resend is busy — wait for the current command to finish.', true);
+    return;
+  }
+  const action = outlineReplayAction(entry, t, event.isTrusted);
+  if (action === 'jump') { outlineJump(entry, t); return; }
+  if (action === 'ignore') return;
+  if (action === 'invalid') {
+    setStatus('Outline command contains no usable text, controls, or bidirectional formatting — not sent.', true);
+    return;
+  }
+  if (action === 'blocked') {
+    setStatus('Outline resend blocked — target is stale, locked, read-only, busy, or unavailable.', true);
+    return;
+  }
+
+  outlineReplayBusy = true;
+  try {
+    let approved = false;
+    if (action === 'review') {
+      const result = await promptDialog({
+        title: 'Review Outline command',
+        note: entry.label,
+        okLabel: 'Send command',
+      });
+      if (result === null) return;
+      approved = true;
+    }
+    if (outlineReplayAction(entry, t, true, approved) !== 'send') {
+      setStatus('Outline resend blocked — target or permissions changed before sending.', true);
+      return;
+    }
+    const ok = await writePaste(t, `${entry.label}\r`);
+    if (ok === true) setStatus(`Resent Outline command to ${t.nameSpan.textContent}.`);
+    else setStatus('Outline command could not be sent — target is no longer accepting input.', true);
+  } catch {
+    setStatus('Outline command could not be sent.', true);
+  } finally {
+    outlineReplayBusy = false;
+  }
+}
+
+function addOutlineBookmark(useDraftName = false) {
+  const t = outlineTargetRecord();
+  if (!t || t.disposed) { setStatus('No live Outline target to bookmark.', true); return false; }
+  if (t.term.buffer.active.type !== 'normal') {
+    setStatus('Cannot bookmark in alternate buffer.', true);
+    return false;
+  }
+  try {
+    if (typeof t.term.registerMarker !== 'function') throw new Error('no marker');
+    const marker = t.term.registerMarker(0);
+    if (!marker || marker.isDisposed) throw new Error('no marker');
+    const line = t.term.buffer.active.cursorY + 1;
+    const entry = {
+      marker,
+      label: outlineBookmarkLabel(useDraftName ? outlineMarkName.value : '', line, t.bookmarks.length + 1),
+      kind: 'bookmark',
+      sequence: ++t.outlineSequence,
+      createdAt: Date.now(),
+    };
+    t.bookmarks.push(entry);
+    marker.onDispose(() => {
+      const i = t.bookmarks.indexOf(entry);
+      if (i >= 0) t.bookmarks.splice(i, 1);
+      if (outlineTargetRecord() === t && !t.disposed) queueMicrotask(rebuildOutline);
+    });
+    while (t.bookmarks.length > 100) t.bookmarks.shift().marker.dispose();
+    rebuildOutline();
+    if (useDraftName) outlineMarkName.value = '';
+    setStatus('Bookmark added to Outline.');
+    return true;
+  } catch {
+    setStatus('Could not place bookmark.', true);
+    return false;
+  }
+}
+
 // Match each OSC 133 execution to at most one interactive send, while
 // both anchors are live. Keep the source even after scrollback is trimmed.
 function pairOutlineCommand(entry, shell) {
@@ -1632,30 +1792,20 @@ function pairOutlineCommand(entry, shell) {
   const match = shell.find((x) => !x.paired && x.kind === 'command' && x.label === entry.label
     && x.marker && !x.marker.isDisposed && Math.abs(x.marker.line - entry.marker.line) <= 1);
   if (!match) return;
-  match.paired = true;
-  match.source = entry.source;
-  entry.dupSuppressed = true;
+  pairOutlineEntries(match, entry);
 }
 
 function mergedOutlineEntries(t) {
   if (!t || t.disposed) return [];
   const shell = t.shellOutline ? t.shellOutline.entries : [];
   const typed = t.typedEntries || [];
-  // Entries survive marker disposal (trim/clear): a dead marker only means
-  // the scroll-to-line target is gone. Dead-marker history renders first in
-  // stable order, live markers sort by buffer line after it.
-  const all = [...t.bookmarks, ...shell, ...typed].filter((b) => b.marker);
   for (const entry of typed) pairOutlineCommand(entry, shell);
-  const gone = all.filter((b) => b.marker.isDisposed && !b.dupSuppressed);
-  const live = all.filter((b) => !b.marker.isDisposed && !b.dupSuppressed)
-    .sort((a, b) => a.marker.line - b.marker.line);
-  // Independent dsh output can be confined to the result view while a
-  // pager owns the alternate screen. Such runs have no scrollback anchor.
-  return [...gone, ...live, ...typed.filter(entry => !entry.marker)];
+  return orderOutlineEntries(t.bookmarks, shell, typed);
 }
 
 function rebuildOutline() {
   const q = outlineFilter.value.trim().toLowerCase();
+  const previousScrollTop = outlineBody.scrollTop;
   outlineBody.innerHTML = '';
   const t = outlineTargetRecord();
   const items = mergedOutlineEntries(t);
@@ -1669,6 +1819,9 @@ function rebuildOutline() {
     span.textContent = 'No outline';
     outlineBody.appendChild(span);
     outlineBody.classList.add('dock-empty');
+    if (outlineObservedList) outlineBodyResize.unobserve(outlineObservedList);
+    outlineObservedList = null;
+    settleOutlineRebuild(t, previousScrollTop);
     return;
   }
   if (items.length === 0) {
@@ -1678,6 +1831,9 @@ function rebuildOutline() {
       || (t.typedEntries && t.typedEntries.length)) ? 'No matching entries' : 'No commands yet';
     outlineBody.appendChild(span);
     outlineBody.classList.add('dock-empty');
+    if (outlineObservedList) outlineBodyResize.unobserve(outlineObservedList);
+    outlineObservedList = null;
+    settleOutlineRebuild(t, previousScrollTop);
     return;
   }
   outlineBody.classList.remove('dock-empty');
@@ -1716,16 +1872,29 @@ function rebuildOutline() {
       });
       li.appendChild(del);
     }
-    if (!live) {
-      li.classList.add('outline-nojump');
-      li.title = b.marker ? 'Scrollback trimmed — cannot jump' : 'No terminal line to jump to';
-    } else {
-      li.title = 'Scroll to line';
-      li.addEventListener('click', () => {
-        if (t.disposed || b.marker.isDisposed) return;
-        try { t.term.scrollToLine(b.marker.line); } catch { /* stale */ }
-      });
+    if (outlineTime.checked) {
+      const formatted = formatOutlineTime(b.createdAt);
+      if (formatted) {
+        const time = document.createElement('time');
+        time.className = 'outline-time';
+        time.dataset.color = String(formatted.colorIndex);
+        time.dateTime = new Date(b.createdAt).toISOString();
+        time.textContent = formatted.text;
+        time.title = formatted.title;
+        li.appendChild(time);
+      }
     }
+    if (!live) {
+      if (b.kind !== 'command' || !outlineResend.checked) li.classList.add('outline-nojump');
+      li.title = b.marker ? 'Scrollback trimmed — cannot jump' : 'No terminal line to jump to';
+    } else li.title = 'Scroll to line';
+    if (b.kind === 'command' && outlineResend.checked) {
+      li.title = isSafeOutlineCommand(b.label)
+        ? (!b.paired && !['manual', 'dsh', 'dsh-result'].includes(b.source)
+          ? `Review before sending: ${b.label}` : `Send command: ${b.label}`)
+        : 'Command is not safe to resend; click to jump if possible.';
+    }
+    li.addEventListener('click', (event) => { void activateOutlineEntry(event, b, t); });
     ul.appendChild(li);
   }
   if (shown === 0) {
@@ -1736,6 +1905,10 @@ function rebuildOutline() {
   } else {
     outlineBody.appendChild(ul);
   }
+  if (outlineObservedList) outlineBodyResize.unobserve(outlineObservedList);
+  outlineObservedList = outlineBody.querySelector('.dock-list');
+  if (outlineObservedList) outlineBodyResize.observe(outlineObservedList);
+  settleOutlineRebuild(t, previousScrollTop);
 }
 
 function syncWindowTitle() {
@@ -2209,6 +2382,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     kind: request.type, zone,
     disposed: false, exited: false, sessionReady: false,
     cleanupFns: [], bookmarks: [], typedEntries: [], resizeObserver: null,
+    outlineSequence: 0,
     shellOutline: null, typedOutline: null, agentSentView, agentResultView,
     agentControl: initialAgentControl,
     takeoverActive: false,
@@ -2220,7 +2394,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     try {
       record.shellOutline = attachShellOutline(term, () => {
         if (outlineTargetRecord() === record && !record.disposed) rebuildOutline();
-      });
+      }, () => ++record.outlineSequence);
       record.cleanupFns.push(() => { if (record.shellOutline) record.shellOutline.dispose(); });
     } catch { record.shellOutline = null; }
   }
@@ -2236,7 +2410,10 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
         onCommand: (text, marker, source, batch) => {
           // A trimmed marker only disables jumping to the command.
           if (record.disposed) return;
-          const entry = { marker, label: text, kind: 'command', source };
+          const entry = {
+            marker, label: text, kind: 'command', source,
+            sequence: ++record.outlineSequence, createdAt: Date.now(),
+          };
           if (batch?.following) {
             pastedEntries.push({ entry, batch: batch.group, original: marker });
             entry.marker = null;
@@ -4252,27 +4429,7 @@ const menuActions = {
   searchOnline: () => openSearchDialog(),
   terminalMouse: () => openMouseDialog(),
   lockScreen: () => { if (!anyDialogOpen()) screenLockUI.open(); },
-  bookmark: () => {
-    const t = centerTabs.get(activeId);
-    if (!t || t.disposed) { setStatus('No active center session to bookmark.', true); return; }
-    if (t.term.buffer.active.type !== 'normal') { setStatus('Cannot bookmark in alternate buffer.', true); return; }
-    try {
-      if (typeof t.term.registerMarker !== 'function') throw new Error('no marker');
-      const marker = t.term.registerMarker(0);
-      if (!marker) throw new Error('no marker');
-      const n = t.bookmarks.length + 1;
-      const entry = { marker, label: `Mark ${n} — line ${t.term.buffer.active.cursorY + 1}`, kind: 'bookmark' };
-      t.bookmarks.push(entry);
-      marker.onDispose(() => {
-        const i = t.bookmarks.indexOf(entry);
-        if (i >= 0) t.bookmarks.splice(i, 1);
-        if (t.id === activeId && !t.disposed) queueMicrotask(rebuildOutline);
-      });
-      while (t.bookmarks.length > 100) t.bookmarks.shift().marker.dispose();
-      rebuildOutline();
-      setStatus('Bookmark added to Outline.');
-    } catch { setStatus('Could not place bookmark.', true); }
-  },
+  bookmark: () => addOutlineBookmark(),
   gotoTop: () => { const t = activeTerm(); if (t) t.term.scrollToTop(); },
   gotoBottom: () => { const t = activeTerm(); if (t) t.term.scrollToBottom(); },
   toggleLeft: () => {
@@ -5189,7 +5346,26 @@ $('btn-focus').addEventListener('click', () => menuActions.toggleFocus());
 explorerFilter.addEventListener('input', rebuildExplorer);
 sessionFilter.addEventListener('input', renderSessionDock);
 outlineFilter.addEventListener('input', rebuildOutline);
-$('btn-bookmark').addEventListener('click', () => menuActions.bookmark());
+$('btn-bookmark').addEventListener('click', (event) => {
+  if (event.isTrusted) addOutlineBookmark(true);
+});
+outlineMarkName.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' || event.isComposing || !event.isTrusted) return;
+  event.preventDefault();
+  addOutlineBookmark(true);
+});
+outlineResend.addEventListener('change', rebuildOutline);
+outlineTime.addEventListener('change', () => {
+  try { writeOutlineTimePreference(localStorage, outlineTime.checked); } catch {}
+  rebuildOutline();
+});
+outlineFollow.addEventListener('change', () => {
+  if (outlineFollow.checked) scheduleOutlineFollow();
+  else outlineFollowGeneration += 1;
+});
+window.addEventListener('resize', () => {
+  if (outlineFollow.checked) scheduleOutlineFollow();
+});
 $('btn-hide-bottom').addEventListener('click', () => menuActions.toggleBottom());
 $('explorer-gear').addEventListener('click', () => setStatus('Explorer lists open center sessions.'));
 $('btn-bottom-new').addEventListener('click', () => {

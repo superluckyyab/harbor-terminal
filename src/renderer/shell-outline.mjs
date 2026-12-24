@@ -32,8 +32,10 @@ export function pastedCommandMarker(term, original, text, batch) {
   return null;
 }
 
-export function attachShellOutline(term, onChange) {
+export function attachShellOutline(term, onChange, nextSequence) {
   const entries = [];
+  let sequence = 0;
+  const sequenceForEntry = typeof nextSequence === 'function' ? nextSequence : () => ++sequence;
   let prompt = null;          // { marker, col } from 'B'
   let disposed = false;
   let refreshQueued = false;
@@ -123,7 +125,7 @@ export function attachShellOutline(term, onChange) {
     if (!p || p.marker.isDisposed) return true;
     const label = readCommand(p.marker, p.col);
     if (!label) { p.marker.dispose(); return true; }
-    const entry = { marker: p.marker, label, kind: 'command' };
+    const entry = { marker: p.marker, label, kind: 'command', sequence: sequenceForEntry(), createdAt: Date.now() };
     entries.push(entry);
     // Scrollback trimming may dispose the marker later; the command itself
     // stays in the Outline — only its jump target is lost.

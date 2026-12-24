@@ -52,9 +52,15 @@
       <header class="pane-head"><span class="sq sq-gray"></span><span id="outline-target" class="outline-target">Outline</span></header>
       <div class="dock-filter-row">
         <input class="filter" id="outline-filter" type="text" placeholder="Filter" aria-label="Filter outline">
+        <input class="filter" id="outline-mark-name" type="text" placeholder="Mark name" aria-label="Mark name" maxlength="64">
         <button type="button" class="pt-btn" id="btn-bookmark" title="Bookmark cursor line" aria-label="Bookmark cursor line">+</button>
       </div>
       <div class="dock-body" id="outline-body"><span class="quiet">No outline</span></div>
+      <footer class="outline-footer" aria-label="Outline options">
+        <label class="outline-toggle"><input class="okm-switch" id="outline-resend" type="checkbox" role="switch" title="Off: click commands to jump. On: click sends the command with Enter."><span>Resend</span></label>
+        <label class="outline-toggle"><input class="okm-switch" id="outline-follow" type="checkbox" role="switch" checked><span>Follow</span></label>
+        <label class="outline-toggle"><input class="okm-switch" id="outline-time" type="checkbox" role="switch"><span>Time</span></label>
+      </footer>
     </section>
     <section class="pane-box" id="agent-box" role="tabpanel" aria-labelledby="dock-tab-agent" hidden>
       <div class="dock-body agent-body" id="agent-body">
