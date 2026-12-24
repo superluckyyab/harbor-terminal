@@ -25,6 +25,8 @@ import {
   outlineFollowScrollTop, outlineReplayDecision, pairOutlineEntries,
   readOutlineTimePreference, writeOutlineTimePreference,
 } from './outline-ux.mjs';
+import { copyHostValue, outlineCommandsForExport } from './context-actions.mjs';
+import { attachTerminalGutter } from './terminal-gutter.mjs';
 import { createTypedCommandRecorder } from './typed-outline.mjs';
 import { wireTerminalHints } from './terminal-hints.mjs';
 import { createAgentSentView } from './agent-sent-view.mjs';
@@ -72,6 +74,7 @@ const modalOverlay = $('modal-overlay');
 const emptyState = $('empty-state');
 const ctxChip = $('ctx-chip');
 const ctxTarget = $('ctx-target');
+const ctxTimeGutter = $('ctx-time-gutter');
 const reconnectBtn = $('btn-reconnect');
 const ctxTakeover = $('ctx-takeover');
 const takeoverBtn = $('btn-takeover');
@@ -102,6 +105,7 @@ const centerTabs = new Map(); // center sessions
 const bottomTabs = new Map(); // dedicated bottom shell zone
 let activeId = null;
 let splitSecondaryId = null;
+let terminalGutterEnabled = false;
 let splitEnabled = false;
 let splitDirection = 'columns'; // 'columns' side-by-side | 'rows' stacked
 let bottomActiveId = null;
@@ -1803,6 +1807,27 @@ function mergedOutlineEntries(t) {
   return orderOutlineEntries(t.bookmarks, shell, typed);
 }
 
+async function exportOutlineCommands(t = outlineTargetRecord()) {
+  if (!t || t.disposed || t !== outlineTargetRecord()) {
+    setStatus('Outline target changed — export not started.', true);
+    return;
+  }
+  const commands = outlineCommandsForExport(mergedOutlineEntries(t));
+  if (commands.length === 0) {
+    setStatus('No commands to export.');
+    return;
+  }
+  try {
+    const result = await window.harbor.exportOutline(commands);
+    if (result?.canceled) setStatus('Outline export canceled.');
+    else if (result?.empty) setStatus('No commands to export.');
+    else if (result?.saved) setStatus(`Exported ${result.count} commands to ${result.name}.`);
+    else setStatus('Could not export Outline commands.', true);
+  } catch {
+    setStatus('Could not export Outline commands.', true);
+  }
+}
+
 function rebuildOutline() {
   const q = outlineFilter.value.trim().toLowerCase();
   const previousScrollTop = outlineBody.scrollTop;
@@ -1895,6 +1920,18 @@ function rebuildOutline() {
         : 'Command is not safe to resend; click to jump if possible.';
     }
     li.addEventListener('click', (event) => { void activateOutlineEntry(event, b, t); });
+    if (b.kind === 'command') {
+      li.addEventListener('contextmenu', (event) => {
+        if (!event.isTrusted) return;
+        event.preventDefault();
+        event.stopPropagation();
+        showPopupMenu(event.clientX, event.clientY, [
+          { label: 'Copy Command', action: () => void copyContextText(b.label) },
+          'sep',
+          { label: 'Export All Commands…', action: () => void exportOutlineCommands(t) },
+        ]);
+      });
+    }
     ul.appendChild(li);
   }
   if (shown === 0) {
@@ -1976,17 +2013,18 @@ function updateBottomTakeover() {
 function updateCtxRow() {
   const t = centerTabs.get(activeId);
   if (!t || t.disposed) {
-    ctxChip.textContent = '—';
+    if (ctxChip.textContent !== '—') ctxChip.textContent = '—';
     ctxChip.className = 'ctx-chip';
-    ctxTarget.textContent = 'no session';
+    if (ctxTarget.textContent !== 'no session') ctxTarget.textContent = 'no session';
     reconnectBtn.disabled = true;
     ctxTakeover.hidden = true;
     takeoverBtn.hidden = true;
     return;
   }
-  ctxChip.textContent = t.kind;
+  if (ctxChip.textContent !== t.kind) ctxChip.textContent = t.kind;
   ctxChip.className = `ctx-chip proto-${t.kind}`;
-  ctxTarget.textContent = ctxLabel(t.request, t.nameSpan.textContent);
+  const address = ctxLabel(t.request, t.nameSpan.textContent);
+  if (ctxTarget.textContent !== address) ctxTarget.textContent = address;
   reconnectBtn.disabled = !t.exited;
   // dsh takeover controls live on this same row for built-in SSH, Windows
   // PowerShell, and Serial panes. Main still re-verifies the exact resolved
@@ -2002,6 +2040,44 @@ function updateCtxRow() {
       ? 'dsh takeover' : 'dsh control off';
     takeoverBtn.textContent = on ? 'Stop' : 'Start';
   }
+}
+
+async function copyContextText(text) {
+  if (!text) return;
+  try {
+    await window.harbor.copySelection(text);
+    setStatus('Copied selection.');
+  } catch {
+    setStatus('Copy requires a focused window and a user gesture.', true);
+  }
+}
+
+function contextCopyMenu(event) {
+  if (!event.isTrusted) return;
+  event.preventDefault();
+  const t = centerTabs.get(activeId);
+  const selection = window.getSelection();
+  const selected = selection && (ctxChip.contains(selection.anchorNode)
+    || ctxTarget.contains(selection.anchorNode)) ? selection.toString() : '';
+  const host = copyHostValue(t?.request?.host);
+  const address = t && !t.disposed ? ctxLabel(t.request, t.nameSpan.textContent) : '';
+  showPopupMenu(event.clientX, event.clientY, [
+    { label: 'Copy selection', disabled: !selected, action: () => void copyContextText(selected) },
+    'sep',
+    { label: 'Copy IP', disabled: !host, action: () => void copyContextText(host) },
+    { label: 'Copy address', disabled: !address, action: () => void copyContextText(address) },
+  ]);
+}
+
+function copyContextSelectionOnKey(event) {
+  if (!event.isTrusted || !(event.ctrlKey || event.metaKey)
+    || typeof event.key !== 'string' || event.key.toLowerCase() !== 'c') return;
+  const selection = window.getSelection();
+  const isContextNode = (node) => ctxChip.contains(node) || ctxTarget.contains(node);
+  if (!selection || selection.isCollapsed || !isContextNode(selection.anchorNode)
+    || !isContextNode(selection.focusNode)) return;
+  event.preventDefault();
+  void copyContextText(selection.toString());
 }
 
 const DEFAULT_PORTS = { ssh: '22', sftp: '22', telnet: '23' };
@@ -2387,6 +2463,10 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     agentControl: initialAgentControl,
     takeoverActive: false,
   };
+  if (zone === 'center') {
+    record.terminalGutter = attachTerminalGutter(term, termHost, terminalGutterEnabled);
+    record.cleanupFns.push(() => record.terminalGutter.dispose());
+  }
   wireSearch(record);
   const hints = wireTerminalHints(record);
   const pastedEntries = [];
@@ -5346,6 +5426,15 @@ $('btn-focus').addEventListener('click', () => menuActions.toggleFocus());
 explorerFilter.addEventListener('input', rebuildExplorer);
 sessionFilter.addEventListener('input', renderSessionDock);
 outlineFilter.addEventListener('input', rebuildOutline);
+ctxChip.addEventListener('contextmenu', contextCopyMenu);
+ctxTarget.addEventListener('contextmenu', contextCopyMenu);
+document.addEventListener('keydown', copyContextSelectionOnKey, true);
+ctxTimeGutter.addEventListener('change', () => {
+  terminalGutterEnabled = ctxTimeGutter.checked;
+  for (const t of centerTabs.values()) t.terminalGutter?.setEnabled(terminalGutterEnabled);
+  layoutPanes();
+});
+$('btn-outline-export').addEventListener('click', () => { void exportOutlineCommands(); });
 $('btn-bookmark').addEventListener('click', (event) => {
   if (event.isTrusted) addOutlineBookmark(true);
 });

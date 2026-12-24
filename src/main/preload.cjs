@@ -155,6 +155,13 @@ contextBridge.exposeInMainWorld('harbor', {
     }
     return ipcRenderer.invoke(IPC.CLIPBOARD_COPY_SELECTION, text);
   },
+  exportOutline: (commands) => {
+    if (typeof navigator !== 'undefined' && navigator.userActivation
+      && navigator.userActivation.isActive === false) {
+      return Promise.reject(new Error('Export requires a user gesture'));
+    }
+    return ipcRenderer.invoke(IPC.OUTLINE_EXPORT, commands);
+  },
   searchOnline: (key, query) => {
     if (typeof navigator !== 'undefined' && navigator.userActivation
       && navigator.userActivation.isActive === false) {

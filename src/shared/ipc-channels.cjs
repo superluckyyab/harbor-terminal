@@ -19,6 +19,7 @@ module.exports = Object.freeze({
 
   CLIPBOARD_COPY_SELECTION: 'clipboard:copy-selection',
   CLIPBOARD_READ_PASTE: 'clipboard:read-paste',
+  OUTLINE_EXPORT: 'outline:export',
   WINDOW_OPACITY: 'window:opacity',
   APP_VERSION: 'app:version',
   SEARCH_ONLINE: 'search:online',

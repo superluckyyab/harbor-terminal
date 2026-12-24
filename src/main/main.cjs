@@ -22,6 +22,7 @@ const { registerStorageIpc } = require('./ipc/storage.ipc.cjs');
 const { registerAgentIpc } = require('./ipc/agent.ipc.cjs');
 const { registerSessionIpc } = require('./ipc/session.ipc.cjs');
 const { registerTransferIpc } = require('./ipc/transfer.ipc.cjs');
+const { registerOutlineExportIpc } = require('./ipc/outline-export.ipc.cjs');
 const { SerialPort } = require('serialport');
 const { createSerialPrompt, sendSerialPassword } = require('../core/terminal/serial-password.cjs');
 const { verifySshHost } = require('../core/transport/ssh/known-hosts.cjs');
@@ -1418,8 +1419,9 @@ async function pickModemSendFile(win) {
   }
 }
 
-async function pickModemSaveTarget(win) {
-  const res = await dialog.showSaveDialog(win, {});
+async function pickSaveTarget(win, options = {}, ownsGrant = () => true) {
+  const res = await dialog.showSaveDialog(win, options);
+  if (!ownsGrant()) throw new Error('Save grant expired');
   if (res.canceled || !res.filePath) return null;
   const p = res.filePath;
   // Pin the real canonical parent now; it is re-verified immediately before
@@ -1432,10 +1434,9 @@ async function pickModemSaveTarget(win) {
 }
 
 // Exclusive create inside the pre-validated canonical parent, re-pinned
-// right before open. Called only after the codec reports a fully validated
-// transfer; a short/failed write is reported as partial and the file is
-// left in place (never unlinked — it may not be ours to remove).
-async function saveModemFile(target, data, ownsGrant) {
+// right before open. A short or failed write leaves the destination in place
+// because it may not be ours to remove.
+async function savePickedFile(target, data, ownsGrant) {
   const rp = await fsp.realpath(target.directory);
   const pst = await fsp.stat(rp);
   if (rp !== target.directory || !pst.isDirectory()
@@ -1459,6 +1460,14 @@ async function saveModemFile(target, data, ownsGrant) {
     await fh.close().catch(() => {});
   }
 }
+
+registerOutlineExportIpc({
+  ipcMain,
+  isOwnFrame,
+  getMainWindow: () => mainWindow,
+  pickSaveTarget,
+  savePickedFile,
+});
 
 ipcMain.handle(IPC.MODEM_START, async (event, id, protocol, direction) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
@@ -1503,7 +1512,7 @@ ipcMain.handle(IPC.MODEM_START, async (event, id, protocol, direction) => {
       }
       data = picked.data; leaf = picked.leaf;
     } else {
-      const target = await pickModemSaveTarget(win);
+      const target = await pickSaveTarget(win);
       if (!stillMine() || !target) {
         if (modemStates.get(wcId) === st) modemStates.delete(wcId);
         return { started: false, canceled: true };
@@ -1547,7 +1556,7 @@ ipcMain.handle(IPC.MODEM_START, async (event, id, protocol, direction) => {
       releaseModemWire(st);
       const buf = result.data;
       const frame = event.senderFrame;
-      saveModemFile(st.saveTarget, buf,
+      savePickedFile(st.saveTarget, buf,
         () => ownsFrame(event) && event.senderFrame === frame
           && modemStates.get(wcId) === st && !st.finished)
         .then(() => finishModem(wcId, st, {

@@ -691,6 +691,23 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 .ctx-chip { border: none; background: none; padding: 0; font-size: var(--ui-font-size); }
 .ctx-target { font-size: var(--ui-font-size); }
 .ctx-btn { padding: 0 7px; font-size: 11px; line-height: 1.5; }
+.ctx-chip, .ctx-target { user-select: text; -webkit-user-select: text; }
+.ctx-time-toggle { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; font-size: 11px; }
+.ctx-time-toggle .okm-switch { flex: 0 0 30px; }
+.terminal-host.has-terminal-gutter > .xterm {
+  box-sizing: border-box; padding-left: var(--terminal-gutter-width);
+}
+.terminal-gutter {
+  position: absolute; z-index: 2; overflow: hidden; pointer-events: none; user-select: none;
+  width: var(--terminal-gutter-width); font: 11px/1 Menlo, Consolas, monospace;
+}
+.terminal-gutter-row {
+  position: absolute; inset-inline: 0; display: grid; grid-template-columns: 10ch 8ch;
+  gap: 1ch; padding-inline: 4px; box-sizing: border-box; align-items: center; white-space: nowrap;
+}
+.terminal-gutter-time { color: var(--muted); text-align: left; }
+.terminal-gutter-number { color: var(--accent); text-align: right; }
+.terminal-gutter-row.cursor .terminal-gutter-number { color: var(--yellow); font-weight: 700; }
 
 /* bottom dock: viewport-relative default with space for Shell text */
 .dock-bottom { flex: 0 0 auto;
@@ -1393,7 +1410,8 @@ body.dock-dragging:has(.grip-bottom.dragging, .grip-left-split.dragging) { curso
 .agent-msg:not(:empty) { min-height: 1em; overflow-wrap: anywhere; }
 .agent-msg:empty { display: none; }
 .agent-msg.bad { color: var(--err, #e88); }
-.outline-target { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.outline-target { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.outline-export { flex: 0 0 auto; }
 .outline-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .outline-source { flex: 0 0 14px; text-align: center; font: bold 12px/1 monospace; }
 .outline-manual::before { content: ">_"; color: var(--pink); }

@@ -49,7 +49,7 @@
       <ul class="dock-list" id="session-list"></ul>
     </section>
     <section class="pane-box" id="outline-box" role="tabpanel" aria-labelledby="dock-tab-outline" hidden>
-      <header class="pane-head"><span class="sq sq-gray"></span><span id="outline-target" class="outline-target">Outline</span></header>
+      <header class="pane-head"><span class="sq sq-gray"></span><span id="outline-target" class="outline-target">Outline</span><button type="button" id="btn-outline-export" class="pt-btn outline-export" title="Export all commands…" aria-label="Export all commands">⇩</button></header>
       <div class="dock-filter-row">
         <input class="filter" id="outline-filter" type="text" placeholder="Filter" aria-label="Filter outline">
         <input class="filter" id="outline-mark-name" type="text" placeholder="Mark name" aria-label="Mark name" maxlength="64">
@@ -99,6 +99,7 @@
           </span>
           <button type="button" id="btn-takeover" class="ctx-btn" title="Start/stop dsh takeover" aria-label="Toggle dsh takeover" hidden>Start</button>
           <button type="button" id="btn-reconnect" class="ctx-btn" title="Reconnect" aria-label="Reconnect" disabled>↻</button>
+          <label class="ctx-time-toggle"><input class="okm-switch" id="ctx-time-gutter" type="checkbox" role="switch" title="Show terminal timestamps and line numbers"><span>Time + #</span></label>
         </span>
       </div>
       <div id="search-bar" class="search-bar" hidden>
