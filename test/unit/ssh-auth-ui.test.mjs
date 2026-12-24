@@ -92,6 +92,8 @@ test('password-only prompts without presets show Remember and render host:port w
       prompts: [{ text: 'Password', echo: false }], authMethods: ['password'],
     });
     assert.equal(dom.$('ssh-auth-remember-wrap').hidden, false);
+    assert.equal(dom.$('ssh-auth-onekey-wrap').hidden, true,
+      'no preset means the method picker stays hidden');
     assert.equal(dom.$('ssh-auth-endpoint').textContent, 'host.example:2222');
     assert.equal(dom.$('ssh-auth-instruction').textContent, '');
     const usernameLabel = dom.$('ssh-auth-fields').children[0];
@@ -106,6 +108,13 @@ test('password-only prompts without presets show Remember and render host:port w
       prompts: [{ text: 'Password', echo: false }], authMethods: ['password', 'publickey'],
     });
     const select = dom.$('ssh-auth-onekey');
+    assert.equal(dom.$('ssh-auth-onekey-wrap').hidden, false);
+    assert.equal(select.value, '', 'Manual password is the initial choice');
+    assert.deepEqual(select.children.map((option) => option.textContent), [
+      'Manual password', 'Manual private key', 'Saved password',
+    ]);
+    assert.equal(dom.$('ssh-auth-fields').children[0].hidden, false,
+      'manual mode keeps the editable username visible');
     select.value = 'saved';
     select.emit('change');
     assert.equal(dom.$('ssh-auth-fields').children[0].hidden, true,

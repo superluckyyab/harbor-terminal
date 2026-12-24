@@ -250,22 +250,25 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await click('#btn-open');
     // The takeover controls only render for the active pane — the session
     // must be selected before they are checked below.
-    await waitFor('masked SSH password prompt', () => evaluate("Boolean(document.querySelector('#ssh-auth[open] input[type=password]'))"));
-    assert.equal(await evaluate("document.querySelector('#ssh-auth-onekey').value"), '',
-      'manual password remains the default SSH authentication choice');
-    assert.equal(await evaluate("document.querySelector('#ssh-auth-onekey-wrap').hidden"), false,
-      'OneKey selector is visible on a target password prompt');
-    assert.equal(await evaluate("document.querySelector('#ssh-auth-onekey-wrap span').textContent"), 'OneKey:');
-    assert.equal(await evaluate("document.querySelector('#ssh-auth-onekey option:first-child').textContent"), 'Manual password');
+    await waitFor('masked SSH password prompt', () => evaluate(
+      "Boolean(document.querySelector('#ssh-auth[open] #ssh-auth-fields .auth-secret-row input[type=password]'))"));
+    assert.equal(await evaluate("document.querySelector('#ssh-auth-onekey-wrap').hidden"), true,
+      'picker is hidden when no saved passwords or alternate methods are offered');
+    assert.equal(await evaluate("document.querySelector('#ssh-auth-fields input[aria-label=\"Username\"]').value"), FIXTURE_USER,
+      'manual SSH password prompt shows the fixture username');
+    assert.equal(await evaluate("document.querySelector('#ssh-auth-fields input[aria-label=\"Username\"]').disabled"), false,
+      'manual SSH username remains editable');
+    assert.equal(await evaluate("document.querySelector('#ssh-auth-remember-wrap').hidden"), false,
+      'password Remember option remains visible without presets');
     assert.equal(await evaluate("document.getElementById('ssh-auth-remember').checked"), false,
       'password remembering is unchecked by default');
-    await click('#ssh-auth .auth-eye');
-    assert.equal(await evaluate("document.querySelector('#ssh-auth-fields input').type"), 'text',
+    await click('#ssh-auth-fields .auth-secret-row .auth-eye');
+    assert.equal(await evaluate("document.querySelector('#ssh-auth-fields .auth-secret-row input').type"), 'text',
       'password eye reveals the field');
-    await click('#ssh-auth .auth-eye');
-    assert.equal(await evaluate("document.querySelector('#ssh-auth-fields input').type"), 'password',
+    await click('#ssh-auth-fields .auth-secret-row .auth-eye');
+    assert.equal(await evaluate("document.querySelector('#ssh-auth-fields .auth-secret-row input').type"), 'password',
       'password eye masks the field again');
-    await evaluate(`document.querySelector('#ssh-auth input[type=password]').value = ${JSON.stringify(FIXTURE_PASSWORD)}`);
+    await evaluate(`document.querySelector('#ssh-auth-fields .auth-secret-row input[type=password]').value = ${JSON.stringify(FIXTURE_PASSWORD)}`);
     await click('#ssh-auth-go');
     const id = await waitFor('connected built-in SSH pane', () => evaluate(`document.querySelector(${JSON.stringify(pane)})?.dataset.dropSession`));
     const write = (s) => evaluate(`window.harbor.write(${JSON.stringify(id)}, ${JSON.stringify(s)})`);
