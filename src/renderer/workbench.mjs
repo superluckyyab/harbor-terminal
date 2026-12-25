@@ -30,6 +30,15 @@ export function cleanDockTabs(raw) {
   return out;
 }
 
+export function nextDuplicateTitle(base, existingTitles) {
+  const stem = String(base || 'session');
+  for (let n = 2; ; n += 1) {
+    const suffix = `:${n}`;
+    const candidate = `${stem.slice(0, 64 - suffix.length)}${suffix}`;
+    if (!existingTitles.includes(candidate)) return candidate;
+  }
+}
+
 // [min, max] rendered bounds for a dock edge at the current window size.
 export function dockBounds(name, { width, height, compact, modem, sideHeight, short }) {
   if (name === 'lower') {
@@ -43,7 +52,7 @@ export function dockBounds(name, { width, height, compact, modem, sideHeight, sh
     return [min, Math.max(min, Math.min(1920, Math.floor(height * 0.55),
       Math.floor(height - reserve)))];
   }
-  const min = compact ? 96 : 110;
+  const min = compact ? 188 : 264;
   return [min, Math.max(min, Math.min(1920, Math.floor(width / 2 - 112)))];
 }
 

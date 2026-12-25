@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { attachTerminalGutter } from '../../src/renderer/terminal-gutter.mjs';
+import { attachTerminalGutter, formatMeasurementTooltip } from '../../src/renderer/terminal-gutter.mjs';
 
 class FakeElement {
   constructor() {
     this.children = [];
+    this.dataset = {};
+    this.listeners = new Map();
     this.hidden = false;
     this.attributes = {};
     this.style = {
@@ -22,6 +24,19 @@ class FakeElement {
   set className(value) { this.classes = new Set(value.split(/\s+/).filter(Boolean)); }
   get className() { return [...this.classes].join(' '); }
   setAttribute(name, value) { this.attributes[name] = value; }
+  addEventListener(name, fn) {
+    if (!this.listeners.has(name)) this.listeners.set(name, new Set());
+    this.listeners.get(name).add(fn);
+  }
+  removeEventListener(name, fn) { this.listeners.get(name)?.delete(fn); }
+  dispatch(name, event = {}) {
+    for (const fn of this.listeners.get(name) || []) fn({ target: this, ...event });
+  }
+  closest(selector) {
+    const name = selector.slice(1);
+    for (let node = this; node; node = node.parent) if (node.classes.has(name)) return node;
+    return null;
+  }
   appendChild(node) { this.children.push(node); node.parent = this; return node; }
   append(...nodes) { nodes.forEach((node) => this.appendChild(node)); }
   replaceChildren(...nodes) {
@@ -37,6 +52,8 @@ class FakeElement {
       ? { left: 148, top: 12, width: 252, height: 60 }
       : { left: 0, top: 0, width: 400, height: 300 };
   }
+  get offsetWidth() { return 120; }
+  get offsetHeight() { return 20; }
   querySelector(selector) { return selector === '.xterm-screen' ? this.screen : null; }
 }
 
@@ -130,13 +147,17 @@ function withBrowserGlobals(run) {
   const saved = {
     document: globalThis.document, raf: globalThis.requestAnimationFrame,
     cancel: globalThis.cancelAnimationFrame, now: Date.now,
+    width: globalThis.innerWidth, height: globalThis.innerHeight,
   };
   const frames = new Map();
   let nextFrame = 0;
   globalThis.document = {
     createElement: () => new FakeElement(),
     createDocumentFragment: () => Object.assign(new FakeElement(), { fragment: true }),
+    body: new FakeElement(),
   };
+  globalThis.innerWidth = 800;
+  globalThis.innerHeight = 600;
   globalThis.requestAnimationFrame = (fn) => { const id = ++nextFrame; frames.set(id, fn); return id; };
   globalThis.cancelAnimationFrame = (id) => frames.delete(id);
   function flush() {
@@ -146,6 +167,8 @@ function withBrowserGlobals(run) {
     globalThis.document = saved.document;
     globalThis.requestAnimationFrame = saved.raf;
     globalThis.cancelAnimationFrame = saved.cancel;
+    globalThis.innerWidth = saved.width;
+    globalThis.innerHeight = saved.height;
     Date.now = saved.now;
   });
 }
@@ -297,5 +320,113 @@ test('alternate buffer hides gutter and dispose removes listeners, markers, and 
     assert.equal(h.events.scroll.size(), 0);
     assert.equal(h.events.resize.size(), 0);
     assert.equal(h.events.bufferChange.size(), 0);
+  });
+});
+
+test('measurement tooltip formats signed durations across midnight and beyond 24 hours', () => {
+  const start = new Date(2024, 0, 2, 23, 59, 59).getTime();
+  assert.equal(formatMeasurementTooltip(start, start + 2000),
+    'Start 2024-01-02 23:59:59 Δ +00:00:02');
+  assert.equal(formatMeasurementTooltip(start + 4 * 3600_000, start),
+    'Start 2024-01-03 03:59:59 Δ -04:00:00');
+  assert.equal(formatMeasurementTooltip(start, start + 26 * 3600_000),
+    'Start 2024-01-02 23:59:59 Δ +26:00:00');
+  assert.equal(formatMeasurementTooltip(NaN, start), null);
+});
+
+test('measurement selects and clears independent rows, and hover uses drawn timestamps', async () => {
+  await withBrowserGlobals(({ flush }) => {
+    const h = terminalFixture();
+    const start = new Date(2024, 0, 2, 23, 59, 59).getTime();
+    Date.now = () => start;
+    const control = attachTerminalGutter(h.term, h.host, true);
+    h.write('first'); h.feed();
+    Date.now = () => start + 2000;
+    h.write('second'); h.feed();
+    flush();
+    const gutter = h.host.children.at(-1);
+    control.setMeasuring(true);
+    gutter.dispatch('click', { target: gutter.children[0].children[0] });
+    flush();
+    assert.equal(gutter.children[0].classList.contains('selected'), true);
+    h.host.dispatch('pointermove', { clientX: 200, clientY: 42 });
+    assert.equal(globalThis.document.body.children[0].textContent,
+      'Start 2024-01-02 23:59:59 Δ +00:00:02');
+    gutter.dispatch('click', { target: gutter.children[1].children[0] });
+    flush();
+    assert.equal(gutter.children[0].classList.contains('selected'), false);
+    assert.equal(gutter.children[1].classList.contains('selected'), true);
+    gutter.dispatch('click', { target: gutter.children[1].children[0] });
+    flush();
+    assert.equal(gutter.children.some((row) => row.classList.contains('selected')), false);
+    control.dispose();
+    assert.equal(globalThis.document.body.children.length, 0);
+  });
+});
+
+test('measurement selection clears on scrollback trim and when disabled', async () => {
+  await withBrowserGlobals(({ flush }) => {
+    const h = terminalFixture(3, 0);
+    Date.now = () => new Date(2024, 0, 2, 3, 4, 5).getTime();
+    const control = attachTerminalGutter(h.term, h.host, true);
+    h.write('first'); h.feed(); h.write('second'); h.feed(); h.write('third');
+    flush();
+    const gutter = h.host.children.at(-1);
+    control.setMeasuring(true);
+    gutter.dispatch('click', { target: gutter.children[0].children[0] });
+    flush();
+    h.feed();
+    flush();
+    assert.equal(gutter.children.some((row) => row.classList.contains('selected')), false);
+    h.host.dispatch('pointermove', { clientX: 200, clientY: 22 });
+    assert.equal(globalThis.document.body.children[0].hidden, true);
+    control.setMeasuring(true);
+    gutter.dispatch('click', { target: gutter.children[0].children[0] });
+    control.setEnabled(false);
+    assert.equal(gutter.classList.contains('measuring'), false);
+    assert.equal(gutter.children.some((row) => row.classList.contains('selected')), false);
+    assert.equal(globalThis.document.body.children[0].hidden, true);
+    control.setEnabled(true);
+    flush();
+    control.setMeasuring(true);
+    gutter.dispatch('click', { target: gutter.children[0].children[0] });
+    flush();
+    assert.equal(gutter.children.some((row) => row.classList.contains('selected')), true);
+    control.setMeasuring(false);
+    flush();
+    assert.equal(gutter.classList.contains('measuring'), false);
+    assert.equal(gutter.children.some((row) => row.classList.contains('selected')), false);
+    control.dispose();
+  });
+});
+
+test('selected snapshot survives anchor eviction and can still be deselected', async () => {
+  await withBrowserGlobals(({ flush }) => {
+    const h = terminalFixture(3, 600);
+    const start = new Date(2024, 0, 2, 3, 4, 5).getTime();
+    Date.now = () => start;
+    const control = attachTerminalGutter(h.term, h.host, true);
+    control.setMeasuring(true);
+    h.write('oldest'); h.feed();
+    flush();
+    const gutter = h.host.children.at(-1);
+    gutter.dispatch('click', { target: gutter.children[0].children[0] });
+    flush();
+    assert.equal(gutter.children[0].classList.contains('selected'), true);
+    for (let i = 1; i <= 512; i += 1) {
+      Date.now = () => start + i * 1000;
+      h.write(`row-${i}`);
+      h.feed();
+    }
+    h.scrollTo(0);
+    flush();
+    assert.equal(h.markers.filter((marker) => !marker.isDisposed).length, 513);
+    assert.equal(rowsOf(gutter)[0].time, '[03:04:05]');
+    assert.equal(gutter.children[0].classList.contains('selected'), true);
+    gutter.dispatch('click', { target: gutter.children[0].children[0] });
+    flush();
+    assert.equal(gutter.children[0].classList.contains('selected'), false);
+    assert.equal(rowsOf(gutter)[0].time, '');
+    control.dispose();
   });
 });

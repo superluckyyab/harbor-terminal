@@ -31,7 +31,7 @@ import { createTypedCommandRecorder } from './typed-outline.mjs';
 import { wireTerminalHints } from './terminal-hints.mjs';
 import { createAgentSentView } from './agent-sent-view.mjs';
 import { createAgentResultView } from './agent-result-view.mjs';
-import { installDockResizers, fontShortcut, normalizeFontSize, DEFAULT_FONT_SIZE, TERMINAL_FONT_KEY, cleanDockTabs, DOCK_TAB_KEY } from './workbench.mjs';
+import { installDockResizers, fontShortcut, normalizeFontSize, DEFAULT_FONT_SIZE, TERMINAL_FONT_KEY, cleanDockTabs, DOCK_TAB_KEY, nextDuplicateTitle } from './workbench.mjs';
 import { createTransferDock } from './transfer-dock.mjs';
 import { finishAutoZProgress, isAutoZEventCurrent } from './auto-z-progress.mjs';
 import { MOUSE_PREFS_KEY, MOUSE_PREFS, parseMousePrefs } from './terminal-mouse.mjs';
@@ -75,6 +75,7 @@ const emptyState = $('empty-state');
 const ctxChip = $('ctx-chip');
 const ctxTarget = $('ctx-target');
 const ctxTimeGutter = $('ctx-time-gutter');
+const measureTimeBtn = $('btn-measure-time');
 const reconnectBtn = $('btn-reconnect');
 const ctxTakeover = $('ctx-takeover');
 const takeoverBtn = $('btn-takeover');
@@ -107,6 +108,7 @@ const bottomTabs = new Map(); // dedicated bottom shell zone
 let activeId = null;
 let splitSecondaryId = null;
 let terminalGutterEnabled = false;
+let terminalTimeMeasuring = false;
 let splitEnabled = false;
 let splitDirection = 'columns'; // 'columns' side-by-side | 'rows' stacked
 let bottomActiveId = null;
@@ -2314,7 +2316,9 @@ function reconnectTab(id) {
   }
   const { request, title } = { request: t.request, title: t.title };
   disposeTab(id); // frees the slot so the bound is respected
-  createTab(request, title, 'center', { displayTitle: t.displayTitle || t.title, color: t.color });
+  createTab(request, title, 'center', {
+    displayTitle: t.displayTitle || t.title, duplicateBase: t.duplicateBase, color: t.color,
+  });
 }
 
 async function offerSerialPassword(record, afterSave = false) {
@@ -2361,6 +2365,12 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   // first read of sessions.v1.json. Initialization resolves false on a
   // corrupt/blocked store; terminal use may continue, but writes stay barred.
   await initializeSessionStore();
+  if (uiOpts.allocateDuplicateTitle && uiOpts.duplicateBase) {
+    const titles = [...centerTabs.values(), ...bottomTabs.values()]
+      .map((record) => record.title || record.nameSpan?.textContent || '');
+    title = nextDuplicateTitle(uiOpts.duplicateBase, titles);
+    uiOpts = { ...uiOpts, displayTitle: title };
+  }
   const map = tabsMapFor(zone);
   if (centerTabs.size + bottomTabs.size >= MAX_TABS) {
     setStatus(`Tab limit reached (${MAX_TABS}); close a tab first.`, true);
@@ -2456,6 +2466,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     id, term, fit, search, pane, termHost, banner, syncBanner, lmBanner, li, tabBtn, nameSpan,
     localMode: false, readOnly: false, ggPending: false, sendTrigger: null, trigBanner,
     title: uiOpts.displayTitle || title, request,
+    duplicateBase: uiOpts.duplicateBase || null,
     kind: request.type, zone,
     disposed: false, exited: false, sessionReady: false,
     cleanupFns: [], bookmarks: [], typedEntries: [], resizeObserver: null,
@@ -2466,6 +2477,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   };
   if (zone === 'center') {
     record.terminalGutter = attachTerminalGutter(term, termHost, terminalGutterEnabled);
+    record.terminalGutter.setMeasuring(terminalTimeMeasuring);
     record.cleanupFns.push(() => record.terminalGutter.dispose());
   }
   wireSearch(record);
@@ -4092,6 +4104,7 @@ async function renameTabRecord(t) {
   }
   t.title = name;
   t.displayTitle = name;
+  t.duplicateBase = null;
   t.nameSpan.textContent = t.exited ? `${name} (exited)` : name;
   setStatus(`Tab renamed to "${name}".`);
   refreshDocks();
@@ -4109,8 +4122,9 @@ function duplicateTabRecord(t) {
     setStatus('Tunnels cannot be duplicated — each would bind the same port.', true);
     return;
   }
-  const title = `${t.title} (copy)`.slice(0, 64);
-  createTab({ ...t.request }, title, t.zone || 'center', { displayTitle: title, color: t.color });
+  const base = t.duplicateBase || t.displayTitle || t.title;
+  createTab({ ...t.request }, base, t.zone || 'center',
+    { duplicateBase: base, allocateDuplicateTitle: true, color: t.color });
 }
 
 function duplicateActiveTab() {
@@ -4394,6 +4408,7 @@ function applyTheme(key, { announce = true } = {}) {
   }
   for (const [, tab] of centerTabs) tab.term.options.theme = t.term;
   for (const [, tab] of bottomTabs) tab.term.options.theme = t.term;
+  document.documentElement.style.setProperty('--terminal-bg', t.term.background);
   currentTheme = k;
   try { localStorage.setItem(THEME_STORAGE_KEY, k); } catch { /* storage unavailable */ }
   if (announce) setStatus(`Theme: ${t.name}`);
@@ -5432,8 +5447,21 @@ ctxTarget.addEventListener('contextmenu', contextCopyMenu);
 document.addEventListener('keydown', copyContextSelectionOnKey, true);
 ctxTimeGutter.addEventListener('change', () => {
   terminalGutterEnabled = ctxTimeGutter.checked;
-  for (const t of centerTabs.values()) t.terminalGutter?.setEnabled(terminalGutterEnabled);
+  if (!terminalGutterEnabled) {
+    terminalTimeMeasuring = false;
+    measureTimeBtn.setAttribute('aria-pressed', 'false');
+  }
+  for (const t of centerTabs.values()) {
+    t.terminalGutter?.setEnabled(terminalGutterEnabled);
+    t.terminalGutter?.setMeasuring(terminalTimeMeasuring);
+  }
   layoutPanes();
+});
+measureTimeBtn.addEventListener('click', () => {
+  terminalTimeMeasuring = !terminalTimeMeasuring;
+  if (terminalTimeMeasuring && !ctxTimeGutter.checked) ctxTimeGutter.click();
+  measureTimeBtn.setAttribute('aria-pressed', terminalTimeMeasuring ? 'true' : 'false');
+  for (const t of centerTabs.values()) t.terminalGutter?.setMeasuring(terminalTimeMeasuring);
 });
 $('btn-outline-export').addEventListener('click', () => { void exportOutlineCommands(); });
 outlineOptions.addEventListener('click', () => {

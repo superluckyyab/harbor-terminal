@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  cleanDockSizes, cleanDockTabs, dockBounds, fontShortcut, normalizeFontSize,
+  cleanDockSizes, cleanDockTabs, dockBounds, fontShortcut, normalizeFontSize, nextDuplicateTitle,
   DEFAULT_FONT_SIZE,
 } from '../../src/renderer/workbench.mjs';
 
@@ -56,8 +56,8 @@ test('cleanDockTabs: pair allowlist with safe defaults', () => {
 
 test('dockBounds: side/bottom clamps vs compact + modal bars', () => {
   // 1024x566: side max = 512-112=400; bottom max = min(311, 566-124=442) = 311
-  assert.deepEqual(dockBounds('left', { width: 1024, height: 566, compact: false, modem: false }), [110, 400]);
-  assert.deepEqual(dockBounds('left', { width: 680, height: 500, compact: true, modem: false }), [96, 228]);
+  assert.deepEqual(dockBounds('left', { width: 1024, height: 566, compact: false, modem: false }), [264, 400]);
+  assert.deepEqual(dockBounds('left', { width: 680, height: 500, compact: true, modem: false }), [188, 228]);
   assert.deepEqual(dockBounds('lower', { sideHeight: 301 }), [76, 220]);
   assert.deepEqual(dockBounds('lower', { sideHeight: 125 }), [60, 60]);
   assert.deepEqual(dockBounds('bottom', { width: 1024, height: 566, compact: false, modem: false }), [112, 311]);
@@ -67,6 +67,13 @@ test('dockBounds: side/bottom clamps vs compact + modal bars', () => {
   // to 133 unless the ZMODEM bar is visible (then 112/180 stand).
   assert.deepEqual(dockBounds('bottom', { width: 640, height: 227, compact: true, modem: false, short: true }), [80, 94]);
   assert.deepEqual(dockBounds('bottom', { width: 640, height: 227, compact: true, modem: true, short: true }), [112, 112]);
+});
+
+test('nextDuplicateTitle increments unique copy suffixes without exceeding title limit', () => {
+  assert.equal(nextDuplicateTitle('host:22', ['host:22', 'host:22:2']), 'host:22:3');
+  assert.equal(nextDuplicateTitle('2001:db8::1', ['2001:db8::1']), '2001:db8::1:2');
+  assert.equal(nextDuplicateTitle('x'.repeat(64), []), `${'x'.repeat(62)}:2`);
+  assert.equal(nextDuplicateTitle('base', ['base:2']), 'base:3');
 });
 
 test('normalizeFontSize: clamp, integers, empty/bad → fallback (never 6)', () => {

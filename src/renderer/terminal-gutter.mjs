@@ -5,6 +5,18 @@ const MAX_ANCHORS = 512;
 const MAX_WRAP_LOOKBACK = 256;
 const GUTTER_WIDTH = '148px';
 
+export function formatMeasurementTooltip(startAt, rowAt) {
+  const start = formatOutlineTime(startAt);
+  if (!start || !formatOutlineTime(rowAt)) return null;
+  const seconds = Math.floor(rowAt / 1000) - Math.floor(startAt / 1000);
+  const magnitude = Math.abs(seconds);
+  const hours = String(Math.floor(magnitude / 3600)).padStart(2, '0');
+  const minutes = String(Math.floor((magnitude % 3600) / 60)).padStart(2, '0');
+  const remainder = String(magnitude % 60).padStart(2, '0');
+  const delta = `${seconds < 0 ? '-' : '+'}${hours}:${minutes}:${remainder}`;
+  return `Start ${start.title} Δ ${delta}`;
+}
+
 export function attachTerminalGutter(term, termHost, enabled = false) {
   const gutter = document.createElement('div');
   gutter.className = 'terminal-gutter';
@@ -24,6 +36,12 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
   let lastFeedRow = bufferRow(term.buffer.normal);
   let rowsSinceAnchor = 0;
   let lastBufferLength = term.buffer.normal.length;
+  let measuring = false;
+  let selected = null;
+  const tooltip = document.createElement('div');
+  tooltip.className = 'terminal-measure-tooltip';
+  tooltip.hidden = true;
+  document.body.appendChild(tooltip);
 
   function bufferRow(buffer = term.buffer.normal) {
     return buffer.baseY + buffer.cursorY;
@@ -40,6 +58,102 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
       else hi = mid;
     }
     return lo > 0 ? anchors[lo - 1] : null;
+  }
+
+  function timestampAtRow(row) {
+    if (!Number.isInteger(row) || row < 0 || row > highestRow) return null;
+    const anchor = anchorBefore(row);
+    if (anchor && !anchor.marker.isDisposed) return anchor.createdAt;
+    if (fallbackTime !== null && (!anchors[0] || row < anchors[0].marker.line)) return fallbackTime;
+    return null;
+  }
+
+  function hideTooltip() {
+    tooltip.hidden = true;
+  }
+
+  function clearSelection() {
+    const previous = selected;
+    selected = null;
+    hideTooltip();
+    if (previous) {
+      previous.disposeListener?.dispose();
+      previous.marker.dispose();
+    }
+  }
+
+  function selectRow(row) {
+    if (!measuring || isAlternate || !Number.isInteger(row)) return;
+    if (selected?.marker.line === row) {
+      clearSelection();
+      queueDraw();
+      return;
+    }
+    const createdAt = timestampAtRow(row);
+    if (createdAt === null) return;
+    let marker;
+    try { marker = term.registerMarker(row - bufferRow()); } catch { marker = null; }
+    if (!marker || marker.isDisposed || marker.line !== row) {
+      marker?.dispose();
+      return;
+    }
+    const previous = selected;
+    selected = { marker, createdAt, disposeListener: null };
+    selected.disposeListener = marker.onDispose(() => {
+      if (selected?.marker === marker) {
+        selected = null;
+        hideTooltip();
+        queueDraw();
+      }
+    });
+    if (previous) {
+      previous.disposeListener?.dispose();
+      previous.marker.dispose();
+    }
+    queueDraw();
+  }
+
+  function onGutterClick(event) {
+    if (!measuring) return;
+    const time = event.target.closest?.('.terminal-gutter-time');
+    if (time && (time.textContent || Number(time.dataset.row) === selected?.marker.line)) {
+      selectRow(Number(time.dataset.row));
+    }
+  }
+
+  function onPointerMove(event) {
+    if (!measuring || !selected || isAlternate || selected.marker.isDisposed) {
+      hideTooltip();
+      return;
+    }
+    const screen = termHost.querySelector('.xterm-screen');
+    const rect = screen?.getBoundingClientRect();
+    if (!rect?.height || event.clientY < rect.top || event.clientY >= rect.bottom || !term.rows) {
+      hideTooltip();
+      return;
+    }
+    const row = term.buffer.normal.viewportY
+      + Math.floor((event.clientY - rect.top) / (rect.height / term.rows));
+    const createdAt = selected.marker.line === row ? selected.createdAt : timestampAtRow(row);
+    const text = createdAt === null ? null : formatMeasurementTooltip(selected.createdAt, createdAt);
+    if (!text) {
+      hideTooltip();
+      return;
+    }
+    tooltip.textContent = text;
+    tooltip.hidden = false;
+    tooltip.style.maxWidth = `${Math.max(0, globalThis.innerWidth - 12)}px`;
+    tooltip.style.left = `${Math.max(6, Math.min(event.clientX + 12, globalThis.innerWidth - tooltip.offsetWidth - 6))}px`;
+    tooltip.style.top = `${Math.max(6, Math.min(event.clientY + 12, globalThis.innerHeight - tooltip.offsetHeight - 6))}px`;
+  }
+
+  function onPointerLeave() {
+    hideTooltip();
+  }
+
+  function onScroll() {
+    hideTooltip();
+    queueDraw();
   }
 
   function logicalStart(buffer, row) {
@@ -158,6 +272,7 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
   }
 
   function onBufferChange(buffer) {
+    hideTooltip();
     isAlternate = buffer.type !== 'normal';
     gutter.hidden = !isEnabled || isAlternate;
     rowsSinceAnchor = 0;
@@ -173,6 +288,7 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
 
   function draw() {
     if (disposed || !isEnabled || isAlternate) return;
+    hideTooltip();
     const buffer = term.buffer.normal;
     const screen = termHost.querySelector('.xterm-screen');
     if (!screen || highestRow < 0) {
@@ -193,23 +309,20 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
     gutter.style.height = `${screenRect.height}px`;
     const rowHeight = screenRect.height / term.rows;
     const cursorRow = buffer.baseY + buffer.cursorY;
-    const visibleAnchors = anchors.filter((anchor) => !anchor.marker.isDisposed);
-    let anchorIndex = -1;
     const fragment = document.createDocumentFragment();
     for (let row = viewportStart; row <= viewportEnd; row += 1) {
-      while (anchorIndex + 1 < visibleAnchors.length
-        && visibleAnchors[anchorIndex + 1].marker.line <= row) anchorIndex += 1;
-      const anchor = anchorIndex >= 0 ? visibleAnchors[anchorIndex]
-        : fallbackTime !== null && (!visibleAnchors[0] || row < visibleAnchors[0].marker.line)
-          ? { createdAt: fallbackTime } : null;
+      const selectedRow = selected && !selected.marker.isDisposed && selected.marker.line === row;
+      const createdAt = selectedRow ? selected.createdAt : timestampAtRow(row);
       const line = document.createElement('div');
       line.className = 'terminal-gutter-row';
+      if (selectedRow) line.classList.add('selected');
       line.style.top = `${(row - viewportStart) * rowHeight}px`;
       line.style.height = `${rowHeight}px`;
       if (row === cursorRow) line.classList.add('cursor');
       const time = document.createElement('span');
       time.className = 'terminal-gutter-time';
-      const formatted = anchor && formatOutlineTime(anchor.createdAt);
+      time.dataset.row = String(row);
+      const formatted = createdAt !== null && formatOutlineTime(createdAt);
       time.textContent = formatted ? `[${formatted.text}]` : '';
       const number = document.createElement('span');
       number.className = 'terminal-gutter-number';
@@ -224,20 +337,33 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
 
   addListener(term.onLineFeed, onLineFeed);
   addListener(term.onWriteParsed, onWriteParsed);
-  addListener(term.onScroll, queueDraw);
+  addListener(term.onScroll, onScroll);
   addListener(term.onResize, onResize);
   addListener(term.buffer.onBufferChange, onBufferChange);
+  gutter.addEventListener('click', onGutterClick);
+  termHost.addEventListener('pointermove', onPointerMove);
+  termHost.addEventListener('pointerleave', onPointerLeave);
   setEnabled(enabled);
 
   function setEnabled(value) {
     if (disposed) return;
     isEnabled = value === true;
+    if (!isEnabled) setMeasuring(false);
     termHost.classList.toggle('has-terminal-gutter', isEnabled);
     if (isEnabled) termHost.style.setProperty('--terminal-gutter-width', GUTTER_WIDTH);
     else termHost.style.removeProperty('--terminal-gutter-width');
     gutter.hidden = !isEnabled || isAlternate;
     if (isEnabled && !isAlternate) queueDraw();
     else gutter.replaceChildren();
+  }
+
+  function setMeasuring(value) {
+    if (disposed) return;
+    measuring = value === true;
+    gutter.classList.toggle('measuring', measuring);
+    const hadSelection = Boolean(selected);
+    if (!measuring) clearSelection();
+    if (measuring || hadSelection) queueDraw();
   }
 
   function dispose() {
@@ -253,10 +379,19 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
       try { anchor.marker.dispose(); } catch { /* disposed */ }
     }
     anchors.length = 0;
+    if (selected) {
+      selected.disposeListener?.dispose();
+      selected.marker.dispose();
+      selected = null;
+    }
+    gutter.removeEventListener('click', onGutterClick);
+    termHost.removeEventListener('pointermove', onPointerMove);
+    termHost.removeEventListener('pointerleave', onPointerLeave);
+    tooltip.remove();
     termHost.classList.remove('has-terminal-gutter');
     termHost.style.removeProperty('--terminal-gutter-width');
     gutter.remove();
   }
 
-  return { setEnabled, dispose };
+  return { setEnabled, setMeasuring, dispose };
 }
