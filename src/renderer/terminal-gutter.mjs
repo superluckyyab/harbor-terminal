@@ -38,6 +38,7 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
   let lastBufferLength = term.buffer.normal.length;
   let measuring = false;
   let selected = null;
+  let normalResumeState = null;
   const tooltip = document.createElement('div');
   tooltip.className = 'terminal-measure-tooltip';
   tooltip.hidden = true;
@@ -165,11 +166,34 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
   }
 
   function queueDraw() {
-    if (!isEnabled || isAlternate || disposed || frame) return;
+    if (!isVisible() || disposed || frame) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
+      if (!isVisible()) {
+        gutter.replaceChildren();
+        return;
+      }
       draw();
     });
+  }
+
+  function isVisible() {
+    return isEnabled && !isAlternate;
+  }
+
+  function syncVisibility() {
+    const visible = isVisible();
+    termHost.classList.toggle('has-terminal-gutter', visible);
+    if (visible) termHost.style.setProperty('--terminal-gutter-width', GUTTER_WIDTH);
+    else termHost.style.removeProperty('--terminal-gutter-width');
+    gutter.hidden = !visible;
+    if (!visible) {
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+      gutter.style.removeProperty('width');
+      gutter.replaceChildren();
+    }
+    return visible;
   }
 
   function anchorCurrentRow(createdAt, row, offset = 0) {
@@ -227,6 +251,26 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
     } catch { /* marker unavailable */ }
   }
 
+  function snapshotNormalState(buffer) {
+    const row = bufferRow(buffer);
+    return {
+      length: buffer.length,
+      baseY: buffer.baseY,
+      cursorY: buffer.cursorY,
+      viewportY: buffer.viewportY,
+      text: getLine(buffer, row)?.translateToString(true) ?? null,
+    };
+  }
+
+  function normalStateUnchanged(snapshot, buffer) {
+    const row = bufferRow(buffer);
+    return snapshot.length === buffer.length
+      && snapshot.baseY === buffer.baseY
+      && snapshot.cursorY === buffer.cursorY
+      && snapshot.viewportY === buffer.viewportY
+      && snapshot.text === (getLine(buffer, row)?.translateToString(true) ?? null);
+  }
+
   function onLineFeed() {
     if (disposed || term.buffer.active.type !== 'normal') return;
     const buffer = term.buffer.normal;
@@ -252,6 +296,14 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
     if (disposed || term.buffer.active.type !== 'normal') return;
     const buffer = term.buffer.normal;
     const row = bufferRow(buffer);
+    if (normalResumeState) {
+      const snapshot = normalResumeState;
+      normalResumeState = null;
+      if (normalStateUnchanged(snapshot, buffer)) {
+        lastBufferLength = buffer.length;
+        return;
+      }
+    }
     if (buffer.length < lastBufferLength) fallbackTime = null;
     lastBufferLength = buffer.length;
     if (!rowHasText(buffer, row)) return;
@@ -274,20 +326,19 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
   function onBufferChange(buffer) {
     hideTooltip();
     isAlternate = buffer.type !== 'normal';
-    gutter.hidden = !isEnabled || isAlternate;
+    syncVisibility();
     rowsSinceAnchor = 0;
     if (!isAlternate) {
       if (anchors.length === 0) fallbackTime = null;
       lastFeedRow = bufferRow(buffer);
       lastBufferLength = buffer.length;
-      queueDraw();
-    } else {
-      gutter.replaceChildren();
+      normalResumeState = snapshotNormalState(buffer);
     }
+    queueDraw();
   }
 
   function draw() {
-    if (disposed || !isEnabled || isAlternate) return;
+    if (disposed || !isVisible()) return;
     hideTooltip();
     const buffer = term.buffer.normal;
     const screen = termHost.querySelector('.xterm-screen');
@@ -349,12 +400,7 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
     if (disposed) return;
     isEnabled = value === true;
     if (!isEnabled) setMeasuring(false);
-    termHost.classList.toggle('has-terminal-gutter', isEnabled);
-    if (isEnabled) termHost.style.setProperty('--terminal-gutter-width', GUTTER_WIDTH);
-    else termHost.style.removeProperty('--terminal-gutter-width');
-    gutter.hidden = !isEnabled || isAlternate;
-    if (isEnabled && !isAlternate) queueDraw();
-    else gutter.replaceChildren();
+    if (syncVisibility()) queueDraw();
   }
 
   function setMeasuring(value) {
@@ -379,6 +425,7 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
       try { anchor.marker.dispose(); } catch { /* disposed */ }
     }
     anchors.length = 0;
+    normalResumeState = null;
     if (selected) {
       selected.disposeListener?.dispose();
       selected.marker.dispose();

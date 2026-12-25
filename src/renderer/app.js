@@ -2918,6 +2918,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     try { fit.fit(); } catch { /* disposed */ }
   });
   record.resizeObserver.observe(termHost);
+  record.resizeObserver.observe(term.element, { box: 'content-box' });
 
   const doClose = () => {
     window.harbor.close(id).catch(() => {});

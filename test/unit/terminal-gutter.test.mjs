@@ -69,7 +69,7 @@ function emitter() {
   };
 }
 
-function terminalFixture(rows = 3, scrollback = 0) {
+function terminalFixture(rows = 3, scrollback = 0, initialBufferType = 'normal') {
   const lines = Array.from({ length: rows }, () => ({ text: '', isWrapped: false,
     translateToString() { return this.text; } }));
   const normal = {
@@ -85,7 +85,14 @@ function terminalFixture(rows = 3, scrollback = 0) {
   const screen = new FakeElement(); screen.isScreen = true;
   const host = new FakeElement(); host.screen = screen;
   const term = {
-    rows, options: { scrollback }, buffer: { normal, active: normal, onBufferChange: bufferChange.event },
+    rows, options: { scrollback },
+    buffer: {
+      normal,
+      active: initialBufferType === 'normal'
+        ? normal
+        : { type: initialBufferType, baseY: 0, cursorY: 0, viewportY: 0, length: rows },
+      onBufferChange: bufferChange.event,
+    },
     onLineFeed: lineFeed.event, onWriteParsed: writeParsed.event,
     onScroll: scroll.event, onResize: resize.event,
     registerMarker(offset = 0) {
@@ -296,18 +303,52 @@ test('resize reflows the last output row before a trailing blank row', async () 
   });
 });
 
-test('alternate buffer hides gutter and dispose removes listeners, markers, and pending frames', async () => {
+test('alternate buffer hides the gutter, restores normal timestamps, and dispose cleans up', async () => {
   await withBrowserGlobals(({ frames, flush }) => {
     const h = terminalFixture();
+    const start = new Date(2024, 0, 2, 3, 4, 5).getTime();
+    Date.now = () => start;
     const control = attachTerminalGutter(h.term, h.host, true);
     h.write('prompt');
     flush();
     const gutter = h.host.children.at(-1);
     assert.ok(h.markers.length > 0);
+    assert.deepEqual(rowsOf(gutter).map((row) => row.number), ['1']);
+    assert.equal(gutter.hidden, false);
+    assert.equal(h.host.classList.contains('has-terminal-gutter'), true);
+    assert.equal(h.host.style['--terminal-gutter-width'], '148px');
+
+    h.write(' pending');
+    assert.ok(frames.size > 0);
     h.switchBuffer('alternate');
     assert.equal(gutter.hidden, true);
+    assert.equal(gutter.children.length, 0);
+    assert.equal(h.host.classList.contains('has-terminal-gutter'), false);
+    assert.equal(h.host.style['--terminal-gutter-width'], undefined);
+    assert.equal(gutter.style.width, undefined);
+    assert.equal(frames.size, 0);
+    flush();
+
+    h.term.buffer.active.cursorY = 2;
+    h.events.writeParsed.fire();
+    h.events.lineFeed.fire();
+    h.term.rows = 5;
+    h.events.resize.fire({ cols: 80, rows: 5 });
+    assert.equal(frames.size, 0);
+    assert.equal(gutter.children.length, 0);
+    h.term.rows = 3;
+
     h.switchBuffer('normal');
     flush();
+    assert.equal(gutter.hidden, false);
+    assert.deepEqual(rowsOf(gutter).map((row) => row.number), ['1']);
+    assert.deepEqual(rowsOf(gutter).map((row) => row.time), ['[03:04:05]']);
+
+    Date.now = () => start + 4000;
+    h.events.writeParsed.fire();
+    flush();
+    assert.deepEqual(rowsOf(gutter).map((row) => row.time), ['[03:04:05]']);
+
     control.setEnabled(true);
     h.write('next');
     assert.ok(frames.size > 0);
@@ -320,6 +361,109 @@ test('alternate buffer hides gutter and dispose removes listeners, markers, and 
     assert.equal(h.events.scroll.size(), 0);
     assert.equal(h.events.resize.size(), 0);
     assert.equal(h.events.bufferChange.size(), 0);
+  });
+});
+
+test('gutter preference toggles do not expose it while alternate and remain effective on exit', async () => {
+  await withBrowserGlobals(({ flush }) => {
+    const h = terminalFixture();
+    const control = attachTerminalGutter(h.term, h.host, true);
+    h.switchBuffer('alternate');
+    const gutter = h.host.children.at(-1);
+    control.setEnabled(false);
+    control.setEnabled(true);
+    assert.equal(gutter.hidden, true);
+    assert.equal(gutter.children.length, 0);
+    assert.equal(h.host.classList.contains('has-terminal-gutter'), false);
+    assert.equal(h.host.style['--terminal-gutter-width'], undefined);
+
+    h.switchBuffer('normal');
+    flush();
+    assert.equal(gutter.hidden, false);
+    assert.equal(h.host.classList.contains('has-terminal-gutter'), true);
+    assert.equal(h.host.style['--terminal-gutter-width'], '148px');
+
+    h.switchBuffer('alternate');
+    control.setEnabled(false);
+    h.switchBuffer('normal');
+    flush();
+    assert.equal(gutter.hidden, true);
+    assert.equal(gutter.children.length, 0);
+    assert.equal(h.host.classList.contains('has-terminal-gutter'), false);
+    assert.equal(h.host.style['--terminal-gutter-width'], undefined);
+
+    control.setEnabled(true);
+    flush();
+    assert.equal(gutter.hidden, false);
+    assert.equal(h.host.classList.contains('has-terminal-gutter'), true);
+    assert.equal(h.host.style['--terminal-gutter-width'], '148px');
+    control.dispose();
+  });
+});
+
+test('initial alternate buffer stays hidden through writes and resizes', async () => {
+  await withBrowserGlobals(({ frames, flush }) => {
+    const h = terminalFixture(3, 0, 'alternate');
+    Date.now = () => new Date(2024, 0, 2, 3, 4, 5).getTime();
+    const control = attachTerminalGutter(h.term, h.host, true);
+    const gutter = h.host.children.at(-1);
+    assert.equal(gutter.hidden, true);
+    assert.equal(gutter.children.length, 0);
+    assert.equal(h.host.classList.contains('has-terminal-gutter'), false);
+    assert.equal(h.host.style['--terminal-gutter-width'], undefined);
+
+    h.events.writeParsed.fire();
+    h.events.lineFeed.fire();
+    h.term.rows = 5;
+    h.events.resize.fire({ cols: 80, rows: 5 });
+    assert.equal(frames.size, 0);
+    assert.equal(gutter.children.length, 0);
+
+    control.setEnabled(false);
+    control.setEnabled(true);
+    assert.equal(gutter.hidden, true);
+    assert.equal(h.host.classList.contains('has-terminal-gutter'), false);
+    assert.equal(h.host.style['--terminal-gutter-width'], undefined);
+
+    h.term.rows = 3;
+    h.switchBuffer('normal');
+    h.write('normal');
+    h.events.writeParsed.fire();
+    flush();
+    assert.equal(gutter.hidden, false);
+    assert.equal(h.host.classList.contains('has-terminal-gutter'), true);
+    assert.deepEqual(rowsOf(gutter).map((row) => row.time), ['[03:04:05]']);
+    control.dispose();
+  });
+});
+
+test('measurement clicks and hover stay inert in the alternate buffer', async () => {
+  await withBrowserGlobals(({ flush }) => {
+    const h = terminalFixture();
+    Date.now = () => new Date(2024, 0, 2, 3, 4, 5).getTime();
+    const control = attachTerminalGutter(h.term, h.host, true);
+    h.write('normal');
+    flush();
+    control.setMeasuring(true);
+    flush();
+    const gutter = h.host.children.at(-1);
+    const time = gutter.children[0].children[0];
+    gutter.dispatch('click', { target: time });
+    flush();
+    h.host.dispatch('pointermove', { clientX: 200, clientY: 22 });
+    const tooltip = globalThis.document.body.children[0];
+    assert.equal(tooltip.hidden, false);
+    const markerCount = h.markers.length;
+
+    h.switchBuffer('alternate');
+    assert.equal(gutter.hidden, true);
+    assert.equal(gutter.children.length, 0);
+    assert.equal(tooltip.hidden, true);
+    gutter.dispatch('click', { target: time });
+    assert.equal(h.markers.length, markerCount);
+    h.host.dispatch('pointermove', { clientX: 200, clientY: 22 });
+    assert.equal(tooltip.hidden, true);
+    control.dispose();
   });
 });
 
