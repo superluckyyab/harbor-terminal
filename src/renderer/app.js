@@ -92,6 +92,7 @@ const outlineMarkName = $('outline-mark-name');
 const outlineResend = $('outline-resend');
 const outlineFollow = $('outline-follow');
 const outlineTime = $('outline-time');
+const outlineOptions = $('outline-options');
 try { outlineTime.checked = readOutlineTimePreference(localStorage); }
 catch { outlineTime.checked = false; }
 const senderInput = $('sender-input');
@@ -5435,6 +5436,16 @@ ctxTimeGutter.addEventListener('change', () => {
   layoutPanes();
 });
 $('btn-outline-export').addEventListener('click', () => { void exportOutlineCommands(); });
+outlineOptions.addEventListener('click', () => {
+  const rect = outlineOptions.getBoundingClientRect();
+  showPopupMenu(rect.left, rect.bottom, [
+    { label: `${outlineResend.checked ? '✓ ' : ''}Resend`, action: () => outlineResend.click() },
+    { label: `${outlineFollow.checked ? '✓ ' : ''}Follow`, action: () => outlineFollow.click() },
+    { label: `${outlineTime.checked ? '✓ ' : ''}Time`, action: () => outlineTime.click() },
+    'sep',
+    { label: 'Export All Commands…', action: () => void exportOutlineCommands() },
+  ]);
+});
 $('btn-bookmark').addEventListener('click', (event) => {
   if (event.isTrusted) addOutlineBookmark(true);
 });

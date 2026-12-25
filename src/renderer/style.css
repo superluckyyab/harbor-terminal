@@ -738,6 +738,9 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
   #dock-left .dock-filter-row { margin: 2px 0; }
   #dock-left #explorer-filter, #dock-left #session-filter, #dock-left #outline-filter,
   #dock-left #outline-mark-name { height: 18px; }
+  #outline-box .outline-footer { display: none; }
+  #outline-box #outline-options { display: inline-block; }
+  #dock-left #outline-box .dock-filter-row { margin: 0; }
 }
 
 /* caret-row tint, scoped to the xterm row containing the cursor */
@@ -1422,6 +1425,7 @@ body.dock-dragging:has(.grip-bottom.dragging, .grip-left-split.dragging) { curso
   flex-wrap: wrap; gap: 5px 12px; padding: 3px 8px;
   border-top: 1px solid var(--border); font: var(--ui-font-size) Menlo, Consolas, monospace;
 }
+#outline-options { display: none; }
 .outline-toggle { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .outline-toggle .okm-switch { flex: 0 0 30px; }
 #outline-body .dock-list { overflow: visible; flex: none; }

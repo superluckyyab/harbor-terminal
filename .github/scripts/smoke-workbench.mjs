@@ -822,6 +822,18 @@ export async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
             const el = (s) => document.querySelector(s);
             const rect = (s) => el(s).getBoundingClientRect();
             const out = [];
+            const compact = innerHeight <= 480;
+            const outlineFooter = el('#outline-box .outline-footer');
+            const outlineOptions = el('#outline-options');
+            if (compact) {
+              if (getComputedStyle(outlineFooter).display !== 'none' ||
+                  getComputedStyle(outlineOptions).display === 'none') {
+                out.push('compact Outline options/footer visibility is incorrect');
+              }
+            } else if (getComputedStyle(outlineFooter).display === 'none' ||
+                getComputedStyle(outlineOptions).display !== 'none') {
+              out.push('full-size Outline footer/options visibility is incorrect');
+            }
             const bar = rect('#quickbar');
             const footer = rect('.status-strip');
             const previous = rect(el('#transfer-dock').hidden ? '#dock-bottom' : '#transfer-dock');
@@ -895,6 +907,13 @@ export async function smokeReadableChrome({ cdp, evaluate, waitFor, capture }) {
                   out.push(action + ' is not hit-testable while ' + tab + ' is active');
                 }
               } else out.push(action + ' is missing');
+              if (tab === 'dock-tab-outline' && innerHeight <= 480) {
+                const options = el('#outline-options');
+                const r = options.getBoundingClientRect();
+                if (!options.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))) {
+                  out.push('#outline-options is not hit-testable in compact Outline');
+                }
+              }
             }
             const lock = rect('#st-lock');
             if (!el('#st-lock').contains(document.elementFromPoint(lock.x + lock.width / 2, lock.y + lock.height / 2))) {
