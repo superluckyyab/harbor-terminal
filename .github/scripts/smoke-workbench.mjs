@@ -725,7 +725,7 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
         .some(row => row.textContent.trim() === '__harbor_quick_ok__')`), 40000);
   } catch (err) {
     const diag = await evaluate(`JSON.stringify({
-      target: document.getElementById('qb-target').textContent,
+      target: document.getElementById('sender-target')?.textContent || '',
       status: document.getElementById('status')?.textContent || '',
       promptOpen: Boolean(document.getElementById('prompt-dialog').open),
       bottom: [...document.querySelectorAll('#bottom-area .xterm-rows > div')].map(r => r.textContent).slice(-8),

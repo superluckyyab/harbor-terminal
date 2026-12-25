@@ -86,7 +86,7 @@ body {
 /* ---------- docks ---------- */
 .workbench { flex: 1; display: flex; min-height: 0; }
 .workbench-stack { display: flex; flex: 1; flex-direction: column; min-height: 0;
-  --left-default: 264px; --dock-min: 264px;
+  --left-default: 264px; --dock-min: 248px;
   --dock-max: max(var(--dock-min), calc(50% - 112px));
   --dock-bottom-min: 112px; --workbench-reserve: 124px; }
 .workbench-stack:has(#zmodem-auto:not([hidden])) { --workbench-reserve: 180px; }
@@ -475,8 +475,6 @@ dialog.pastemodal .okm-error { margin: 0 10px 4px; }
 .status-msg.error { color: var(--danger); }
 .status-right { display: flex; align-items: center; min-width: 0; max-width: 70%; gap: 10px; white-space: nowrap; }
 .st { flex: none; color: var(--muted); }
-#st-session { flex: 0 1 auto; min-width: 0; max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
-.st-brand { color: var(--text); }
 
 
 /* ---------- transient context menus ---------- */
@@ -569,7 +567,7 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 
 @media (max-width: 700px) {
   .panel-tab { padding-inline: 4px; }
-  .status-right .st:nth-child(-n+3) { display: none; }
+  #st-size, #st-cursor { display: none; }
 }
 
 /* tunnels */
@@ -691,7 +689,7 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 .ctx-chip { border: none; background: none; padding: 0; font-size: var(--ui-font-size); }
 .ctx-target { font-size: var(--ui-font-size); }
 .ctx-btn { padding: 0 7px; font-size: 11px; line-height: 1.5; }
-.ctx-chip, .ctx-target { user-select: text; -webkit-user-select: text; }
+.ctx-rail { user-select: text; -webkit-user-select: text; }
 .ctx-time-toggle { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; font-size: 11px; }
 .ctx-time-toggle .okm-switch { flex: 0 0 30px; }
 .ctx-time-measure[aria-pressed="true"] { color: var(--accent); }
@@ -763,7 +761,6 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 
 /* responsive narrow docks */
 @media (max-width: 700px) {
-  .workbench-stack { --dock-min: 188px; --left-default: 188px; }
   .menu-label, .mb-tool { padding-inline: 2px; }
   .menubar-tools { gap: 0; }
 }
@@ -1068,8 +1065,6 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 .qb-cmd[aria-disabled="true"] { color: var(--muted); }
 .qb-cmd:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .qb-heading { color: var(--muted); padding: 0 4px 0 8px; }
-.qb-target { flex: 0 1 auto; min-width: 0; max-width: min(28%, 220px);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ---------- Quick Commands manager ---------- */
 .qbm { width: 700px; height: 420px; max-width: calc(100vw - 40px);

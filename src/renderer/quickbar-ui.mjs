@@ -48,7 +48,6 @@ export function createQuickBar(deps) {
   const api = deps.quickBarApi || window.harbor;
   const bar = $('quickbar');
   const buttonsHost = $('qb-buttons');
-  const targetEl = $('qb-target');
   const dlg = $('qb-manager');
   const errEl = $('qbm-error');
   const agentAccessEl = $('qb-agent-access');
@@ -132,8 +131,6 @@ export function createQuickBar(deps) {
   function updateTarget() {
     const t = target();
     const key = t ? `${t.id}:${deps.effectiveSystem ? deps.effectiveSystem(t) : ''}` : '';
-    targetEl.textContent = t ? `→ ${t.nameSpan.textContent}` : '';
-    targetEl.title = 'Commands go to the terminal you last focused (the Sender target)';
     // Re-render only when the target (or its effective system scope)
     // changed — an unchanged focus hop must not rebuild the buttons
     // underneath the user or steal focus.
@@ -184,7 +181,6 @@ export function createQuickBar(deps) {
     {
       const t = target();
       lastTargetKey = t ? `${t.id}:${deps.effectiveSystem ? deps.effectiveSystem(t) : ''}` : '';
-      targetEl.textContent = t ? `→ ${t.nameSpan.textContent}` : '';
     }
     const liveT = target();
     if (!store.groups.some((g) => g.id === activeGroupId)) activeGroupId = store.groups[0]?.id || null;
@@ -226,10 +222,6 @@ export function createQuickBar(deps) {
         buttonsHost.appendChild(b);
       }
     }
-    // Empty groups show only the options icon — no placeholder text, and
-    // the group picker/target stay hidden until a command exists.
-    const empty = buttonsHost.childElementCount === 0;
-    targetEl.hidden = empty;
     renderGroupMenu();
   }
 

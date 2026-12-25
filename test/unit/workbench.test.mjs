@@ -56,8 +56,8 @@ test('cleanDockTabs: pair allowlist with safe defaults', () => {
 
 test('dockBounds: side/bottom clamps vs compact + modal bars', () => {
   // 1024x566: side max = 512-112=400; bottom max = min(311, 566-124=442) = 311
-  assert.deepEqual(dockBounds('left', { width: 1024, height: 566, compact: false, modem: false }), [264, 400]);
-  assert.deepEqual(dockBounds('left', { width: 680, height: 500, compact: true, modem: false }), [188, 228]);
+  assert.deepEqual(dockBounds('left', { width: 1024, height: 566, compact: false, modem: false }), [248, 400]);
+  assert.deepEqual(dockBounds('left', { width: 680, height: 500, compact: true, modem: false }), [248, 248]);
   assert.deepEqual(dockBounds('lower', { sideHeight: 301 }), [76, 220]);
   assert.deepEqual(dockBounds('lower', { sideHeight: 125 }), [60, 60]);
   assert.deepEqual(dockBounds('bottom', { width: 1024, height: 566, compact: false, modem: false }), [112, 311]);

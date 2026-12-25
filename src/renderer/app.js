@@ -74,6 +74,7 @@ const modalOverlay = $('modal-overlay');
 const emptyState = $('empty-state');
 const ctxChip = $('ctx-chip');
 const ctxTarget = $('ctx-target');
+const ctxRail = document.querySelector('.ctx-rail');
 const ctxTimeGutter = $('ctx-time-gutter');
 const measureTimeBtn = $('btn-measure-time');
 const reconnectBtn = $('btn-reconnect');
@@ -2060,8 +2061,8 @@ function contextCopyMenu(event) {
   event.preventDefault();
   const t = centerTabs.get(activeId);
   const selection = window.getSelection();
-  const selected = selection && (ctxChip.contains(selection.anchorNode)
-    || ctxTarget.contains(selection.anchorNode)) ? selection.toString() : '';
+  const selected = selection && ctxRail.contains(selection.anchorNode)
+    ? ctxRailSelectionText(selection) : '';
   const host = copyHostValue(t?.request?.host);
   const address = t && !t.disposed ? ctxLabel(t.request, t.nameSpan.textContent) : '';
   showPopupMenu(event.clientX, event.clientY, [
@@ -2072,15 +2073,21 @@ function contextCopyMenu(event) {
   ]);
 }
 
+// The rail lays its spans out as flex items, so a drag across chip, separator
+// and target serializes with newlines between them even though the rail is a
+// single visual line — flatten those breaks back to the spaces the user sees.
+function ctxRailSelectionText(selection) {
+  return selection ? selection.toString().replace(/\n/g, ' ') : '';
+}
+
 function copyContextSelectionOnKey(event) {
   if (!event.isTrusted || !(event.ctrlKey || event.metaKey)
     || typeof event.key !== 'string' || event.key.toLowerCase() !== 'c') return;
   const selection = window.getSelection();
-  const isContextNode = (node) => ctxChip.contains(node) || ctxTarget.contains(node);
-  if (!selection || selection.isCollapsed || !isContextNode(selection.anchorNode)
-    || !isContextNode(selection.focusNode)) return;
+  if (!selection || selection.isCollapsed || !ctxRail.contains(selection.anchorNode)
+    || !ctxRail.contains(selection.focusNode)) return;
   event.preventDefault();
-  void copyContextText(selection.toString());
+  void copyContextText(ctxRailSelectionText(selection));
 }
 
 const DEFAULT_PORTS = { ssh: '22', sftp: '22', telnet: '23' };
@@ -2122,9 +2129,6 @@ function updateSenderTarget() {
 
 function updateStatusInfo() {
   const t = centerTabs.get(activeId) || bottomTabs.get(bottomActiveId);
-  const sessionLabel = $('st-session');
-  sessionLabel.textContent = t ? t.nameSpan.textContent : '—';
-  sessionLabel.title = t ? t.nameSpan.textContent : '';
   if (t && !t.disposed) {
     $('st-size').textContent = `${t.term.cols}×${t.term.rows}`;
   } else {

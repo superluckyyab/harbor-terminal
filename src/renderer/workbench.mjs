@@ -52,7 +52,10 @@ export function dockBounds(name, { width, height, compact, modem, sideHeight, sh
     return [min, Math.max(min, Math.min(1920, Math.floor(height * 0.55),
       Math.floor(height - reserve)))];
   }
-  const min = compact ? 188 : 264;
+  // 248px is the measured one-line width of the Outline footer switches
+  // (Resend/Follow/Time) plus a small Windows font-metric margin — it is
+  // small enough to serve as the minimum in both normal and compact layouts.
+  const min = 248;
   return [min, Math.max(min, Math.min(1920, Math.floor(width / 2 - 112)))];
 }
 

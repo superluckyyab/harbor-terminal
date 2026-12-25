@@ -64,7 +64,7 @@ function fakeQuickBarDom() {
     if (['qb-group', 'qbm-group', 'qbm-icon', 'qbm-type', 'qbm-scope'].includes(id)) return 'select';
     if (['qbm-label', 'qbm-multi', 'qbm-gtitle', 'qbm-alpha', 'qbm-template', 'qb-agent-access'].includes(id)) return 'input';
     if (['qbm-list'].includes(id)) return 'ul';
-    if (['qbm-error', 'quickbar', 'qb-buttons', 'qb-target', 'qb-groups', 'qbf-fields'].includes(id)) return 'div';
+    if (['qbm-error', 'quickbar', 'qb-buttons', 'qb-groups', 'qbf-fields'].includes(id)) return 'div';
     if (id === 'qb-options') return 'details';
     if (['qb-manager', 'qb-fields-dialog'].includes(id)) return 'dialog';
     return 'button';
