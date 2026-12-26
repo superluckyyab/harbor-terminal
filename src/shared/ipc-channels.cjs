@@ -50,6 +50,9 @@ module.exports = Object.freeze({
   SESSIONS_WRITE: 'sessions:write',
   QUICKBAR_READ: 'quickbar:read',
   QUICKBAR_WRITE: 'quickbar:write',
+  HIGHLIGHT_READ: 'highlight:read',
+  HIGHLIGHT_OPEN: 'highlight:open',
+  HIGHLIGHT_CHANGED: 'highlight:changed',
   ONEKEY_READ: 'onekey:read',
   ONEKEY_SAVE: 'onekey:save',
   ONEKEY_REVEAL: 'onekey:reveal',
@@ -68,4 +71,5 @@ module.exports = Object.freeze({
   AGENT_QUICKBAR_REQUEST: 'agent:quickbar-request',
   AGENT_QUICKBAR_REPLY: 'agent:quickbar-reply',
   AGENT_QUICKBAR_WRITE: 'agent:quickbar-write',
+  AGENT_HIGHLIGHT_ACCESS: 'agent:highlight-access',
 });

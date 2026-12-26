@@ -305,3 +305,43 @@ prompts). A sent command appears there only after the shell echoes it or
 emits its execution marker. Independent result runs appear when they start.
 Outline uses `>_` for manual commands and `◆` for dsh. Harbor never reads terminal output back for the
 Agent. Do not put secrets in an `exec` command or proposal.
+
+## Log highlight rules
+
+`highlight-list SESSION_ID [--rule RULE_ID]` lists safe rule summaries or one
+full rule. `highlight-edit SESSION_ID --stdin` reads one JSON operation:
+
+```sh
+harbor-agent highlight-list SESSION_ID --rule dsh-a1b2c3d4
+```
+
+```sh
+printf '%s\n' '{"op":"rule-add","rule":{"pattern":"CUSTOM","fg":"cyan","group":1}}' |
+  harbor-agent highlight-edit SESSION_ID --stdin
+```
+
+```sh
+printf '%s\n' '{"op":"rule-update","ruleId":"dsh-a1b2c3d4","fields":{"enabled":false}}' |
+  harbor-agent highlight-edit SESSION_ID --stdin
+```
+
+```sh
+printf '%s\n' '{"op":"rule-remove","ruleId":"dsh-a1b2c3d4"}' |
+  harbor-agent highlight-edit SESSION_ID --stdin
+```
+
+These operations require **View > Allow dsh Highlight Rules** (on by default)
+and connected takeover on that exact session. dsh can add rules but cannot
+change built-in or user rules. Its priority is limited to 0–49; built-ins win
+overlaps, so use `group` to color only the needed capture.
+
+Rules use an ASCII `id` (1–64 characters), boolean `enabled`, `priority`
+(integer 0–1000), `pattern` (1–512 characters), `flags` (`g`, `i`, `m`, `s`,
+`u`), and `group` (0 for the whole match or an existing capture). At least
+one color is required: `fg` is `#RRGGBB` or an ANSI theme token, and `bg` is
+`rgba()` with alpha greater than 0 and at most 0.4. `label` is at most 64
+characters, `description` at most 256, and `valueMap` has at most 64 entries
+with 128-character keys and values. `userData/highlight/rules.json` is a JSON array: matching
+built-in ids are partial overrides; new ids add user rules. Edits hot reload.
+The read-only rule is enforced by the CLI bridge, not filesystem protection
+against a process running as the same user.

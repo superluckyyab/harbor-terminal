@@ -367,6 +367,25 @@ publish), finish or discard it manually — the workflow never deletes or
 overwrites existing releases. No PATs or extra secrets are needed; only
 the default `GITHUB_TOKEN`.
 
+## Log highlighting
+
+Use **View > Log Highlighting** to turn display-only highlights on or off,
+**View > Allow dsh Highlight Rules** to grant dsh access (on by default), and
+**View > Edit Highlight Rules…** to open the user rules file. dsh still needs
+connected takeover on the exact session. It can add rules only; built-in and
+user rules are read-only. dsh priorities are 0–49, so built-ins win overlaps;
+use `group` to color only the needed capture. Rule patterns are limited to
+512 characters, labels to 64, descriptions to 256, and value maps to 64
+entries with 128-character keys and values. Rules also have an ASCII `id`
+(1–64 chars), boolean `enabled`, priority 0–1000, flags `gimsu`, capture
+`group`, `fg` (`#RRGGBB` or a theme token), and `bg` (`rgba()` alpha 0–0.4,
+exclusive of zero).
+
+`userData/highlight/rules.json` is a JSON array. Entries matching built-in ids
+are partial overrides; other ids add user rules. Changes hot reload. dsh's
+read-only restriction is enforced by Harbor's CLI bridge, not by filesystem
+permissions against another process running as the same user.
+
 ## License
 
 MIT

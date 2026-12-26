@@ -720,6 +720,13 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
   max-height: calc(100vh - 12px); overflow: hidden;
   font: 11px Menlo, Consolas, monospace; overflow-wrap: anywhere;
 }
+.terminal-highlight-tooltip {
+  position: fixed; z-index: 9999; pointer-events: none; padding: 6px 8px;
+  border: 1px solid var(--border); background: var(--chrome, var(--bg)); color: var(--text);
+  max-width: min(420px, calc(100vw - 12px)); max-height: calc(100vh - 12px);
+  overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere;
+  font: 11px/1.45 Menlo, Consolas, monospace;
+}
 
 /* bottom dock: viewport-relative default with space for Shell text */
 .dock-bottom { flex: 0 0 auto;

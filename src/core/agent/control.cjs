@@ -106,6 +106,8 @@ function createAgentControl({
   runResult = null,         // (exact entry, abort signal) -> bounded result
   quickBarAccess = () => false,
   quickBarRequest = () => ({ ok: false, error: 'Quick Commands access is unavailable' }),
+  highlightAccess = () => false,
+  highlightRequest = () => ({ ok: false, error: 'Highlight rule access is unavailable' }),
   onResult = () => {},
   now = () => Date.now(),
   expiryMs = EXPIRY_MS,
@@ -363,6 +365,22 @@ function createAgentControl({
           return { ok: false, error: 'session needs connected takeover for Quick Commands access' };
         }
         return quickBarRequest(req);
+      }
+      if (req.op === 'highlight-list' || req.op === 'highlight-edit') {
+        const allowed = req.op === 'highlight-list'
+          ? ['v', 'token', 'op', 'sessionId', 'ruleId']
+          : ['v', 'token', 'op', 'sessionId', 'operation'];
+        if (Object.keys(req).some((key) => !allowed.includes(key))) {
+          return { ok: false, error: 'unsupported operation' };
+        }
+        if (highlightAccess() !== true) {
+          return { ok: false, error: 'Highlight rule access is disabled' };
+        }
+        const status = this.inspect(req.sessionId);
+        if (!status.ok || status.connection !== 'connected') {
+          return { ok: false, error: 'session needs connected takeover for Highlight rules access' };
+        }
+        return highlightRequest(req);
       }
       if (req.op === 'exec') return this.exec(req.sessionId, req.command);
       if (req.op === 'propose') return this.propose(req.sessionId, req.command);

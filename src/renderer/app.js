@@ -9,6 +9,7 @@ import { THEMES, DEFAULT_THEME, THEME_STORAGE_KEY, resolveThemeKey } from './the
 import { entryKindFor, entryCompatible, bindingFingerprint, findBinding, setBinding, makeSshEntry, identityFor, createMatcher, ARM_TIMEOUT_MS, SCAN_BOUND } from './onekeys.mjs';
 import { initOneKeysUI, openManager, wireManagerControls, askAccountResponses, closeManager, refreshOneKeys, getOneKeys } from './onekeys-ui.mjs';
 import terminalSettings from '../core/terminal/settings.cjs';
+import highlightEngine from '../core/terminal/highlight-engine.cjs';
 import { createQuickBar } from './quickbar-ui.mjs';
 import { createPinnedSearches, normalizePinnedSearchTerm, searchDecorationsForSwatch } from './pinned-search.mjs';
 import { planSend, runSend, preparePaste, bracketWrap,
@@ -27,6 +28,7 @@ import {
 } from './outline-ux.mjs';
 import { copyHostValue, outlineCommandsForExport } from './context-actions.mjs';
 import { attachTerminalGutter } from './terminal-gutter.mjs';
+import { createTerminalHighlighter } from './terminal-highlighter.js';
 import { createTypedCommandRecorder } from './typed-outline.mjs';
 import { wireTerminalHints } from './terminal-hints.mjs';
 import { createAgentSentView } from './agent-sent-view.mjs';
@@ -43,6 +45,79 @@ import { SearchAddon } from '@xterm/addon-search';
 import '@xterm/xterm/css/xterm.css';
 
 const $ = (id) => document.getElementById(id);
+const DEFAULT_HIGHLIGHT_RULES = highlightEngine.DEFAULT_RULES;
+const HIGHLIGHT_ENABLED_KEY = 'harbor.highlight.enabled';
+let highlightRules = DEFAULT_HIGHLIGHT_RULES;
+let highlightEnabled = (() => {
+  try { return localStorage.getItem(HIGHLIGHT_ENABLED_KEY) !== '0'; } catch { return true; }
+})();
+let highlightAccessEnabled = true;
+let highlightLoadGeneration = 0;
+let lastHighlightWarning = '';
+
+function reportHighlightWarnings(warnings) {
+  if (!warnings.length) {
+    lastHighlightWarning = '';
+    return;
+  }
+  const first = warnings[0];
+  const message = `Log highlighting: ${first.message}${warnings.length > 1
+    ? ` (${warnings.length} warnings)` : ''}`;
+  if (message === lastHighlightWarning) return;
+  lastHighlightWarning = message;
+  setStatus(message, true);
+}
+
+async function reloadHighlightRules() {
+  const generation = ++highlightLoadGeneration;
+  try {
+    const result = await window.harbor.highlightRead();
+    if (generation !== highlightLoadGeneration) return;
+    highlightRules = Array.isArray(result?.rules) ? result.rules : DEFAULT_HIGHLIGHT_RULES;
+    for (const record of [...centerTabs.values(), ...bottomTabs.values()]) {
+      record.terminalHighlighter?.reloadRules(highlightRules);
+    }
+    reportHighlightWarnings(Array.isArray(result?.warnings) ? result.warnings : []);
+  } catch (error) {
+    if (generation !== highlightLoadGeneration) return;
+    reportHighlightWarnings([{
+      message: `rules could not be loaded: ${String(error?.message || error).slice(0, 120)}`,
+    }]);
+  }
+}
+
+function setHighlightingEnabled(value) {
+  highlightEnabled = value === true;
+  try { localStorage.setItem(HIGHLIGHT_ENABLED_KEY, highlightEnabled ? '1' : '0'); } catch { /* private mode */ }
+  for (const record of [...centerTabs.values(), ...bottomTabs.values()]) {
+    record.terminalHighlighter?.setEnabled(highlightEnabled);
+  }
+}
+
+async function setHighlightAccess(value) {
+  const requested = value === true;
+  try {
+    const result = await window.harbor.agentHighlightAccess(requested);
+    if (!result || result.ok !== true) throw new Error(result?.error || 'access is unavailable');
+    highlightAccessEnabled = result.enabled === true;
+    setStatus(highlightAccessEnabled
+      ? 'dsh may add log highlight rules when takeover is active.'
+      : 'dsh log highlight rule access disabled.');
+  } catch (error) {
+    setStatus(`Highlight rule access was not changed: ${String(error?.message || error)}.`, true);
+  }
+}
+
+async function openHighlightRules() {
+  try {
+    const result = await window.harbor.highlightOpen();
+    if (!result?.ok) setStatus(`Could not open highlight rules: ${result?.error || 'unavailable'}.`, true);
+    else setStatus(`Highlight rules: ${result.path}`);
+  } catch (error) {
+    setStatus(`Could not open highlight rules: ${String(error?.message || error)}.`, true);
+  }
+}
+
 const tabsEl = $('tabs');
 const bottomTabsEl = $('bottom-tabs');
 const areaEl = $('terminal-area');
@@ -2484,6 +2559,13 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     record.terminalGutter.setMeasuring(terminalTimeMeasuring);
     record.cleanupFns.push(() => record.terminalGutter.dispose());
   }
+  record.terminalHighlighter = createTerminalHighlighter({
+    getPalette: () => THEMES[currentTheme].term,
+  });
+  record.terminalHighlighter.attach(term);
+  record.terminalHighlighter.reloadRules(highlightRules);
+  record.terminalHighlighter.setEnabled(highlightEnabled);
+  record.cleanupFns.push(() => record.terminalHighlighter.dispose());
   wireSearch(record);
   const hints = wireTerminalHints(record);
   const pastedEntries = [];
@@ -4415,6 +4497,8 @@ function applyTheme(key, { announce = true } = {}) {
   for (const [, tab] of bottomTabs) tab.term.options.theme = t.term;
   document.documentElement.style.setProperty('--terminal-bg', t.term.background);
   currentTheme = k;
+  for (const [, tab] of centerTabs) tab.terminalHighlighter?.refresh();
+  for (const [, tab] of bottomTabs) tab.terminalHighlighter?.refresh();
   try { localStorage.setItem(THEME_STORAGE_KEY, k); } catch { /* storage unavailable */ }
   if (announce) setStatus(`Theme: ${t.name}`);
 }
@@ -4552,6 +4636,12 @@ const menuActions = {
     $('btn-focus').setAttribute('aria-pressed', String(on));
     layoutPanes();
   },
+  toggleHighlight: () => {
+    setHighlightingEnabled(!highlightEnabled);
+    setStatus(`Log highlighting ${highlightEnabled ? 'on' : 'off'}.`);
+  },
+  toggleHighlightAccess: () => { void setHighlightAccess(!highlightAccessEnabled); },
+  editHighlightRules: () => { void openHighlightRules(); },
   zoomIn: () => setTerminalFontSize(terminalFontSize + 1),
   zoomOut: () => setTerminalFontSize(terminalFontSize - 1),
   zoomReset: () => setTerminalFontSize(DEFAULT_FONT_SIZE),
@@ -4697,6 +4787,10 @@ const MENUS = [
     ['Quick Bar', 'toggleQuickBar'],
     ['sep'],
     ['Focus Mode', 'toggleFocus', '⌥⏎'],
+    ['sep'],
+    [() => `${highlightEnabled ? '✓ ' : ''}Log Highlighting`, 'toggleHighlight'],
+    [() => `${highlightAccessEnabled ? '✓ ' : ''}Allow dsh Highlight Rules`, 'toggleHighlightAccess'],
+    ['Edit Highlight Rules…', 'editHighlightRules'],
     ['sep'],
     ['Theme: Workbench Dark', 'themeDark'],
     ['Theme: Harbor Light', 'themeLight'],
@@ -4853,7 +4947,8 @@ function buildMenus() {
         const b = document.createElement('button');
         b.type = 'button';
         const [text, action, hint] = item;
-        b.innerHTML = hint ? `${text}<span class="hint">${hint}</span>` : text;
+        const labelText = typeof text === 'function' ? text() : text;
+        b.innerHTML = hint ? `${labelText}<span class="hint">${hint}</span>` : labelText;
         if (!action) {
           b.disabled = true;
         } else {
@@ -6077,6 +6172,7 @@ const screenLockUI = initScreenLockUI({
     senderInput.value = '';
     senderFromPaste = false;
     for (const rec of [...centerTabs.values(), ...bottomTabs.values()]) {
+      rec.terminalHighlighter?.hideTooltip();
       rec.serialToken = null;
       rec.agentSentView?.clear();
       rec.agentResultView?.clear();
@@ -6100,6 +6196,7 @@ const screenLockUI = initScreenLockUI({
     refreshDocks();
     agentDock?.reload();
     syncAgentState();
+    void reloadHighlightRules();
     void refreshOneKeys();
   },
   onReady: () => {
@@ -6110,6 +6207,7 @@ const screenLockUI = initScreenLockUI({
         if (OPACITY_CHOICES.includes(savedOp) && savedOp !== 100) applyWindowOpacity(savedOp);
       } catch { /* private mode */ }
       refreshDevices();
+      void reloadHighlightRules();
       // One dedicated bottom shell; center starts empty.
       if (!centerTabs.size && !bottomTabs.size) createTab({ type: 'local', auto: true }, 'Shell', 'bottom');
       layoutPanes();
@@ -6124,6 +6222,7 @@ function syncAgentState() {
   void window.harbor.agentState?.().then((state) => {
     if (!state) return;
     quickBar?.syncAgentAccess(state.quickBarAccess === true);
+    highlightAccessEnabled = state.highlightAccess === true;
     const rows = new Map((state.sessions || []).map((r) => [r.id, r]));
     for (const rec of [...centerTabs.values(), ...bottomTabs.values()]) {
       rec.takeoverActive = rows.get(rec.id)?.takeover === true;
@@ -6133,6 +6232,7 @@ function syncAgentState() {
   }).catch(() => {});
 }
 window.harbor.onAgentChanged?.(syncAgentState);
+window.harbor.onHighlightChanged?.(() => { void reloadHighlightRules(); });
 syncAgentState(); // Local CLI may have started before this listener existed
 
 agentDock = initAgentDock({

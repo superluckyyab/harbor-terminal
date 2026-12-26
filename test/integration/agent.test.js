@@ -19,6 +19,8 @@ const {
   primaryDiagnosticCode, diagnosticCode, runningUnderElectron,
 } = require('../../src/core/agent/index.cjs');
 const { appendAudit, readAudit } = require('../../src/core/agent/audit.cjs');
+const { createHighlightStore } = require('../../src/core/terminal/highlight-store.cjs');
+const { handleHighlightRequest } = require('../../src/core/agent/highlight-request.cjs');
 
 const execFileP = promisify(execFile);
 const execFileStdin = (args, input) => new Promise((resolve, reject) => {
@@ -41,7 +43,9 @@ const liveEntry = (over = {}) => ({
 function harness({ entries = {}, writes = [], locked = false, expiryMs,
     canInspect = () => false, getUpload = () => null, runResult = null,
     quickBarAccess = () => false,
-    quickBarRequest = () => ({ ok: false, error: 'Quick Commands access is unavailable' }) } = {}) {
+    quickBarRequest = () => ({ ok: false, error: 'Quick Commands access is unavailable' }),
+    highlightAccess = () => false,
+    highlightRequest = () => ({ ok: false, error: 'Highlight rule access is unavailable' }) } = {}) {
   const map = new Map(Object.entries(entries));
   const ctl = createAgentControl({
     getEntry: (id) => map.get(id),
@@ -52,6 +56,8 @@ function harness({ entries = {}, writes = [], locked = false, expiryMs,
     runResult,
     quickBarAccess,
     quickBarRequest,
+    highlightAccess,
+    highlightRequest,
     expiryMs,
     now: () => 1700000000000,
   });
@@ -357,6 +363,72 @@ test('Quick Commands dsh CLI requires grant and connected takeover, validates ed
   assert.equal(saved.groups[0].commands[0].template, true, 'invalid edits leave saved state unchanged');
   assert.equal(writes.length, 0, 'Quick Commands editing never sends terminal input');
   await assert.rejects(run('quick-list', sid(7), '--group', 'bad/../id'));
+});
+
+test('highlight CLI uses the real store, requires grant and takeover, and never writes terminals', async (t) => {
+  let granted = false;
+  const dir = await mkTmp();
+  const store = createHighlightStore({ dir: path.join(dir, 'highlight') });
+  const owned = liveEntry({
+    kind: 'ssh', builtinSsh: true, agentControl: 'ssh', takeover: true,
+    remote: { user: 'u', host: 'host', port: 22 },
+  });
+  const noTakeover = liveEntry({
+    kind: 'ssh', builtinSsh: true, agentControl: 'ssh',
+    remote: { user: 'u', host: 'other', port: 22 },
+  });
+  const writes = [];
+  const { ctl } = harness({
+    entries: { [sid(21)]: owned, [sid(22)]: noTakeover },
+    canInspect: (entry) => entry.takeover === true,
+    highlightAccess: () => granted,
+    highlightRequest: (request) => handleHighlightRequest(store, request),
+    writes,
+  });
+  ready(ctl, [sid(21), sid(22)]);
+  const bridge = await startAgentBridge({ tmpDir: dir, onRequest: (request) => ctl.handle(request) });
+  t.after(async () => { store.close(); ctl.destroy(); await bridge.stop(); });
+  const run = (...args) => execFileP(process.execPath,
+    [CLI, '--connection', bridge.connectionFile, ...args]).catch((error) => {
+    error.message += `\nstdout=${error.stdout}\nstderr=${error.stderr}`;
+    throw error;
+  });
+  const runStdin = (args, input) => execFileStdin(
+    [CLI, '--connection', bridge.connectionFile, ...args], input);
+  const rejectedWith = (pattern) => (error) => {
+    assert.match(`${error.stdout || ''}\n${error.stderr || ''}`, pattern);
+    assert.equal(error.code, 1);
+    return true;
+  };
+
+  await assert.rejects(run('highlight-list', sid(21)), rejectedWith(/access is disabled/));
+  granted = true;
+  await assert.rejects(run('highlight-list', sid(22)), rejectedWith(/connected takeover/));
+  const listed = JSON.parse((await run('highlight-list', sid(21))).stdout);
+  assert.equal(listed.ok, true);
+  assert.ok(listed.rules.some((rule) => rule.id === 'timestamp-iso'));
+  const detail = JSON.parse((await run('highlight-list', sid(21), '--rule', 'timestamp-iso')).stdout);
+  assert.equal(detail.rules[0].id, 'timestamp-iso');
+  assert.equal(typeof detail.rules[0].pattern, 'string');
+  await assert.rejects(run('highlight-list', sid(21), '--rule', 'no-such-rule'),
+    rejectedWith(/no highlight rule has that id/));
+  const added = JSON.parse((await runStdin(['highlight-edit', sid(21), '--stdin'],
+    JSON.stringify({ op: 'rule-add', rule: { pattern: 'CUSTOM', fg: 'cyan' } }))).stdout);
+  assert.equal(added.ok, true);
+  const id = added.rule.id;
+  const updated = JSON.parse((await runStdin(['highlight-edit', sid(21), '--stdin'],
+    JSON.stringify({ op: 'rule-update', ruleId: id, fields: { pattern: 'UPDATED' } }))).stdout);
+  assert.equal(updated.rule.pattern, 'UPDATED');
+  await assert.rejects(runStdin(['highlight-edit', sid(21), '--stdin'],
+    JSON.stringify({ op: 'rule-update', ruleId: 'timestamp-iso', fields: { enabled: false } })),
+  rejectedWith(/built-in rules are read-only for dsh/));
+  await assert.rejects(runStdin(['highlight-edit', sid(21), '--stdin'],
+    JSON.stringify({ op: 'rule-add', rule: { pattern: 'HIGH', fg: 'red', priority: 50 } })),
+  rejectedWith(/priority must be from 0 to 49/));
+  const removed = JSON.parse((await runStdin(['highlight-edit', sid(21), '--stdin'],
+    JSON.stringify({ op: 'rule-remove', ruleId: id }))).stdout);
+  assert.equal(removed.ok, true);
+  assert.equal(writes.length, 0);
 });
 
 // ---------- legacy audit-helper file tests (agent-audit.cjs is no longer

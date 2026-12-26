@@ -23,6 +23,7 @@ const { registerAgentIpc } = require('./ipc/agent.ipc.cjs');
 const { registerSessionIpc } = require('./ipc/session.ipc.cjs');
 const { registerTransferIpc } = require('./ipc/transfer.ipc.cjs');
 const { registerOutlineExportIpc } = require('./ipc/outline-export.ipc.cjs');
+const { registerHighlightIpc } = require('./ipc/highlight.ipc.cjs');
 const { SerialPort } = require('serialport');
 const { createSerialPrompt, sendSerialPassword } = require('../core/terminal/serial-password.cjs');
 const { verifySshHost } = require('../core/transport/ssh/known-hosts.cjs');
@@ -197,6 +198,10 @@ const storageIpc = registerStorageIpc({
   getMainWindow: () => mainWindow,
 });
 const getOneKeyStore = storageIpc.getOneKeyStore;
+const highlightIpc = registerHighlightIpc({
+  isOwnFrame,
+  getMainWindow: () => mainWindow,
+});
 
 // ---- typed IPC surface (invoke handlers; no arbitrary spawn/query) ----
 
@@ -731,6 +736,7 @@ const agentIpc = registerAgentIpc({
   sftpTransfers,
   entryTextWrite,
   getQuickBarStore: storageIpc.getQuickBarStore,
+  getHighlightStore: highlightIpc.getHighlightStore,
   getAgentPrefsFile: () => path.join(app.getPath('userData'), 'agent-prefs.v1.json'),
 });
 
@@ -1967,6 +1973,7 @@ const killAll = () => {
   for (const id of [...sessions.keys()]) destroySession(id);
   agentIpc.clearPending();
   agentIpc.disableSync();
+  highlightIpc.close();
 };
 // Session logs close asynchronously (they drain accepted output first).
 // Hold quit only while closes are outstanding, then retry quit exactly

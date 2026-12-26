@@ -14,6 +14,8 @@
 //   node harbor-agent.cjs [--connection FILE] inspect SESSION_ID
 //   node harbor-agent.cjs [--connection FILE] quick-list SESSION_ID [--group GROUP_ID | --command COMMAND_ID]
 //   node harbor-agent.cjs [--connection FILE] quick-edit SESSION_ID --stdin
+//   node harbor-agent.cjs [--connection FILE] highlight-list SESSION_ID [--rule RULE_ID]
+//   node harbor-agent.cjs [--connection FILE] highlight-edit SESSION_ID --stdin
 // Without --connection, the app-private discovery registry under
 // ~/.harbor-terminal/agent-v1 is scanned for exactly one responding
 // bridge; anything else needs the explicit descriptor.
@@ -49,6 +51,8 @@ const USAGE = `Usage:
   node harbor-agent.cjs [--connection FILE] inspect SESSION_ID
   node harbor-agent.cjs [--connection FILE] quick-list SESSION_ID [--group GROUP_ID | --command COMMAND_ID]
   node harbor-agent.cjs [--connection FILE] quick-edit SESSION_ID --stdin
+  node harbor-agent.cjs [--connection FILE] highlight-list SESSION_ID [--rule RULE_ID]
+  node harbor-agent.cjs [--connection FILE] highlight-edit SESSION_ID --stdin
 Prints JSON to stdout. exec immediately sends a command to a built-in SSH, Windows
 PowerShell, or Serial terminal authorized for Local CLI control. propose queues a
 command for review in Harbor. run starts a command on a takeover-enabled pane (the
@@ -63,6 +67,9 @@ and a connected takeover on the exact SESSION_ID. quick-list returns bounded
 group/command summaries; use --group or --command to select details.
 quick-edit reads one JSON operation from stdin and changes only Quick
 Commands; it never sends or executes terminal commands.
+highlight-list and highlight-edit require Allow dsh Highlight Rules and a
+connected takeover on the exact SESSION_ID. dsh can add rules, but built-in
+and user rules are read-only; edits never send or execute terminal commands.
 Without --connection, exactly one running bridge is auto-discovered
 from ~/.harbor-terminal/agent-v1. Use a genuine Node.js executable, not the
 Harbor GUI's embedded runtime. Download Skill in Harbor to refresh this CLI.
@@ -430,7 +437,24 @@ function parseArgs(argv) {
     throw new Error(USAGE);
   }
   if (op === 'quick-edit' && args.length === 3 && args[2] === '--stdin') {
-    return { connectionFile, stdin: true, quickEdit: true, req: { op, sessionId: args[1] } };
+    return {
+      connectionFile, stdin: true, jsonOperation: 'Quick Commands',
+      req: { op, sessionId: args[1] },
+    };
+  }
+  if (op === 'highlight-list') {
+    if (args.length === 2) return { connectionFile, req: { op, sessionId: args[1] } };
+    if (args.length === 4 && args[2] === '--rule'
+        && /^[A-Za-z0-9_-]{1,64}$/.test(args[3])) {
+      return { connectionFile, req: { op, sessionId: args[1], ruleId: args[3] } };
+    }
+    throw new Error(USAGE);
+  }
+  if (op === 'highlight-edit' && args.length === 3 && args[2] === '--stdin') {
+    return {
+      connectionFile, stdin: true, jsonOperation: 'Highlight Rules',
+      req: { op, sessionId: args[1] },
+    };
   }
   if (op === 'status' && args.length === 2) {
     return { connectionFile, req: { op: 'status', id: args[1] } };
@@ -449,13 +473,13 @@ async function main() {
   if (parsed.help) { process.stdout.write(`${USAGE}\n`); return; }
   if (parsed.stdin) {
     const stdin = await readStdin();
-    if (parsed.quickEdit) {
+    if (parsed.jsonOperation) {
       try {
         parsed.req.operation = JSON.parse(stdin);
         if (!parsed.req.operation || typeof parsed.req.operation !== 'object'
             || Array.isArray(parsed.req.operation)) throw new Error('operation must be one JSON object');
       } catch (err) {
-        fail(`invalid Quick Commands operation: ${String(err && err.message ? err.message : err).slice(0, 160)}`, 2);
+        fail(`invalid ${parsed.jsonOperation} operation: ${String(err && err.message ? err.message : err).slice(0, 160)}`, 2);
         return;
       }
     } else parsed.req.command = stdin;

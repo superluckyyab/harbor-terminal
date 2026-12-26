@@ -1,0 +1,202 @@
+[
+  {
+    "id": "timestamp-iso",
+    "enabled": true,
+    "priority": 120,
+    "pattern": "\\b\\d{4}[-/]\\d{2}[-/]\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}(?:[.,]\\d{1,9})?(?:Z|[+-]\\d{2}:?\\d{2})?(?!\\d)",
+    "group": 0,
+    "fg": "green",
+    "label": "ISO 时间戳",
+    "description": "符合 ISO 日期与时间格式的日志时间戳。"
+  },
+  {
+    "id": "timestamp-syslog",
+    "enabled": true,
+    "priority": 118,
+    "pattern": "\\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ \\d]\\d \\d{2}:\\d{2}:\\d{2}\\b",
+    "group": 0,
+    "fg": "green",
+    "label": "Syslog 时间戳",
+    "description": "传统 Syslog 月份、日期与时间。"
+  },
+  {
+    "id": "path-unix",
+    "enabled": true,
+    "priority": 115,
+    "pattern": "(?<![\\w/.:-])(?:~|\\.{1,2})?/(?:[\\w.@%+,-]+/)*[\\w.@%+,-]*[\\w@%+-]/?",
+    "group": 0,
+    "fg": "cyan",
+    "label": "Unix 路径",
+    "description": "Unix 风格的绝对或相对文件路径。"
+  },
+  {
+    "id": "path-windows",
+    "enabled": true,
+    "priority": 115,
+    "pattern": "\\b[A-Za-z]:\\\\(?:[^\\\\/:*?\"<>|\\s]+\\\\)*[^\\\\/:*?\"<>|\\s]*",
+    "group": 0,
+    "fg": "cyan",
+    "label": "Windows 路径",
+    "description": "带盘符的 Windows 文件路径。"
+  },
+  {
+    "id": "log-level-error",
+    "enabled": true,
+    "priority": 110,
+    "pattern": "\\b(ERROR|ERR|FATAL|CRIT(?:ICAL)?|EMERG|PANIC|FAIL(?:ED|URE)?)\\b",
+    "flags": "gi",
+    "group": 1,
+    "fg": "red",
+    "bg": "rgba(255,107,107,0.14)",
+    "label": "错误级别",
+    "description": "错误、严重故障或失败状态。"
+  },
+  {
+    "id": "log-level-warn",
+    "enabled": true,
+    "priority": 108,
+    "pattern": "\\b(WARN(?:ING)?)\\b",
+    "flags": "gi",
+    "group": 1,
+    "fg": "yellow",
+    "bg": "rgba(255,209,102,0.10)",
+    "label": "警告级别",
+    "description": "需要关注但不一定导致请求失败的状态。"
+  },
+  {
+    "id": "log-level-info",
+    "enabled": true,
+    "priority": 106,
+    "pattern": "\\b(?:INFO|NOTICE)\\b|(?<=[\\[<]|level=)(?:info|notice)\\b",
+    "group": 0,
+    "fg": "blue",
+    "label": "信息级别",
+    "description": "信息性或通知级日志。"
+  },
+  {
+    "id": "log-level-debug",
+    "enabled": true,
+    "priority": 105,
+    "pattern": "\\b(?:DEBUG|TRACE|VERBOSE)\\b|(?<=[\\[<]|level=)(?:debug|trace|verbose)\\b",
+    "group": 0,
+    "fg": "magenta",
+    "label": "调试级别",
+    "description": "调试、跟踪或详细诊断日志。"
+  },
+  {
+    "id": "http-status",
+    "enabled": true,
+    "priority": 104,
+    "pattern": "(?:\\bstatus(?:_?code)?[\"']?\\s*[=:]\\s*[\"']?|\\bHTTP/\\d(?:\\.\\d)?\"?\\s+)([1-5]\\d{2})\\b",
+    "flags": "gi",
+    "group": 1,
+    "fg": "yellow",
+    "bg": "rgba(255,209,102,0.10)",
+    "label": "HTTP 状态码",
+    "description": "HTTP 响应状态码及其常见含义。",
+    "valueMap": {
+      "200": "成功 (OK)",
+      "201": "已创建 (Created)",
+      "204": "无内容 (No Content)",
+      "206": "部分内容 (Partial Content)",
+      "301": "永久重定向 (Moved Permanently)",
+      "302": "临时重定向 (Found)",
+      "304": "未修改 (Not Modified)",
+      "400": "错误请求 (Bad Request)",
+      "401": "未授权 (Unauthorized)",
+      "403": "禁止访问 (Forbidden)",
+      "404": "未找到 (Not Found)",
+      "405": "方法不允许 (Method Not Allowed)",
+      "408": "请求超时 (Request Timeout)",
+      "409": "请求冲突 (Conflict)",
+      "413": "请求体过大 (Payload Too Large)",
+      "429": "请求过多 (Too Many Requests)",
+      "500": "服务器错误 (Internal Server Error)",
+      "501": "尚未实现 (Not Implemented)",
+      "502": "上游错误 (Bad Gateway)",
+      "503": "服务不可用 (Service Unavailable)",
+      "504": "上游超时 (Gateway Timeout)"
+    }
+  },
+  {
+    "id": "mac-address",
+    "enabled": true,
+    "priority": 102,
+    "pattern": "(?<![0-9A-Fa-f:-])[0-9A-Fa-f]{2}([:-])(?:[0-9A-Fa-f]{2}\\1){4}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])",
+    "group": 0,
+    "fg": "magenta",
+    "label": "MAC 地址",
+    "description": "六组十六进制字节组成的硬件地址。"
+  },
+  {
+    "id": "ipv6",
+    "enabled": true,
+    "priority": 100,
+    "pattern": "(?<![\\w:.])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?=[0-9A-Fa-f:]*::)(?=[0-9A-Fa-f:]*[0-9A-Fa-f])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7})(?:%\\w+)?(?![\\w:])",
+    "group": 0,
+    "fg": "magenta",
+    "label": "IPv6 地址",
+    "description": "IPv6 地址，可带接口区域标识。"
+  },
+  {
+    "id": "ipv4",
+    "enabled": true,
+    "priority": 98,
+    "pattern": "(?<![\\d.])(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?:/\\d{1,2}|:\\d{1,5})?(?!\\.?\\d)",
+    "group": 0,
+    "fg": "magenta",
+    "label": "IPv4 地址",
+    "description": "IPv4 地址，可带端口或 CIDR 前缀。"
+  },
+  {
+    "id": "log-success",
+    "enabled": true,
+    "priority": 96,
+    "pattern": "\\b(SUCCESS(?:FUL(?:LY)?)?|PASS(?:ED)?|OK)\\b",
+    "flags": "gi",
+    "group": 1,
+    "fg": "green",
+    "label": "成功状态",
+    "description": "成功、通过或 OK 状态。"
+  },
+  {
+    "id": "timestamp-time",
+    "enabled": true,
+    "priority": 90,
+    "pattern": "(?<![\\w:.-])\\d{2}:\\d{2}:\\d{2}(?:[.,]\\d{1,6})?(?![\\w:])",
+    "group": 0,
+    "fg": "green",
+    "label": "时间",
+    "description": "时分秒格式的时间字段。"
+  },
+  {
+    "id": "hex-sequence",
+    "enabled": true,
+    "priority": 80,
+    "pattern": "\\b0x[0-9A-Fa-f]+\\b|(?<![\\w:-])(?=(?:\\d{2} )*(?:\\d[A-Fa-f]|[A-Fa-f][0-9A-Fa-f]))(?:[0-9A-Fa-f]{2} ){3,}[0-9A-Fa-f]{2}(?![\\w:-])|\\b(?=[0-9A-Fa-f]*\\d)(?=\\d*[A-Fa-f])[0-9A-Fa-f]{16,}\\b",
+    "group": 0,
+    "fg": "yellow",
+    "label": "十六进制数据",
+    "description": "十六进制字节序列或长十六进制值。"
+  },
+  {
+    "id": "json-key",
+    "enabled": true,
+    "priority": 52,
+    "pattern": "\"([\\w.-]{1,64})\"\\s*:",
+    "group": 1,
+    "fg": "blue",
+    "label": "JSON 键",
+    "description": "JSON 对象中的键名。"
+  },
+  {
+    "id": "key-value",
+    "enabled": true,
+    "priority": 50,
+    "pattern": "(?<![\\w.-])([A-Za-z_][\\w.-]{0,63})=(?=\\S)",
+    "group": 1,
+    "fg": "blue",
+    "label": "键值字段",
+    "description": "日志中的 key=value 字段名。"
+  }
+]

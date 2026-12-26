@@ -84,6 +84,13 @@ contextBridge.exposeInMainWorld('harbor', {
     }
     return ipcRenderer.invoke(IPC.AGENT_QUICKBAR_ACCESS, enabled === true);
   },
+  agentHighlightAccess: (enabled) => {
+    if (typeof navigator !== 'undefined' && navigator.userActivation
+      && navigator.userActivation.isActive === false) {
+      return Promise.reject(new Error('Highlight rule access requires a user gesture'));
+    }
+    return ipcRenderer.invoke(IPC.AGENT_HIGHLIGHT_ACCESS, enabled === true);
+  },
   agentQuickBarWrite: (requestId, state) => ipcRenderer.invoke(IPC.AGENT_QUICKBAR_WRITE, requestId, state),
   agentQuickBarReply: (requestId, result) => ipcRenderer.send(IPC.AGENT_QUICKBAR_REPLY, requestId, result),
   onAgentQuickBarRequest: (cb) => {
@@ -117,6 +124,20 @@ contextBridge.exposeInMainWorld('harbor', {
   writeSessionStore: (state) => ipcRenderer.invoke(IPC.SESSIONS_WRITE, state),
   readQuickBar: () => ipcRenderer.invoke(IPC.QUICKBAR_READ),
   writeQuickBar: (state) => ipcRenderer.invoke(IPC.QUICKBAR_WRITE, state),
+  highlightRead: () => ipcRenderer.invoke(IPC.HIGHLIGHT_READ),
+  highlightOpen: () => {
+    if (typeof navigator !== 'undefined' && navigator.userActivation
+      && navigator.userActivation.isActive === false) {
+      return Promise.reject(new Error('Opening highlight rules requires a user gesture'));
+    }
+    return ipcRenderer.invoke(IPC.HIGHLIGHT_OPEN);
+  },
+  onHighlightChanged: (cb) => {
+    if (typeof cb !== 'function') throw new Error('callback required');
+    const fn = () => cb();
+    ipcRenderer.on(IPC.HIGHLIGHT_CHANGED, fn);
+    return () => ipcRenderer.removeListener(IPC.HIGHLIGHT_CHANGED, fn);
+  },
   saveOneKeys: (revision, store, edits) => ipcRenderer.invoke(IPC.ONEKEY_SAVE, revision, store, edits),
   revealOneKeyPassword: (revision, id) => navigator.userActivation.isActive
     ? ipcRenderer.invoke(IPC.ONEKEY_REVEAL, revision, id)

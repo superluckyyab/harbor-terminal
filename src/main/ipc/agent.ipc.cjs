@@ -15,10 +15,11 @@ const { readAgentPrefs, saveAgentPrefs } = require('../../core/agent/prefs.cjs')
 const { captureExecResult } = require('../../core/agent/result.cjs');
 const { runPowerShellResult } = require('../../core/agent/local-run.cjs');
 const { runSerialResult } = require('../../core/agent/serial-run.cjs');
+const { handleHighlightRequest } = require('../../core/agent/highlight-request.cjs');
 
 function registerAgentIpc({
   isOwnFrame, sessions, getMainWindow, getScreenLock, sftpTransfers, entryTextWrite,
-  getQuickBarStore, getAgentPrefsFile,
+  getQuickBarStore, getHighlightStore, getAgentPrefsFile,
 }) {
   const getWin = getMainWindow;
 
@@ -34,6 +35,8 @@ function registerAgentIpc({
 let _agentCtl = null;
 let quickBarAccessLoaded = false;
 let quickBarAccessEnabled = false;
+let highlightAccessLoaded = false;
+let highlightAccessEnabled = true;
 let localCliAutoEnable = true;
 let quickBarRequestModel = null;
 const quickBarRequests = new Map();
@@ -52,6 +55,14 @@ function currentQuickBarAccess() {
     quickBarAccessLoaded = true;
   }
   return quickBarAccessEnabled;
+}
+
+function currentHighlightAccess() {
+  if (!highlightAccessLoaded) {
+    highlightAccessEnabled = readAgentPrefs(resolveAgentPrefsFile()).highlightAccess;
+    highlightAccessLoaded = true;
+  }
+  return highlightAccessEnabled;
 }
 
 function quickBarRequestIsLive(ctx, event = null) {
@@ -116,6 +127,28 @@ async function dispatchQuickBarRequest(req, ticket) {
   });
 }
 
+function highlightRequestIsLive(req, ticket) {
+  if (!currentHighlightAccess() || !agentBridge || agentBridgeTicket !== ticket
+      || !getWin() || getWin().isDestroyed()
+      || (getScreenLock() && getScreenLock().state().locked)) return false;
+  const status = agentCtl().inspect(req.sessionId);
+  return status.ok && status.connection === 'connected';
+}
+
+async function dispatchHighlightRequest(req, ticket) {
+  if (!highlightRequestIsLive(req, ticket)) {
+    return { ok: false, error: currentHighlightAccess()
+      ? 'session needs connected takeover for Highlight rules access'
+      : 'Highlight rule access is disabled' };
+  }
+  const store = getHighlightStore();
+  try {
+    return await handleHighlightRequest(store, req, () => highlightRequestIsLive(req, ticket));
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error).slice(0, 160) };
+  }
+}
+
 function agentCtl() {
   if (!_agentCtl) {
     const ownedWcId = () => (getWin() && !getWin().isDestroyed() ? getWin().webContents.id : null);
@@ -157,6 +190,8 @@ function agentCtl() {
       },
       quickBarAccess: () => currentQuickBarAccess() && agentBridge !== null,
       quickBarRequest: (req) => dispatchQuickBarRequest(req, agentBridgeTicket),
+      highlightAccess: () => currentHighlightAccess() && agentBridge !== null,
+      highlightRequest: (req) => dispatchHighlightRequest(req, agentBridgeTicket),
       onResult: agentNotifyResult,
       writeLine: (entry, text, sessionId) => {
         const ok = entryTextWrite(entry, text);
@@ -264,6 +299,7 @@ function agentSnapshot() {
     connectionFile: agentBridge ? agentBridge.connectionFile : null,
     error: agentBridgeError,
     quickBarAccess: currentQuickBarAccess(),
+    highlightAccess: currentHighlightAccess(),
     sessions: agentCtl().list(),
     proposals: agentCtl().pendingList(),
   };
@@ -388,6 +424,23 @@ ipcMain.handle(IPC.AGENT_QUICKBAR_ACCESS, (event, enabled) => {
   }
   agentNotifyChanged();
   return { ok: true, enabled: quickBarAccessEnabled };
+});
+
+ipcMain.handle(IPC.AGENT_HIGHLIGHT_ACCESS, (event, enabled) => {
+  if (!isOwnFrame(event)) throw new Error('Rejected sender');
+  if (typeof enabled !== 'boolean') return { ok: false, error: 'bad request' };
+  if (!getWin().isFocused() && !event.sender.isFocused()) {
+    return { ok: false, error: 'window not focused' };
+  }
+  try {
+    const saved = saveAgentPrefs(resolveAgentPrefsFile(), { highlightAccess: enabled });
+    highlightAccessEnabled = saved.highlightAccess;
+    highlightAccessLoaded = true;
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err).slice(0, 160) };
+  }
+  agentNotifyChanged();
+  return { ok: true, enabled: highlightAccessEnabled };
 });
 
 ipcMain.handle(IPC.AGENT_QUICKBAR_WRITE, async (event, requestId, state) => {
