@@ -307,6 +307,118 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     `!document.querySelector('.search-chip') && !document.querySelector('.search-hits')`));
   await trustedClick('#search-close');
 
+  // Real xterm output: uncolored status and log levels highlight, SGR-colored
+  // text does not, and the View toggle removes and restores decorations.
+  const highlightPaneId = await evaluate(
+    `document.querySelector('#terminal-area .pane.active').dataset.sessionId`);
+  const highlightPane = `(() => [...document.querySelectorAll('#terminal-area .pane')]
+    .find(p => p.dataset.sessionId === ${JSON.stringify(highlightPaneId)}))()`;
+  await evaluate(`(() => {
+    const goto = [...document.querySelectorAll('.menu-label')].find(button => button.textContent === 'Goto');
+    goto.click();
+    [...goto.parentElement.querySelectorAll('.menu-drop button')]
+      .find(button => button.textContent === 'Scroll to Bottom').click();
+  })()`);
+  const highlightCommand = process.platform === 'win32'
+    ? `Write-Output ('status=' + '404'); Write-Output ([char]27 + '[32m' + 'ER' + 'ROR' + [char]27 + '[0m'); Write-Output ('ER' + 'ROR')`
+    : `printf '%s\\n' 'status=404'; printf '\\033[32m%s%s\\033[0m\\n' 'ER' 'ROR'; printf '%s%s\\n' 'ER' 'ROR'`;
+  const highlightWrite = await evaluate(
+    `window.harbor.write(${JSON.stringify(highlightPaneId)}, ${JSON.stringify(`${highlightCommand}\r`)})`);
+  try {
+    await waitFor('real log highlight output', () => evaluate(`(() => {
+      const pane = ${highlightPane};
+      const rows = [...pane.querySelectorAll('.xterm-rows > div')];
+      return ['status=404', 'ERROR'].every(text => rows.some(row => row.textContent.trim() === text));
+    })()`));
+  } catch (err) {
+    const diagnostic = await evaluate(`JSON.stringify({
+      sessionId: ${JSON.stringify(highlightPaneId)},
+      write: ${JSON.stringify(highlightWrite)},
+      active: document.querySelector('#terminal-area .pane.active')?.dataset.sessionId || null,
+      panes: [...document.querySelectorAll('#terminal-area .pane')].map(p => ({
+        id: p.dataset.sessionId || null,
+        rows: [...p.querySelectorAll('.xterm-rows > div')].slice(-8).map(r => r.textContent),
+      })),
+    })`).catch(() => null);
+    if (diagnostic) err.message = `${err.message}; log-highlight diagnostic ${diagnostic}`;
+    throw err;
+  }
+  const highlightRows = await evaluate(`(() => {
+    const pane = ${highlightPane};
+    const rows = [...pane.querySelectorAll('.xterm-rows > div')];
+    const matching = (text) => rows.filter(row => row.textContent.trim() === text);
+    const decorations = (row) => [...pane.querySelectorAll('.xterm-decoration')]
+      .filter(decoration => decoration.style.pointerEvents === 'auto'
+        && decoration.style.backgroundColor
+        && Math.abs(decoration.getBoundingClientRect().top - row.getBoundingClientRect().top) < 2);
+    const statusRow = matching('status=404')[0];
+    const errors = matching('ERROR');
+    const statusDecoration = decorations(statusRow)[0];
+    return {
+      status: decorations(statusRow).length,
+      colored: errors.length === 2 ? decorations(errors[0]).length : -1,
+      plain: errors.length === 2 ? decorations(errors[1]).length : -1,
+      hover: statusDecoration ? (() => {
+        const r = statusDecoration.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })() : null,
+    };
+  })()`);
+  assert.equal(highlightRows.status, 1, 'plain status=404 output is decorated');
+  assert.equal(highlightRows.colored, 0, 'SGR-colored ERROR output is not decorated');
+  assert.equal(highlightRows.plain, 1, 'plain ERROR output is decorated');
+  assert.ok(highlightRows.hover, 'status decoration has a hover target');
+  await cdp('Input.dispatchMouseEvent', {
+    type: 'mouseMoved', x: highlightRows.hover.x, y: highlightRows.hover.y, button: 'none', buttons: 0,
+  });
+  await waitFor('HTTP status tooltip after hover delay', () => evaluate(
+    `(() => { const tip = document.querySelector('.terminal-highlight-tooltip'); return tip && !tip.hidden; })()`));
+  const tooltipText = await evaluate(`document.querySelector('.terminal-highlight-tooltip').textContent`);
+  assert.match(tooltipText, /HTTP 状态码/);
+  assert.match(tooltipText, /404/);
+  assert.match(tooltipText, /未找到/);
+  await capture('terminal-log-highlight-tooltip');
+  const highlightAway = await evaluate('({ x: innerWidth - 5, y: innerHeight - 5 })');
+  await cdp('Input.dispatchMouseEvent', {
+    type: 'mouseMoved', x: highlightAway.x, y: highlightAway.y, button: 'none', buttons: 0,
+  });
+  await waitFor('highlight tooltip hides when pointer leaves', () => evaluate(
+    `(() => { const tip = document.querySelector('.terminal-highlight-tooltip'); return !tip || tip.hidden; })()`));
+  const toggleLogHighlighting = () => evaluate(`(() => {
+    const view = [...document.querySelectorAll('.menu-label')].find(button => button.textContent === 'View');
+    view.click();
+    const toggle = [...view.parentElement.querySelectorAll('.menu-drop button')]
+      .find(button => button.textContent.includes('Log Highlighting'));
+    if (!toggle) return false;
+    toggle.click();
+    return true;
+  })()`);
+  assert.equal(await toggleLogHighlighting(), true, 'View menu has Log Highlighting');
+  await waitFor('log highlight decorations removed', () => evaluate(`(() => {
+    const pane = ${highlightPane};
+    return ![...pane.querySelectorAll('.xterm-decoration')]
+      .some(decoration => decoration.style.pointerEvents === 'auto' && decoration.style.backgroundColor);
+  })()`));
+  const rawErrorColors = await evaluate(`(() => {
+    const pane = ${highlightPane};
+    const rows = [...pane.querySelectorAll('.xterm-rows > div')]
+      .filter(row => row.textContent.trim() === 'ERROR');
+    return rows.map(row => getComputedStyle(row.querySelector('span') || row).color);
+  })()`);
+  assert.equal(rawErrorColors.length, 2);
+  assert.notEqual(rawErrorColors[0], rawErrorColors[1], 'the first ERROR row is SGR colored');
+  assert.equal(await toggleLogHighlighting(), true, 'View menu restores Log Highlighting');
+  await waitFor('log highlight decorations restored', () => evaluate(`(() => {
+    const pane = ${highlightPane};
+    const rows = [...pane.querySelectorAll('.xterm-rows > div')];
+    const status = rows.find(row => row.textContent.trim() === 'status=404');
+    const plainError = rows.filter(row => row.textContent.trim() === 'ERROR')[1];
+    const hasDecoration = row => [...pane.querySelectorAll('.xterm-decoration')].some(decoration =>
+      decoration.style.pointerEvents === 'auto' && decoration.style.backgroundColor
+        && Math.abs(decoration.getBoundingClientRect().top - row.getBoundingClientRect().top) < 2);
+    return status && plainError && hasDecoration(status) && hasDecoration(plainError);
+  })()`));
+
   // ---- terminal right-click properties menu ----
   await trustedRightClick('#terminal-area .pane.active');
   await waitFor('terminal context menu', () => evaluate(`Boolean(document.querySelector('.popup-menu'))`));

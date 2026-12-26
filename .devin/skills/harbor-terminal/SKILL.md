@@ -6,6 +6,7 @@ description: Find open Harbor Terminal sessions, inspect user-authorized SSH, Po
 # Harbor Terminal
 
 Use this skill for routine, authorized work on a terminal the user opened in Harbor. **Local CLI** in Harbor's **Agent** panel must be on; it is on by default when Harbor opens. Run the companion `harbor-agent.cjs` using Node.js on the same machine, OS, and user account as Harbor. It is next to this `SKILL.md` in the downloaded folder. Use the skill's resource base to resolve its absolute path.
+MCP clients can launch the same standalone script with the `mcp` subcommand; see the repository's Connect over MCP guide.
 
 ## Discover and select a terminal
 

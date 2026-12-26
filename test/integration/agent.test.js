@@ -10,7 +10,7 @@ const fsp = require('node:fs/promises');
 const net = require('node:net');
 const path = require('node:path');
 const os = require('node:os');
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
 const { createAgentControl, validCommand } = require('../../src/core/agent/control.cjs');
 const { startAgentBridge } = require('../../src/core/agent/bridge.cjs');
@@ -32,6 +32,61 @@ const execFileStdin = (args, input) => new Promise((resolve, reject) => {
 });
 const CLI = path.join(__dirname, '..', '..', 'src', 'core', 'agent', 'index.cjs');
 const mkTmp = () => fsp.mkdtemp(path.join(os.tmpdir(), 'harbor-agent-test-'));
+
+function startMcpClient(connectionFile) {
+  const child = spawn(process.execPath, [CLI, '--connection', connectionFile, 'mcp'], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const messages = [];
+  const pending = new Map();
+  let buffer = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8').on('data', (text) => {
+    buffer += text;
+    while (true) {
+      const end = buffer.indexOf('\n');
+      if (end < 0) break;
+      const line = buffer.slice(0, end);
+      buffer = buffer.slice(end + 1);
+      const message = JSON.parse(line);
+      messages.push(message);
+      const receive = pending.get(message.id);
+      if (receive) {
+        pending.delete(message.id);
+        receive(message);
+      }
+    }
+  });
+  child.stderr.setEncoding('utf8').on('data', (text) => { stderr += text; });
+  child.on('exit', () => {
+    for (const [id, receive] of pending) {
+      pending.delete(id);
+      receive(new Error(`MCP server exited: ${stderr}`));
+    }
+  });
+  const send = (message) => child.stdin.write(`${JSON.stringify(message)}\n`);
+  const request = (message, timeoutMs = 5000) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(message.id);
+      reject(new Error(`Timed out waiting for MCP response ${message.id}: ${stderr}`));
+    }, timeoutMs);
+    pending.set(message.id, (reply) => {
+      clearTimeout(timer);
+      if (reply instanceof Error) reject(reply);
+      else resolve(reply);
+    });
+    send(message);
+  });
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  return {
+    child, messages, send, request,
+    notify: (message) => send(message),
+    async close() {
+      if (child.exitCode === null) child.kill();
+      await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 1000))]);
+    },
+  };
+}
 
 const sid = (n) => `sess${n}aaaaaaaa`; // >=8 chars, id-legal
 const liveEntry = (over = {}) => ({
@@ -640,6 +695,128 @@ test('CLI: list/exec/propose/status/inspect JSON end-to-end with real bridge', a
   await assert.rejects(run('list', 'extra'));
   ctl.destroy();
   await bridge.stop();
+});
+
+test('MCP stdio: tool validation, result polling, and cancellation', async (t) => {
+  const sshGranted = sshEntry();
+  const sshDenied = sshEntry();
+  const granted = new Set([sshGranted]);
+  let runCount = 0;
+  let requestCount = 0;
+  let holdRun = false;
+  let releaseRun;
+  let heldRunSignal;
+  let markRunStarted;
+  const runStarted = new Promise((resolve) => { markRunStarted = resolve; });
+  const { ctl, map } = harness({
+    canInspect: (entry) => granted.has(entry),
+    runResult: (_entry, _command, signal) => {
+      runCount += 1;
+      if (holdRun) {
+        heldRunSignal = signal;
+        markRunStarted();
+        return new Promise((resolve) => { releaseRun = resolve; });
+      }
+      return { stdout: 'command output\n', stderr: '', exitCode: 0 };
+    },
+  });
+  map.set(sid(7), sshGranted);
+  map.set(sid(8), sshDenied);
+  ready(ctl, [sid(7), sid(8)]);
+  const bridge = await startAgentBridge({
+    onRequest: (req) => { requestCount += 1; return ctl.handle(req); },
+  });
+  const client = startMcpClient(bridge.connectionFile);
+  t.after(async () => {
+    ctl.destroy();
+    await bridge.stop();
+    await client.close();
+  });
+
+  const beforeInitialize = await client.request({
+    jsonrpc: '2.0', id: 'before-init', method: 'tools/call',
+    params: { name: 'list_sessions', arguments: {} },
+  });
+  assert.equal(beforeInitialize.error.code, -32002);
+  const initialized = await client.request({
+    jsonrpc: '2.0', id: 'initialize', method: 'initialize',
+    params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } },
+  });
+  assert.equal(initialized.result.protocolVersion, '2025-11-25');
+  client.notify({ jsonrpc: '2.0', method: 'notifications/initialized' });
+
+  const tools = await client.request({ jsonrpc: '2.0', id: 'tools', method: 'tools/list' });
+  assert.deepEqual(tools.result.tools.map((tool) => tool.name).sort(), [
+    'inspect_session', 'list_sessions', 'proposal_status', 'propose_command', 'run_command',
+  ]);
+  for (const tool of tools.result.tools) {
+    assert.equal(tool.inputSchema.additionalProperties, false);
+    for (const property of Object.values(tool.inputSchema.properties)) {
+      assert.equal(property.type, 'string');
+    }
+  }
+
+  const grantedReply = await client.request({
+    jsonrpc: '2.0', id: 'granted-run', method: 'tools/call',
+    params: { name: 'run_command', arguments: { sessionId: sid(7), command: 'printf safe' } },
+  });
+  const grantedResult = grantedReply.result;
+  assert.equal(grantedResult.isError, false);
+  assert.deepEqual(grantedResult.structuredContent, JSON.parse(grantedResult.content[0].text));
+  assert.equal(grantedResult.structuredContent.status, 'completed');
+  assert.equal(grantedResult.structuredContent.result.stdout, 'command output\n');
+  assert.doesNotMatch(JSON.stringify(grantedResult), /receipt/i);
+
+  const deniedReply = await client.request({
+    jsonrpc: '2.0', id: 'denied-run', method: 'tools/call',
+    params: { name: 'run_command', arguments: { sessionId: sid(8), command: 'printf denied' } },
+  });
+  assert.equal(deniedReply.result.isError, true);
+  assert.equal(deniedReply.result.structuredContent.ok, false);
+  assert.equal(Object.hasOwn(deniedReply.result.structuredContent, 'stdout'), false);
+
+  const countBeforeInvalid = requestCount;
+  const extraArgument = await client.request({
+    jsonrpc: '2.0', id: 'extra-argument', method: 'tools/call',
+    params: { name: 'list_sessions', arguments: { unexpected: 'no' } },
+  });
+  assert.equal(extraArgument.error.code, -32602);
+  const invalidCommand = await client.request({
+    jsonrpc: '2.0', id: 'multiline', method: 'tools/call',
+    params: { name: 'run_command', arguments: { sessionId: sid(7), command: 'first\nsecond' } },
+  });
+  assert.equal(invalidCommand.result.isError, true);
+  assert.equal(invalidCommand.result.structuredContent.ok, false);
+  assert.equal(runCount, 1);
+  assert.equal(requestCount, countBeforeInvalid, 'invalid command is rejected before connecting');
+
+  holdRun = true;
+  client.send({
+    jsonrpc: '2.0', id: 'cancelled-run', method: 'tools/call',
+    params: { name: 'run_command', arguments: { sessionId: sid(7), command: 'printf still-running' } },
+  });
+  await Promise.race([
+    runStarted,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('run did not start')), 2000)),
+  ]);
+  client.notify({
+    jsonrpc: '2.0', method: 'notifications/cancelled',
+    params: { requestId: 'cancelled-run', reason: 'test cancellation' },
+  });
+  const ping = await client.request({ jsonrpc: '2.0', id: 'ping-after-cancel', method: 'ping' });
+  assert.deepEqual(ping.result, {});
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(client.messages.some((message) => message.id === 'cancelled-run'), false);
+  assert.equal(heldRunSignal.aborted, false, 'cancelling MCP only stops waiting for the remote command');
+  holdRun = false;
+  releaseRun({ stdout: 'finished after cancellation', stderr: '', exitCode: 0 });
+
+  assert.deepEqual(parseArgs(['--connection', '/tmp/bridge.json', 'mcp']), {
+    connectionFile: '/tmp/bridge.json', mcp: true,
+  });
+  assert.deepEqual(parseArgs(['mcp']), { connectionFile: null, mcp: true });
+  assert.throws(() => parseArgs(['mcp', 'extra']));
+  assert.throws(() => parseArgs(['--connection', '/tmp/bridge.json', 'mcp', 'extra']));
 });
 
 test('CLI: stale/invalid descriptor never reaches a bridge', { skip: process.platform === 'win32' }, async () => {

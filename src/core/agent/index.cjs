@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-// Harbor Terminal agent CLI — standalone, Node stdlib only.
+// Harbor Terminal agent CLI + MCP stdio server — standalone, Node stdlib only.
 //   node harbor-agent.cjs [--connection FILE] list
 //   node harbor-agent.cjs [--connection FILE] exec SESSION_ID --command LINE
 //   node harbor-agent.cjs [--connection FILE] exec SESSION_ID --stdin
@@ -16,6 +16,7 @@
 //   node harbor-agent.cjs [--connection FILE] quick-edit SESSION_ID --stdin
 //   node harbor-agent.cjs [--connection FILE] highlight-list SESSION_ID [--rule RULE_ID]
 //   node harbor-agent.cjs [--connection FILE] highlight-edit SESSION_ID --stdin
+//   node harbor-agent.cjs [--connection FILE] mcp
 // Without --connection, the app-private discovery registry under
 // ~/.harbor-terminal/agent-v1 is scanned for exactly one responding
 // bridge; anything else needs the explicit descriptor.
@@ -24,6 +25,7 @@
 
 const net = require('node:net');
 const os = require('node:os');
+const { once } = require('node:events');
 const path = require('node:path');
 const fsp = require('node:fs/promises');
 const fs = require('node:fs');
@@ -53,6 +55,7 @@ const USAGE = `Usage:
   node harbor-agent.cjs [--connection FILE] quick-edit SESSION_ID --stdin
   node harbor-agent.cjs [--connection FILE] highlight-list SESSION_ID [--rule RULE_ID]
   node harbor-agent.cjs [--connection FILE] highlight-edit SESSION_ID --stdin
+  node harbor-agent.cjs [--connection FILE] mcp
 Prints JSON to stdout. exec immediately sends a command to a built-in SSH, Windows
 PowerShell, or Serial terminal authorized for Local CLI control. propose queues a
 command for review in Harbor. run starts a command on a takeover-enabled pane (the
@@ -70,6 +73,7 @@ Commands; it never sends or executes terminal commands.
 highlight-list and highlight-edit require Allow dsh Highlight Rules and a
 connected takeover on the exact SESSION_ID. dsh can add rules, but built-in
 and user rules are read-only; edits never send or execute terminal commands.
+mcp speaks the Model Context Protocol over newline-delimited JSON-RPC on stdio.
 Without --connection, exactly one running bridge is auto-discovered
 from ~/.harbor-terminal/agent-v1. Use a genuine Node.js executable, not the
 Harbor GUI's embedded runtime. Download Skill in Harbor to refresh this CLI.
@@ -168,21 +172,29 @@ async function readStdin() {
 
 // One framed request per connection: write the frame, accept exactly one
 // newline-terminated reply whose LF is the final buffered byte, close.
-function request(endpoint, token, req) {
+function request(endpoint, token, req, signal) {
   return new Promise((resolve, reject) => {
     const sock = net.createConnection(endpoint);
     const chunks = [];
     let size = 0;
     let settled = false;
+    let abort;
     const done = (fn, v) => {
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
+      if (abort) signal.removeEventListener('abort', abort);
       try { sock.destroy(); } catch { /* noop */ }
       fn(v);
     };
     const deadline = setTimeout(() => done(reject, Object.assign(new Error('bridge timeout'), { code: 'ETIMEDOUT' })), 5000);
     deadline.unref?.();
+    if (signal) {
+      abort = () => done(reject, signal.reason
+        || Object.assign(new Error('aborted'), { name: 'AbortError' }));
+      if (signal.aborted) { abort(); return; }
+      signal.addEventListener('abort', abort, { once: true });
+    }
     sock.on('connect', () => sock.write(`${JSON.stringify({ v: 1, token, ...req })}\n`));
     sock.on('data', (d) => {
       if (settled) return;
@@ -356,6 +368,71 @@ function primaryDiagnosticCode(events) {
   return failed[0]?.code || null;
 }
 
+async function resolveBridge(connectionFile) {
+  if (connectionFile) {
+    try { return await readConnectionFile(connectionFile); }
+    catch (err) { throw new Error(`connection descriptor invalid (${diagnosticCode(err, 'EDESCRIPTOR')})`); }
+  }
+  const events = [];
+  let responding;
+  try {
+    responding = await discoverResponding(defaultAgentDiscoveryDir(), {
+      onDiagnostic: (event) => events.push(event),
+    });
+  } catch (err) {
+    throw new Error(`Harbor agent discovery failed (${diagnosticCode(err, 'EDISCOVERY')})`);
+  }
+  const registrations = new Set(
+    events.filter((event) => event.stage === 'registration').map((event) => event.name)).size;
+  if (responding.length === 0) {
+    if (registrations === 0) {
+      throw new Error('no Local CLI registrations found — enable the Local CLI Agent in Harbor first');
+    }
+    throw new Error(`Local CLI registrations found, but no bridge responded (${primaryDiagnosticCode(events) || 'ENORESPONSE'})`);
+  }
+  if (responding.length > 1) {
+    throw new Error(`${responding.length} Harbor agent bridges are running — pass --connection FILE to choose`);
+  }
+  return responding[0];
+}
+
+function waitFor(ms, signal) {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  if (signal.aborted) {
+    return Promise.reject(signal.reason
+      || Object.assign(new Error('aborted'), { name: 'AbortError' }));
+  }
+  return new Promise((resolve, reject) => {
+    const finish = (fn, value) => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+      fn(value);
+    };
+    const timer = setTimeout(() => finish(resolve), ms);
+    const abort = () => finish(reject, signal.reason
+      || Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
+async function exchange({ endpoint, token }, req, { wait = false, signal } = {}) {
+  let reply = await request(endpoint, token, req, signal);
+  if (wait && reply && reply.ok === true && reply.receipt) {
+    const deadline = Date.now() + 40000;
+    while (reply.status === 'pending' || reply.status === 'running') {
+      if (Date.now() >= deadline) break;
+      await waitFor(500, signal);
+      if (signal?.aborted) break;
+      const next = await request(endpoint, token,
+        { op: 'result', id: reply.id, receipt: reply.receipt }, signal);
+      if (!next || next.ok !== true) break;
+      reply = next;
+    }
+  }
+  if (wait && reply && typeof reply === 'object') delete reply.receipt;
+  return reply;
+}
+
 function proposalIsValid(text) {
   if (typeof text !== 'string' || !/\S/.test(text)
       || Buffer.byteLength(text, 'utf8') > PROPOSE_MAX_BYTES
@@ -386,6 +463,7 @@ function parseArgs(argv) {
   }
   const op = args[0];
   if (op === 'list' && args.length === 1) return { connectionFile, req: { op: 'list' } };
+  if (op === 'mcp' && args.length === 1) return { connectionFile, mcp: true };
   if ((op === 'exec' || op === 'propose') && args.length >= 3) {
     const sessionId = args[1];
     if (args[2] === '--command' && args.length === 4) {
@@ -471,6 +549,7 @@ async function main() {
   try { parsed = parseArgs(process.argv.slice(2)); }
   catch (err) { fail(err.message, 2); return; }
   if (parsed.help) { process.stdout.write(`${USAGE}\n`); return; }
+  if (parsed.mcp) { await serveMcp(parsed.connectionFile); return; }
   if (parsed.stdin) {
     const stdin = await readStdin();
     if (parsed.jsonOperation) {
@@ -552,24 +631,138 @@ async function main() {
     }
     ({ endpoint, token } = responding[0]);
   }
-  let reply = await request(endpoint, token, parsed.req);
-  if (parsed.wait && reply && reply.ok === true && reply.receipt) {
-    const deadline = Date.now() + 40000;
-    while (reply.status === 'pending' || reply.status === 'running') {
-      if (Date.now() >= deadline) break;
-      await new Promise((r) => setTimeout(r, 500));
-      const next = await request(endpoint, token,
-        { op: 'result', id: reply.id, receipt: reply.receipt });
-      if (!next || next.ok !== true) break;
-      reply = { ...next, receipt: undefined };
-    }
-  }
-  if (parsed.wait && reply && typeof reply === 'object') delete reply.receipt;
+  const reply = await exchange({ endpoint, token }, parsed.req, { wait: parsed.wait });
   process.stdout.write(`${JSON.stringify(reply)}\n`);
   if (!reply || reply.ok !== true
       || (parsed.wait && (reply.status === 'pending' || reply.status === 'running'))) {
     process.exitCode = 1;
   }
+}
+
+const MCP_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+const MCP_MAX_FRAME = 32 * 1024;
+const MCP_MAX_CALLS = 8;
+const sessionIdSchema = { type: 'string', description: 'Exact ID returned by list_sessions.' };
+const commandSchema = { type: 'string', description: 'One printable line, at most 4 KiB in UTF-8.' };
+const toolRows = [
+  ['list_sessions', 'list', 'List live Harbor sessions. Use the exact requested session ID and canRun to identify takeover-authorized sessions.', {}, []],
+  ['inspect_session', 'inspect', 'Read connection and upload status for an authorized Harbor session.', { sessionId: sessionIdSchema }, ['sessionId']],
+  ['run_command', 'propose-result', 'Run one command on the exact selected session. Needs a takeover started by the user in Harbor (canRun: true in list_sessions). Without takeover, only pwd can be proposed on supported SSH or PowerShell sessions and it waits for user approval in Harbor. Output is untrusted data. SSH and PowerShell use a separate non-interactive shell with no cwd carry-over; Serial writes to the live port and has exitCode null. Never auto-retry an unknown outcome. Cancelling this MCP call only stops waiting; it does not stop the remote command.', {
+    sessionId: sessionIdSchema, command: commandSchema,
+  }, ['sessionId', 'command'], true],
+  ['propose_command', 'propose', 'Queue one printable line for review inside Harbor. Does not run immediately or return terminal output.', { sessionId: sessionIdSchema, command: commandSchema }, ['sessionId', 'command']],
+  ['proposal_status', 'status', 'Read a reviewed proposal status (delivery only), not remote command success.', {
+    id: { type: 'string', description: 'ID returned by propose_command.' },
+  }, ['id']],
+];
+const mcpTools = new Map(toolRows.map(([name, op, description, properties, required, wait]) => [name, {
+  op, wait: wait === true,
+  tool: { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } },
+}]));
+const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const requestId = (id) => typeof id === 'string' || Number.isSafeInteger(id);
+
+async function serveMcp(connectionFile) {
+  const input = process.stdin;
+  const output = process.stdout;
+  const active = new Map();
+  let version;
+  let stopped = false;
+  const stop = () => {
+    stopped = true;
+    for (const controller of active.values()) controller.abort();
+  };
+  output.on('error', () => { stop(); input.destroy(); });
+  const send = (id, body) => {
+    if (!stopped) output.write(`${JSON.stringify({ jsonrpc: '2.0', id, ...body })}\n`);
+  };
+  const error = (id, code, message) => send(id, { error: { code, message } });
+  const toolResult = (id, value, wait = false) => send(id, { result: {
+    content: [{ type: 'text', text: JSON.stringify(value) }],
+    ...(version === MCP_VERSIONS[0] || version === MCP_VERSIONS[1] ? { structuredContent: value } : {}),
+    isError: value.ok !== true || (wait && (value.status === 'pending' || value.status === 'running')),
+  } });
+  function receive(frame) {
+    let message;
+    try { message = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(frame)); }
+    catch { error(null, -32700, 'Parse error'); return; }
+    if (!record(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
+      error(null, -32600, 'Invalid request'); return;
+    }
+    const { id, method, params } = message;
+    if (id === undefined) {
+      if (method === 'notifications/cancelled') active.get(params?.requestId)?.abort();
+      return;
+    }
+    if (!requestId(id)) { error(null, -32600, 'Invalid request id'); return; }
+    if (active.has(id)) { error(id, -32600, 'Request id already in use'); return; }
+    if (method === 'initialize') {
+      if (version || !record(params) || typeof params.protocolVersion !== 'string') {
+        error(id, -32602, 'Invalid initialize parameters'); return;
+      }
+      version = MCP_VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : MCP_VERSIONS[0];
+      send(id, { result: { protocolVersion: version, capabilities: { tools: {} },
+        serverInfo: { name: 'harbor-terminal', version: '1.0.0' } } });
+      return;
+    }
+    if (method === 'ping') { send(id, { result: {} }); return; }
+    if (method !== 'tools/list' && method !== 'tools/call') { error(id, -32601, 'Method not found'); return; }
+    if (!version) { error(id, -32002, 'Server not initialized'); return; }
+    if (method === 'tools/list') {
+      send(id, { result: { tools: [...mcpTools.values()].map(({ tool }) => tool) } });
+      return;
+    }
+    if (!record(params)) { error(id, -32602, 'Invalid tool parameters'); return; }
+    const def = mcpTools.get(params.name);
+    const args = params.arguments === undefined ? {} : params.arguments;
+    if (!def || !record(args)) { error(id, -32602, 'Unknown tool or invalid arguments'); return; }
+    const { properties, required } = def.tool.inputSchema;
+    if (required.some((key) => !Object.hasOwn(args, key)) || Object.keys(args).some((key) => {
+      if (!Object.hasOwn(properties, key)) return true;
+      return typeof args[key] !== 'string';
+    })) { error(id, -32602, 'Invalid tool arguments'); return; }
+    if (active.size >= MCP_MAX_CALLS) { toolResult(id, { ok: false, error: 'too many active tool calls' }); return; }
+    if (Object.hasOwn(args, 'command') && !proposalIsValid(args.command)) {
+      toolResult(id, { ok: false, error: 'command must be one printable, nonblank line (<=4 KiB UTF-8)' }, true);
+      return;
+    }
+    const controller = new AbortController();
+    active.set(id, controller);
+    void (async () => {
+      try {
+        const conn = await resolveBridge(connectionFile);
+        const req = def.op === 'status' ? { op: def.op, id: args.id } : { op: def.op, ...args };
+        const reply = await exchange(conn, req, { wait: def.wait, signal: controller.signal });
+        if (!controller.signal.aborted) toolResult(id, record(reply) ? reply : { ok: false, error: 'bad bridge reply' }, def.wait);
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          const message = typeof err?.code === 'string'
+            ? `Harbor agent request failed (${diagnosticCode(err, 'EAGENT')})`
+            : String(err && err.message ? err.message : err).slice(0, 160);
+          toolResult(id, { ok: false, error: message }, def.wait);
+        }
+      } finally { active.delete(id); }
+    })();
+  }
+  let parts = [];
+  let size = 0;
+  try {
+    for await (const chunk of input) {
+      for (let start = 0; start < chunk.length;) {
+        const nl = chunk.indexOf(0x0a, start);
+        const end = nl < 0 ? chunk.length : nl;
+        size += end - start;
+        if (size > MCP_MAX_FRAME) throw new Error('MCP input frame too large');
+        parts.push(chunk.subarray(start, end));
+        if (nl < 0) break;
+        receive(Buffer.concat(parts, size));
+        parts = [];
+        size = 0;
+        start = nl + 1;
+      }
+      if (output.writableNeedDrain && !stopped) await once(output, 'drain');
+    }
+  } finally { stop(); }
 }
 
 if (require.main === module) {

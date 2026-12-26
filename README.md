@@ -56,7 +56,7 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   per-command proposals reviewed in Harbor. No separate Agent send history
   or audit file is written. Outline lists echoed terminal commands and
   independent dsh result runs when they start. Off by default, terminal screen contents are never shared with
-  the CLI; see [docs/agent-cli.md](docs/agent-cli.md)
+  the CLI; see [docs/agent-cli.md](docs/agent-cli.md) for CLI and stdio MCP use.
 - Focus Mode and per-dock View toggles
 - Built-in SSH automatically opens a fresh shell after unexpected network loss.
   The tab keeps its scrollback and dsh Start state. Pending commands are canceled.

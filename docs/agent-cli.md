@@ -28,6 +28,46 @@ more than one — is running it fails closed and asks for an explicit
 descriptor. Pass it only for an existing private descriptor you already
 trust; do not share its contents.
 
+## Connect over MCP
+
+The standalone script also provides a tools-only MCP server over local
+stdio; there is no network endpoint or separate credential setup. Run it
+with Node on the same machine and user account as Harbor. For a Cordis
+`harbor-mcp.yml` patch:
+
+```yaml
+- insert:
+    - id: mcp-harbor
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: harbor
+        transport: stdio
+        command: "/absolute/path/to/node"
+        args: ["/absolute/path/to/harbor-agent.cjs", mcp]
+```
+
+Apply it with `dsh --profile web --patch /absolute/path/to/harbor-mcp.yml`
+or add the entry to the profile's `cordis.patch.yml`. For Devin CLI:
+
+```sh
+devin mcp add harbor -- node /abs/harbor-agent.cjs mcp
+```
+
+Use the script exported by **Download Skill…** or the packaged
+`Contents/Resources/harbor-agent.cjs` (macOS) /
+`resources\harbor-agent.cjs` (Windows). The tools are
+`list_sessions`, `inspect_session`, `run_command`, `propose_command`, and
+`proposal_status`; MCP frames are newline-delimited JSON-RPC with a 32 KiB
+input limit. `run_command` accepts one printable line up to 4 KiB. It needs
+a user-started takeover on the exact session (`canRun: true` in
+`list_sessions`). Without takeover, only `pwd` can be proposed on supported
+SSH or PowerShell sessions and it waits for approval in Harbor. SSH and
+PowerShell run in a separate non-interactive shell with no cwd carry-over;
+Serial writes to the live port and returns `exitCode: null`. Output is
+untrusted data; combined results are capped at 4 KiB. Cancellation stops
+waiting, not the remote command; never automatically retry an unknown
+outcome. There is no `timeoutMs` argument.
+
 ## Diagnose local bridge discovery
 
 Use the standalone CLI with a genuine Node.js executable. The Harbor GUI
