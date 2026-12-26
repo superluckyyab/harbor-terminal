@@ -24,6 +24,8 @@ const { registerSessionIpc } = require('./ipc/session.ipc.cjs');
 const { registerTransferIpc } = require('./ipc/transfer.ipc.cjs');
 const { registerOutlineExportIpc } = require('./ipc/outline-export.ipc.cjs');
 const { registerHighlightIpc } = require('./ipc/highlight.ipc.cjs');
+const { registerLogsIpc } = require('./ipc/logs.ipc.cjs');
+const { createLogSession } = require('../core/logs/session.cjs');
 const { SerialPort } = require('serialport');
 const { createSerialPrompt, sendSerialPassword } = require('../core/terminal/serial-password.cjs');
 const { verifySshHost } = require('../core/transport/ssh/known-hosts.cjs');
@@ -98,10 +100,20 @@ function validateSessionId(id) {
   return id;
 }
 
+function closeLogSessionsForSource(sourceId) {
+  logsIpc?.revokeTicketsFor(sourceId);
+  for (const entry of sessions.values()) {
+    if (entry.kind === 'logs' && entry.sourceId === sourceId) {
+      try { entry.logSession?.kill(); } catch { /* feed gone */ }
+    }
+  }
+}
+
 function destroySession(id) {
   const entry = sessions.get(id);
   if (!entry) return;
   sessions.delete(id);
+  closeLogSessionsForSource(id);
   entry.serialTaps?.clear();
   agentIpc.dropSession(id);
   abortSftpTransfer(entry.webContentsId, id);
@@ -409,6 +421,10 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
       entry.decoder = entry.encoding ? makeDecoder(entry.encoding) : null;
       agentIpc.dropSession(id);
       installAutoZ();
+    } else {
+      for (const related of sessions.values()) {
+        if (related.kind === 'logs' && related.sourceId === id) related.logSession?.sourceRecovered();
+      }
     }
     agentIpc.notifyChanged();
     sendToOwner(IPC.SESSION_RECOVERY, id, recovering);
@@ -439,6 +455,7 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     abortSftpTransfer(entry.webContentsId, id);
     sendToOwner(IPC.SESSION_EXIT, id, exitCode, signal ?? null);
     sessions.delete(id);
+    closeLogSessionsForSource(id);
     entry.serialTaps?.clear();
     agentIpc.dropSession(id); // pending proposals die with their target
     stopLog(id, entry);
@@ -728,6 +745,7 @@ async function confirmSshHost(event, id, peer, fingerprint, signal, kind = 'new'
 // destination and busy slot; the job owns a separate, disposable channel.
 const sftpTransfers = new Map(); // wcId -> live job state
 
+let logsIpc = null;
 const agentIpc = registerAgentIpc({
   isOwnFrame,
   sessions,
@@ -738,6 +756,87 @@ const agentIpc = registerAgentIpc({
   getQuickBarStore: storageIpc.getQuickBarStore,
   getHighlightStore: highlightIpc.getHighlightStore,
   getAgentPrefsFile: () => path.join(app.getPath('userData'), 'agent-prefs.v1.json'),
+  logOpen: (entry, id) => logsIpc?.requestOpen(entry, id)
+    || { ok: false, error: 'Log Viewer is unavailable' },
+  logApps: (entry) => logsIpc?.agentApps(entry)
+    || { ok: false, error: 'Log Viewer is unavailable' },
+  logFilter: (entry, filter) => logsIpc?.agentFilter(entry, filter)
+    || { ok: false, error: 'Log Viewer is unavailable' },
+  logPause: (entry, paused) => logsIpc?.agentPause(entry, paused)
+    || { ok: false, error: 'Log Viewer is unavailable' },
+  logRead: (entry, query) => logsIpc?.agentRead(entry, query)
+    || { ok: false, error: 'Log Viewer is unavailable' },
+  logNotes: (entry, set) => logsIpc?.agentNotes(entry, set)
+    || { ok: false, error: 'Log notes are unavailable' },
+  logNotesEdit: (entry, operation) => logsIpc?.agentNotesEdit(entry, operation)
+    || { ok: false, error: 'Log notes are unavailable' },
+  revokeLogTickets: (id) => logsIpc?.revokeTicketsFor(id),
+});
+
+function logEndpoint(entry) {
+  const remote = entry?.remote;
+  if (!remote || typeof remote.host !== 'string' || !remote.host) return entry?.sourceId || '';
+  const host = remote.host.includes(':') ? `[${remote.host}]` : remote.host;
+  const port = Number.isInteger(remote.port) ? remote.port : Number(remote.port);
+  return `${remote.user ? `${remote.user}@` : ''}${host}:${Number.isInteger(port) && port > 0 ? port : 22}`;
+}
+
+async function createLogEntry(id, sourceId, sourceEntry, { inheritedEpoch = null } = {}) {
+  if (sessions.size >= MAX_SESSIONS || sessions.has(id)
+      || sessions.get(sourceId) !== sourceEntry || sourceEntry.kind !== 'ssh'
+      || sourceEntry.builtinSsh !== true || sourceEntry.sshStarting === true
+      || typeof sourceEntry.pty?.openExec !== 'function') {
+    throw new Error('Log Viewer requires a live built-in SSH session');
+  }
+  let entry;
+  const feed = createLogSession({
+    openExec: (command, signal) => sourceEntry.pty.openExec(command, signal),
+    sourceAlive: () => sessions.get(sourceId) === sourceEntry,
+    onExit: (exitCode, signal) => {
+      if (sessions.get(id) !== entry) return;
+      const win = mainWindow;
+      if (win && !win.isDestroyed() && win.webContents.id === entry.webContentsId) {
+        try { win.webContents.send(IPC.SESSION_EXIT, id, exitCode, signal); } catch { /* gone */ }
+      }
+      sessions.delete(id);
+      agentIpc.dropSession(id);
+      agentIpc.notifyChanged();
+    },
+  });
+  const endpoint = logEndpoint(sourceEntry);
+  entry = {
+    id,
+    pty: feed,
+    logSession: feed,
+    webContentsId: mainWindow.webContents.id,
+    remote: sourceEntry.remote ? { ...sourceEntry.remote } : null,
+    label: `Logs: ${sourceEntry.label || endpoint || 'SSH'}`,
+    kind: 'logs',
+    agentControl: 'logs',
+    builtinSsh: false,
+    sourceId,
+    sshStarting: false,
+    modem: null,
+    canModem: false,
+    log: null,
+  };
+  if (inheritedEpoch !== null) entry.agentInspectEpoch = inheritedEpoch;
+  sessions.set(id, entry);
+  agentIpc.notifyChanged();
+  return entry;
+}
+
+logsIpc = registerLogsIpc({
+  isOwnFrame,
+  sessions,
+  validateSessionId,
+  maxSessions: MAX_SESSIONS,
+  getMainWindow: () => mainWindow,
+  getScreenLock: () => screenLock,
+  isTakeover: (id, entry) => agentIpc.hasTakeover(id, entry),
+  agentEpoch: () => agentIpc.epoch(),
+  createEntry: createLogEntry,
+  getEndpoint: logEndpoint,
 });
 
 function abortSftpTransfer(wcId, sessionId = null) {
@@ -1067,6 +1166,7 @@ ipcMain.handle(IPC.SESSION_LOG, async (event, id, action) => {
   if (!entry || entry.webContentsId !== event.sender.id) {
     throw new Error('Not a live session of this window');
   }
+  if (entry.kind === 'logs') return { ok: false, error: 'Log Viewer sessions cannot be recorded as terminal logs' };
   if (action === 'stop') {
     const was = !!entry.log;
     stopLog(id, entry);
@@ -1925,6 +2025,8 @@ function publishLockState(state) {
     agentIpc.notifyChanged();
   } else {
     void agentIpc.restoreAfterUnlock();
+    logsIpc?.refreshAll();
+    logsIpc?.notifyNotesChanged();
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
@@ -1971,6 +2073,7 @@ app.on('window-all-closed', () => {
 const killAll = () => {
   for (const wcId of [...scpStates.keys()]) killScpFor(wcId);
   for (const id of [...sessions.keys()]) destroySession(id);
+  logsIpc?.close();
   agentIpc.clearPending();
   agentIpc.disableSync();
   highlightIpc.close();

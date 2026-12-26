@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
@@ -107,42 +107,46 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
   const upload = path.join(out, 'pane-upload.bin');
   const emptyUpload = path.join(out, 'pane-empty.txt');
   const cancelUpload = path.join(out, 'cancel-upload.bin');
-  const cancelPayload = Buffer.alloc(4 * 1024 * 1024);
-  for (let i = 0; i < cancelPayload.length; i += 1) cancelPayload[i] = (i * 13) & 0xff;
   const missingRzUpload = path.join(out, 'missing-rz.bin');
   const rzDrops = ['rz-upload.bin', 'rz-empty.txt'].map((name) => path.join(out, name));
   const treeFiles = {
     'root-note.txt': ascii,
     'sub/nested.bin': payload,
   };
-  await Promise.all([
-    writeFile(upload, payload),
-    writeFile(emptyUpload, Buffer.alloc(0)),
-    writeFile(cancelUpload, cancelPayload),
-    writeFile(missingRzUpload, ascii),
-    writeFile(rzDrops[0], payload),
-    writeFile(rzDrops[1], Buffer.alloc(0)),
-    ...downloadNames.map((name, i) => writeFile(path.join(serverDir, name), [payload, ascii][i])),
-    ...Object.entries(treeFiles).map(([rel, data]) => writeFile(path.join(dropTree, rel), data)),
-  ]);
-  // Large resume fixture: patterned head + ascii tail, exclusive create.
-  {
-    const fh = await open(path.join(serverDir, resumeName), 'wx', 0o600);
-    try {
-      await fh.truncate(0);
-      const chunk = Buffer.alloc(256 * 1024);
-      for (let i = 0; i < chunk.length; i += 1) chunk[i] = (i * 7) & 0xff;
-      let left = RESUME_SIZE;
-      while (left > ascii.length) {
-        const n = Math.min(chunk.length, left - ascii.length);
-        await fh.write(chunk.subarray(0, n));
-        left -= n;
-      }
-      await fh.write(ascii);
-    } finally { await fh.close(); }
+  let resumeDigest = null;
+  if (rz) {
+    const cancelPayload = Buffer.alloc(4 * 1024 * 1024);
+    for (let i = 0; i < cancelPayload.length; i += 1) cancelPayload[i] = (i * 13) & 0xff;
+    await Promise.all([
+      writeFile(upload, payload),
+      writeFile(emptyUpload, Buffer.alloc(0)),
+      writeFile(cancelUpload, cancelPayload),
+      writeFile(missingRzUpload, ascii),
+      writeFile(rzDrops[0], payload),
+      writeFile(rzDrops[1], Buffer.alloc(0)),
+      ...downloadNames.map((name, i) => writeFile(path.join(serverDir, name), [payload, ascii][i])),
+      ...Object.entries(treeFiles).map(([rel, data]) => writeFile(path.join(dropTree, rel), data)),
+    ]);
+    {
+      const fh = await open(path.join(serverDir, resumeName), 'wx', 0o600);
+      try {
+        await fh.truncate(0);
+        const chunk = Buffer.alloc(256 * 1024);
+        for (let i = 0; i < chunk.length; i += 1) chunk[i] = (i * 7) & 0xff;
+        let left = RESUME_SIZE;
+        while (left > ascii.length) {
+          const n = Math.min(chunk.length, left - ascii.length);
+          await fh.write(chunk.subarray(0, n));
+          left -= n;
+        }
+        await fh.write(ascii);
+      } finally { await fh.close(); }
+    }
+    resumeDigest = await sha256File(path.join(serverDir, resumeName));
   }
-  const resumeDigest = await sha256File(path.join(serverDir, resumeName));
-  const fixture = await startSshFixture({ rz, sz, serverDir, downloadNames, resumeName });
+  const fixture = await startSshFixture({
+    rz, sz, serverDir, ...(rz ? { downloadNames, resumeName } : {}),
+  });
   const byId = (id) => `document.getElementById(${JSON.stringify(id)})`;
   const text = (id) => evaluate(`${byId(id)}.textContent`);
   const hitPoint = (selector) => evaluate(`(() => {
@@ -164,6 +168,45 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     const at = await point(selector);
     await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', ...at, button: 'left', clickCount: 1 });
     await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', clickCount: 1 });
+  }
+  async function clickText(selector, wanted) {
+    const at = await evaluate(`(() => {
+      const el = [...document.querySelectorAll(${JSON.stringify(selector)})]
+        .find((item) => item.textContent.trim() === ${JSON.stringify(wanted)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      const x = Math.round(r.x + r.width / 2), y = Math.round(r.y + r.height / 2);
+      return el.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+    })()`);
+    assert.ok(at, `Visible ${wanted} control not found`);
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', ...at, button: 'left', clickCount: 1 });
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at, button: 'left', clickCount: 1 });
+  }
+  async function wheel(selector, deltaY) {
+    const at = await point(selector);
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', ...at, deltaX: 0, deltaY });
+  }
+  async function dragBy(selector, deltaX, deltaY = 0) {
+    const at = await point(selector);
+    await cdp('Input.dispatchMouseEvent', {
+      type: 'mousePressed', ...at, button: 'left', clickCount: 1,
+    });
+    await cdp('Input.dispatchMouseEvent', {
+      type: 'mouseMoved', x: at.x + deltaX, y: at.y + deltaY, button: 'left', buttons: 1,
+    });
+    await cdp('Input.dispatchMouseEvent', {
+      type: 'mouseReleased', x: at.x + deltaX, y: at.y + deltaY, button: 'left', clickCount: 1,
+    });
+  }
+  async function scrollTerminalToBottom() {
+    for (let index = 0; index < 40; index += 1) {
+      await wheel('#terminal-area .pane.active .xterm-screen', 240);
+    }
+  }
+  async function scrollTerminalToTop() {
+    for (let index = 0; index < 40; index += 1) {
+      await wheel('#terminal-area .pane.active .xterm-screen', -240);
+    }
   }
   async function drop(selector, files) {
     const at = await point(selector);
@@ -221,6 +264,24 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     console.log('Packaged Agent skill download: picker, exclusive folder export, standalone CLI passed.');
     const agentCli = (...args) => execFileP(process.execPath, [exportedCli, ...args], { env: agentEnv })
       .then(({ stdout }) => JSON.parse(stdout));
+    const agentCliStdin = (args, value) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [exportedCli, ...args], {
+        env: agentEnv, stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8').on('data', (text) => { stdout += text; });
+      child.stderr.setEncoding('utf8').on('data', (text) => { stderr += text; });
+      child.once('error', reject);
+      child.once('close', (code) => {
+        if (code !== 0) {
+          reject(Object.assign(new Error(`Agent CLI exited ${code}: ${stderr}`), { stdout, stderr, code }));
+          return;
+        }
+        try { resolve(JSON.parse(stdout)); } catch (error) { reject(error); }
+      });
+      child.stdin.end(JSON.stringify(value));
+    });
     const cliEnabled = (enabled) => () => evaluate(
       `${byId('agent-toggle')}.getAttribute('aria-checked') === ${JSON.stringify(String(enabled))}`);
     const strip = '#ctx-takeover';
@@ -310,6 +371,487 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await click(stripBtn);
     await waitFor('takeover back on after Start', async () =>
       (await sessionFromCli(id))?.takeover === true);
+
+    const openLogViewer = async () => {
+      await clickText('.menu-label', 'Tool');
+      await clickText('.menu-drop button', 'Open Log Viewer');
+      return waitFor('new Log Viewer tab', () => evaluate(`
+        document.querySelector('#terminal-area .pane.active .log-toolbar')
+          ? document.querySelector('#terminal-area .pane.active').dataset.sessionId
+          : null
+      `));
+    };
+    let logId = await openLogViewer();
+    assert.notEqual(logId, id);
+    const logSession = async () => (await agentCli('list')).sessions.find((s) => s.id === logId);
+    await waitFor('Log Viewer appears in Agent list', async () => (await logSession())?.kind === 'logs');
+    await click('#btn-takeover');
+    await waitFor('inherited Log Viewer takeover', async () => {
+      const row = await logSession();
+      return row?.kind === 'logs' && row.sourceId === id && row.takeover === true && row.canRun === false;
+    });
+    await waitFor('initial fake journal entries collected', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('5 /')
+        && document.querySelector('#terminal-area .pane.active .log-source-status')?.textContent === 'journal'
+    `));
+    await waitFor('initial fake journal batch rendered', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
+        .includes('fixture note already in scrollback')
+    `));
+    const initialLogs = await agentCliStdin(['log-read', logId, '--stdin'], { limit: 5 });
+    assert.ok(initialLogs.entries.some((entry) => entry.message.includes('Accepted publickey for fixture')),
+      'initial SSH journal entry is retained for reading');
+    assert.equal(await evaluate(
+      `document.querySelector('#terminal-area .pane.active .log-source-status')?.textContent`),
+    'journal', 'healthy journal status shows only the source');
+    assert.equal(await evaluate(`window.harbor.write(${JSON.stringify(logId)}, 'must-not-reach-the-SSH-shell')`),
+      false, 'Log Viewer transport rejects stdin');
+    assert.equal(fixture.journalExecs.length, 1, 'Log Viewer opens a dedicated SSH exec stream');
+    assert.equal(await evaluate(`[...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-note')]
+      .every((note) => ['', '●'].includes(note.textContent))`), true, 'narrow split keeps note markers only');
+    await capture('log-viewer-narrow-split');
+    await cdp('Emulation.setDeviceMetricsOverride', {
+      width: 2000, height: 1000, deviceScaleFactor: 1, mobile: false,
+    });
+    await waitFor('note text appears once the pane is wide', () => evaluate(`
+      [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-note')]
+        .some((note) => note.textContent.includes('SSH 登录成功'))
+    `));
+    const firstGutterRow = await evaluate(`(() => {
+      const row = [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-row')]
+        .find((item) => item.children[2]?.textContent.includes('网络接口已启用'));
+      return row ? [...row.children].map((cell) => cell.textContent) : null;
+    })()`);
+    assert.ok(firstGutterRow, 'log row has gutter cells');
+    assert.match(firstGutterRow[0], /^\[\d{2}:\d{2}:\d{2}\]$/);
+    assert.match(firstGutterRow[1], /^\d+$/);
+    assert.match(firstGutterRow[2], /网络接口已启用/);
+    assert.equal(await evaluate(`document.querySelector('#terminal-area .pane.active .terminal-gutter-row')
+      ?.children.length`), 3, 'Log Viewer gutter order is time, sequence, note');
+    assert.equal(await evaluate(`Boolean(document.querySelector('#terminal-area .pane.active .terminal-gutter-row.cursor'))`),
+      false, 'Log Viewer rows do not show the terminal cursor highlight');
+    await scrollTerminalToBottom();
+    for (let index = 0; index < 40; index += 1) {
+      fixture.emitLog({
+        app: 'scroll-fixture', message: `scroll history ${index}`, level: 6,
+        unit: 'scroll-fixture.service',
+      });
+    }
+    await waitFor('scroll fixture history', () => evaluate(`
+      Number(document.querySelector('#terminal-area .pane.active .log-count')?.textContent
+        .split('/')[1]?.replace(/\\D/g, '')) >= 45
+    `));
+    await waitFor('all scroll fixture lines displayed', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
+        .includes('scroll history 39')
+    `));
+    const viewportAtBottom = await evaluate(
+      `document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent`);
+    await wheel('#terminal-area .pane.active .xterm-screen', -120);
+    await waitFor('history viewport moved', () => evaluate(
+      `document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
+        !== ${JSON.stringify(viewportAtBottom)}`));
+    const viewportBeforeAppend = await evaluate(`(() => {
+      return { text: document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent };
+    })()`);
+    assert.notEqual(viewportBeforeAppend.text, viewportAtBottom, 'test scrolled into log history');
+    fixture.emitLog({
+      app: 'scroll-fixture', message: 'new line while reading history', level: 6,
+      unit: 'scroll-fixture.service',
+    });
+    await waitFor('new line collected while viewing history', () => evaluate(`
+      Number(document.querySelector('#terminal-area .pane.active .log-count')?.textContent
+        .split('/')[1]?.replace(/\\D/g, '')) >= 46
+    `));
+    const viewportAfterAppend = await evaluate(`(() => {
+      return { text: document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent };
+    })()`);
+    assert.equal(viewportAfterAppend.text, viewportBeforeAppend.text,
+      'new output does not pull the visible history away');
+    await scrollTerminalToBottom();
+    await click('#ctx-notes-toggle input');
+    await waitFor('Notes gutter column hidden', () => evaluate(`
+      [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-row')]
+        .filter((row) => row.children[1]?.textContent)
+        .every((row) => row.children[2]?.textContent === '')
+    `));
+    await click('#ctx-notes-toggle input');
+    await scrollTerminalToTop();
+    await waitFor('Notes gutter column restored', () => evaluate(`
+      [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-row')]
+        .some((row) => row.children[2]?.textContent.includes('SSH 登录成功'))
+    `));
+    await waitFor('note column widens with the pane', () => evaluate(`parseFloat(getComputedStyle(
+      document.querySelector('#terminal-area .pane.active .terminal-host'))
+      .getPropertyValue('--terminal-gutter-note-width')) > 180`));
+    await capture('log-viewer-notes');
+    await scrollTerminalToBottom();
+    const noteWidthBefore = await evaluate(`parseFloat(getComputedStyle(
+      document.querySelector('#terminal-area .pane.active .terminal-host'))
+      .getPropertyValue('--terminal-gutter-note-width'))`);
+    const minNoteWidth = 12 * 6.7;
+    assert.ok(noteWidthBefore > minNoteWidth + 5, 'default note gutter starts wider than its minimum');
+    await dragBy('#terminal-area .pane.active .terminal-gutter-resizer', -160);
+    await waitFor('resizable note gutter shrinks', () => evaluate(`parseFloat(getComputedStyle(
+      document.querySelector('#terminal-area .pane.active .terminal-host'))
+      .getPropertyValue('--terminal-gutter-note-width')) < ${noteWidthBefore - 5}`));
+    const narrowNoteWidth = await evaluate(`parseFloat(getComputedStyle(
+      document.querySelector('#terminal-area .pane.active .terminal-host'))
+      .getPropertyValue('--terminal-gutter-note-width'))`);
+    await dragBy('#terminal-area .pane.active .terminal-gutter-resizer', 80);
+    await waitFor('resizable note gutter expands', () => evaluate(`parseFloat(getComputedStyle(
+      document.querySelector('#terminal-area .pane.active .terminal-host'))
+      .getPropertyValue('--terminal-gutter-note-width')) > ${narrowNoteWidth + 5}`));
+    assert.ok(Number(await evaluate(`localStorage.getItem('harbor.logs.note-width.v1')`)) > 12,
+      'resized note width is persisted');
+
+    await click('#terminal-area .pane.active .log-toolbar > button:first-child');
+    await waitFor('grouped application popup', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .log-apps-popup .log-app-layer')?.textContent === 'Kernel'
+        && [...document.querySelectorAll('#terminal-area .pane.active .log-apps-popup .log-app-option')]
+          .some((row) => row.textContent.includes('nginx'))
+    `));
+    await capture('log-viewer-apps-popup');
+    await click('#terminal-area .pane.active .log-apps-popup .log-app-layer input');
+    await waitFor('layer heading toggles the Kernel layer', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('45 /')
+        && !document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent.includes('kernel')
+    `));
+    await click('#terminal-area .pane.active .log-apps-popup .log-app-layer input');
+    await waitFor('Kernel layer restored', () => evaluate(
+      `document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('46 /')`));
+    await clickText('#terminal-area .pane.active .log-apps-popup .log-popup-actions button', 'None');
+    await waitFor('empty application filter', () => evaluate(
+      `document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('0 /')`));
+    await evaluate(`(() => {
+      const row = [...document.querySelectorAll('#terminal-area .pane.active .log-app-option')]
+        .find((item) => item.querySelector('span')?.textContent === 'nginx');
+      row?.querySelector('input')?.click();
+    })()`);
+    await waitFor('one-app filter', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('1 /')
+        && document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent.includes('nginx')
+    `));
+    assert.equal(await evaluate(`document.querySelector('#terminal-area .pane.active .xterm-rows')
+      ?.textContent.includes('Accepted publickey for fixture')`), false,
+    'the filtered display contains only the selected application');
+    await click('#terminal-area .pane.active .log-toolbar > button:first-child');
+    await capture('log-viewer-one-app');
+    await click('#terminal-area .pane.active .log-toolbar > button:first-child');
+    await clickText('#terminal-area .pane.active .log-apps-popup .log-popup-actions button', 'All');
+    await waitFor('all-app filter restored', () => evaluate(
+      `document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('46 /')`));
+    await evaluate(`(() => {
+      const row = document.querySelector('#terminal-area .pane.active .log-app-option[data-app="nginx"]');
+      row?.querySelector('input')?.click();
+    })()`);
+    fixture.emitLog({
+      app: 'new-fixture-app', message: 'new app remains visible with an exclusion', level: 6,
+      unit: 'new-fixture-app.service',
+    });
+    await waitFor('new apps remain included when one app is excluded', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('46 /')
+        && document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
+          .includes('new app remains visible with an exclusion')
+        && !document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent.includes('nginx')
+    `));
+    await click('#terminal-area .pane.active .log-app-option[data-app="nginx"] .log-app-only');
+    await waitFor('per-app Only action', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('1 /')
+        && document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent.includes('nginx')
+    `));
+    await clickText('#terminal-area .pane.active .log-apps-popup .log-popup-actions button', 'All');
+    await waitFor('All restores newly discovered apps', () => evaluate(
+      `document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('47 /')`));
+    await evaluate(`(() => {
+      const search = document.querySelector('#terminal-area .pane.active .log-apps-popup input[type="search"]');
+      search.focus();
+      search.value = 'new';
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    fixture.emitLog({
+      app: 'new-popup-app', message: 'popup state update preserves focus', level: 6,
+      unit: 'new-popup-app.service',
+    });
+    await waitFor('Apps popup preserves its search while app state changes', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .log-apps-popup input[type="search"]')?.value === 'new'
+        && document.activeElement === document.querySelector('#terminal-area .pane.active .log-apps-popup input[type="search"]')
+        && [...document.querySelectorAll('#terminal-area .pane.active .log-app-option')]
+          .some((row) => row.dataset.app === 'new-popup-app')
+    `));
+    await click('#terminal-area .pane.active .log-toolbar > button:first-child');
+    await evaluate(`(() => {
+      const input = document.querySelector('#terminal-area .pane.active .log-text-filter');
+      input.focus();
+      input.value = 'new';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    fixture.emitLog({
+      app: 'filter-state-app', message: 'new text filter stays focused', level: 6,
+      unit: 'filter-state-app.service',
+    });
+    await waitFor('text filter keeps its pending edit during state pushes', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .log-text-filter')?.value === 'new'
+        && document.activeElement === document.querySelector('#terminal-area .pane.active .log-text-filter')
+        && document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('4 /')
+        && document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
+          .includes('new text filter stays focused')
+    `));
+    await agentCliStdin(['log-filter', logId, '--stdin'], { apps: ['filter-state-app'] });
+    await waitFor('dsh filter state does not replace focused text', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .log-text-filter')?.value === 'new'
+        && document.activeElement === document.querySelector('#terminal-area .pane.active .log-text-filter')
+        && document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('1 /')
+    `));
+    await evaluate(`document.querySelector('#terminal-area .pane.active .log-text-filter')?.blur()`);
+    await agentCliStdin(['log-filter', logId, '--stdin'], {});
+    await waitFor('text filter cleared after focus test', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('49 /')
+        && document.querySelector('#terminal-area .pane.active .log-text-filter')?.value === ''
+    `));
+    await agentCli('log-pause', logId, 'on');
+    fixture.emitLog({
+      app: 'pause-fixture', message: 'collected while display is paused', level: 6,
+      unit: 'pause-fixture.service',
+    });
+    await waitFor('paused collection continues without display output', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('50 /')
+        && !document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
+          .includes('collected while display is paused')
+    `));
+    await agentCli('log-pause', logId, 'off');
+    await waitFor('resume resets with entries collected during pause', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
+        .includes('collected while display is paused')
+    `));
+
+    const createSet = await agentCliStdin(['log-notes-edit', logId, '--stdin'],
+      { op: 'set-create', name: 'smoke-notes' });
+    assert.equal(createSet.ok, true);
+    assert.equal((await agentCliStdin(['log-notes-edit', logId, '--stdin'],
+      { op: 'set-use', name: 'smoke-notes' })).ok, true);
+    assert.equal((await agentCliStdin(['log-notes-edit', logId, '--stdin'], {
+      op: 'note-add',
+      rule: {
+        app: 'fixture-daemon', pattern: 'fixture note (.+)', flags: 'iu',
+        note: 'Fixture note: $1', color: '#50fa7b', priority: 80,
+      },
+    })).ok, true);
+    await scrollTerminalToTop();
+    await waitFor('note added to an already printed row', () => evaluate(`
+      [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-row')]
+        .some((row) => row.children[2]?.textContent === 'Fixture note: already in scrollback')
+    `));
+    await click('#terminal-area .pane.active .terminal-gutter-note.user-note');
+    assert.deepEqual(await evaluate(`(() => {
+      const dialog = document.querySelector('.log-dialog[open]');
+      const value = (name) => [...dialog.querySelectorAll('.log-field')]
+        .find((field) => field.querySelector('span')?.textContent === name)
+        ?.querySelector('input')?.value;
+      return {
+        title: dialog.querySelector('h3')?.textContent,
+        pattern: value('Pattern'),
+        app: value('Application'),
+        note: value('Note'),
+        canDelete: [...dialog.querySelectorAll('button')].some((button) => button.textContent === 'Delete'),
+      };
+    })()`), {
+      title: 'Edit log note',
+      pattern: 'fixture note (.+)',
+      app: 'fixture-daemon',
+      note: 'Fixture note: $1',
+      canDelete: true,
+    }, 'clicking a user-set note opens the editor for its rule');
+    await evaluate(`(() => {
+      const field = [...document.querySelectorAll('.log-dialog .log-field')]
+        .find((item) => item.querySelector('span')?.textContent === 'Note')
+        ?.querySelector('input');
+      field.value = 'Edited fixture: $1';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await clickText('.log-dialog button', 'Save note');
+    await waitFor('edited note updates existing rows', () => evaluate(`
+      [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-row')]
+        .some((row) => row.children[2]?.textContent === 'Edited fixture: already in scrollback')
+    `));
+    const builtInNoteColor = await evaluate(`(() => {
+      const note = [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-note')]
+        .find((cell) => cell.textContent.includes('SSH 登录成功'));
+      return note ? getComputedStyle(note).color : null;
+    })()`);
+    assert.ok(builtInNoteColor, 'built-in note cell has a theme-resolved color');
+    await clickText('.menu-label', 'View');
+    await clickText('.menu-drop button', 'Theme: Harbor Light');
+    await waitFor('built-in note color updates for Harbor Light', () => evaluate(`(() => {
+      const note = [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-note')]
+        .find((cell) => cell.textContent.includes('SSH 登录成功'));
+      return note && getComputedStyle(note).color !== ${JSON.stringify(builtInNoteColor)};
+    })()`));
+    await clickText('.menu-label', 'View');
+    await clickText('.menu-drop button', 'Theme: Workbench Dark');
+    await waitFor('built-in note color restores for Workbench Dark', () => evaluate(`(() => {
+      const note = [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-note')]
+        .find((cell) => cell.textContent.includes('SSH 登录成功'));
+      return note && getComputedStyle(note).color === ${JSON.stringify(builtInNoteColor)};
+    })()`));
+    await scrollTerminalToBottom();
+    const newCursor = fixture.emitLog({
+      app: 'fixture-daemon', message: 'fixture note live update', level: 6,
+      unit: 'fixture-daemon.service',
+    });
+    await waitFor('new journal line receives a note', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
+        .includes('fixture note live update')
+        && [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-row')]
+          .some((row) => row.children[2]?.textContent === 'Edited fixture: live update')
+    `));
+    await capture('log-viewer-notes-live');
+    fixture.disconnectJournal();
+    await waitFor('journal stream resumed from its last cursor', () =>
+      fixture.journalExecs.length >= 2, 10000);
+    assert.ok(fixture.journalExecs[1].includes(`--after-cursor=${newCursor}`));
+    assert.doesNotMatch(fixture.journalExecs[1], /"-n"/,
+      'resume does not apply a tail count that could skip journal entries');
+    fixture.emitLog({
+      app: 'fixture-daemon', message: 'fixture note after resume', level: 6,
+      unit: 'fixture-daemon.service',
+    });
+    await waitFor('post-resume fake journal line', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
+        .includes('fixture note after resume')
+    `));
+    for (let index = 0; index < 10000; index += 1) {
+      fixture.emitLog({
+        app: 'perf-fixture', message: `perf marker ${index}`, level: 6,
+        unit: 'perf-fixture.service',
+      });
+    }
+    await waitFor('10,000 performance entries collected', () => evaluate(`(() => {
+      const count = document.querySelector('#terminal-area .pane.active .log-count')?.textContent || '';
+      return Number(count.split('/')[1]?.replace(/\\D/g, '')) >= 10048
+        && document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
+          .includes('perf marker 9999');
+    })()`));
+    await evaluate(`(() => {
+      const rows = document.querySelector('#terminal-area .pane.active .xterm-rows');
+      const watch = { missing: false, done: false, startedAt: performance.now() };
+      const update = () => {
+        const present = rows.textContent.includes('perf marker 9999');
+        if (!present) watch.missing = true;
+        if (watch.missing && present) {
+          watch.done = true;
+          watch.observer.disconnect();
+        }
+      };
+      watch.observer = new MutationObserver(update);
+      watch.observer.observe(rows, { childList: true, characterData: true, subtree: true });
+      window.__logResetWatch = watch;
+      update();
+    })()`);
+    await agentCliStdin(['log-filter', logId, '--stdin'], { text: 'perf marker' });
+    await waitFor('10,000-entry reset finished in the renderer', () => evaluate(`(() => {
+      const watch = window.__logResetWatch;
+      const count = document.querySelector('#terminal-area .pane.active .log-count')?.textContent || '';
+      return watch?.done === true
+        && Number(count.split('/')[0]?.replace(/\\D/g, '')) === 10000
+        && document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
+          .includes('perf marker 9999');
+    })()`));
+    const resetMs = await evaluate('performance.now() - window.__logResetWatch.startedAt');
+    assert.ok(resetMs < 2000, `10,000-entry reset took ${Math.round(resetMs)} ms (limit 2000 ms)`);
+    console.log(`Packaged Log Viewer 10,000-entry reset: ${Math.round(resetMs)} ms.`);
+    await agentCliStdin(['log-filter', logId, '--stdin'], {});
+    await waitFor('all buffered entries restored after performance reset', () => evaluate(`(() => {
+      const count = document.querySelector('#terminal-area .pane.active .log-count')?.textContent || '';
+      return Number(count.split('/')[0]?.replace(/\\D/g, '')) >= 10048
+        && document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
+          .includes('perf marker 9999');
+    })()`));
+    await scrollTerminalToBottom();
+    let trimCursor = '';
+    for (let index = 0; index < 10000; index += 1) {
+      trimCursor = fixture.emitLog({
+        app: 'trim-fixture', message: `trim marker ${index}`, level: 6,
+        unit: 'trim-fixture.service',
+      });
+    }
+    await waitFor('scrollback trim flood completed', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
+        .includes('trim marker 9999')
+        && Number(document.querySelector('#terminal-area .pane.active .log-count')?.textContent
+          .split('/')[1]?.replace(/\\D/g, '')) === 20000
+    `));
+    const sequenceFromCursor = (cursor) => Number.parseInt(/;i=([0-9a-f]+);/i.exec(cursor)?.[1] || '0', 16);
+    const trimSeq = sequenceFromCursor(trimCursor);
+    const trimMapping = await evaluate(`(() => {
+      const lines = [...document.querySelectorAll('#terminal-area .pane.active .xterm-rows > div')];
+      const gutters = [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-row')];
+      const index = lines.findIndex((line) => line.textContent.includes('trim marker 9999'));
+      return { text: lines[index]?.textContent || '', seq: gutters[index]?.children[1]?.textContent || '' };
+    })()`);
+    assert.ok(trimMapping.text.includes('trim marker 9999'));
+    assert.equal(trimMapping.seq, String(trimSeq), 'gutter sequence remains aligned after scrollback trim');
+    const wrapCursor = fixture.emitLog({
+      app: 'wrap-fixture', message: `wrap marker ${'W'.repeat(240)}`, level: 6,
+      unit: 'wrap-fixture.service',
+    });
+    await waitFor('wrapped row reaches the terminal', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent.includes('wrap marker')
+    `));
+    const wrapSeq = sequenceFromCursor(wrapCursor);
+    const wrapMapping = await evaluate(`(() => {
+      const lines = [...document.querySelectorAll('#terminal-area .pane.active .xterm-rows > div')];
+      const gutters = [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-row')];
+      const index = lines.findIndex((line) => line.textContent.includes('wrap marker'));
+      return {
+        seq: gutters[index]?.children[1]?.textContent || '',
+        continuationText: lines[index + 1]?.textContent || '',
+        continuationSeq: gutters[index + 1]?.children[1]?.textContent || '',
+      };
+    })()`);
+    assert.equal(wrapMapping.seq, String(wrapSeq), 'wrapped log row maps to its own sequence');
+    assert.ok(wrapMapping.continuationText.length > 0, 'wrapped message has a continuation row');
+    assert.equal(wrapMapping.continuationSeq, '', 'wrapped continuation row has no repeated gutter entry');
+    await cdp('Emulation.clearDeviceMetricsOverride');
+    await waitFor('native smoke viewport restored', () => evaluate('innerWidth < 2000'));
+    await withSmokeViewport({ cdp, evaluate, waitFor }, { width: 1500, height: 1000 }, async () => {
+      await waitFor('gutter reflow retains the wrapped row mapping', () => evaluate(`(() => {
+        const lines = [...document.querySelectorAll('#terminal-area .pane.active .xterm-rows > div')];
+        const gutters = [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-row')];
+        const index = lines.findIndex((line) => line.textContent.includes('wrap marker'));
+        return index >= 0 && gutters[index]?.children[1]?.textContent === ${JSON.stringify(String(wrapSeq))};
+      })()`));
+    });
+    await withSmokeViewport({ cdp, evaluate, waitFor }, { width: 480, height: 360 }, async () => {
+      await capture('log-viewer-compact');
+      assert.ok(await evaluate(`
+        document.querySelector('#terminal-area .pane.active .log-toolbar').clientHeight`) <= 64,
+      'Log Viewer toolbar remains compact in a small window');
+      assert.equal(await evaluate(`(() => {
+        const host = document.querySelector('#terminal-area .pane.active .terminal-host');
+        const width = parseFloat(getComputedStyle(host).getPropertyValue('--terminal-gutter-note-width'));
+        return width <= host.clientWidth * 0.5;
+      })()`), true, 'note gutter stays within half the pane in compact layout');
+    });
+
+    await click(`#tabs li[data-sid="${logId}"] .close`);
+    await waitFor('first Log Viewer closed', () => evaluate(
+      `!document.querySelector('#tabs li[data-sid="${logId}"]')`));
+    await click(`#tabs li[data-sid="${id}"] .tab`);
+    logId = await openLogViewer();
+    await waitFor('reopened Log Viewer controls', () => evaluate(
+      `Boolean(document.querySelector('#terminal-area .pane.active .log-toolbar'))`));
+    await click('#terminal-area .pane.active .log-toolbar > button:nth-of-type(3)');
+    await waitFor('saved note set restored on reopen', () => evaluate(
+      `document.querySelector('#terminal-area .pane.active .log-notes-popup select')?.value === 'smoke-notes'`));
+    assert.equal(await logSession().then((row) => row?.sourceId), id);
+    await capture('log-viewer-reopened');
+    await click(`#tabs li[data-sid="${logId}"] .close`);
+    await waitFor('reopened Log Viewer closed', () => evaluate(
+      `!document.querySelector('#tabs li[data-sid="${logId}"]')`));
+    await click(`#tabs li[data-sid="${id}"] .tab`);
+    console.log('Packaged Log Viewer: separate journal exec, live filtering, gutter notes, takeover CLI edits, resume cursor, and per-host note-set restore passed.');
+    if (!rz) return;
 
     // A page-created file/DropEvent must never trigger an upload.
     await evaluate(`(() => {

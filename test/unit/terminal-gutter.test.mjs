@@ -188,6 +188,73 @@ function rowsOf(gutter) {
   }));
 }
 
+test('log gutter maps entry timestamps, sequences, and lazy notes only to marker rows', async () => {
+  await withBrowserGlobals(({ flush }) => {
+    const h = terminalFixture(3, 5);
+    const start = new Date(2024, 0, 2, 3, 4, 5).getTime();
+    const markers = [];
+    let columns = { time: true, notes: true };
+    const provider = {
+      columns: () => columns,
+      lookup: (row) => {
+        const item = markers.find((entry) => !entry.marker.isDisposed && entry.marker.line === row);
+        return item?.value || null;
+      },
+    };
+    const control = attachTerminalGutter(h.term, h.host, true, { lineProvider: provider });
+    h.write('one');
+    h.events.writeParsed.fire();
+    const first = h.term.registerMarker(0);
+    h.feed();
+    h.lines[1].isWrapped = true;
+    h.write('wrapped continuation');
+    h.events.writeParsed.fire();
+    h.feed();
+    const second = h.term.registerMarker(0);
+    h.write('two');
+    h.events.writeParsed.fire();
+    h.feed();
+    markers.push({ marker: first, value: {
+      time: start, seq: 41, note: 'SSH 登录成功', noteColor: '#50fa7b', noteSource: 'default',
+    } });
+    markers.push({ marker: second, value: {
+      time: start + 1000, seq: 42, note: '', noteColor: '', noteSource: '',
+    } });
+    h.scrollTo(0);
+    flush();
+    const gutter = h.host.children.find((node) => node.classes.has('terminal-gutter'));
+    assert.equal(gutter.children[0].children.length, 3);
+    assert.equal(gutter.children[0].children[0].textContent, '[03:04:05]');
+    assert.equal(gutter.children[0].children[1].textContent, '41');
+    assert.equal(gutter.children[0].children[2].textContent, 'SSH 登录成功');
+    assert.equal(gutter.children[0].children[2].title, 'SSH 登录成功\ndefault');
+    assert.equal(gutter.children[1].children[1].textContent, '');
+    assert.equal(gutter.children[2].children[1].textContent, '42');
+    assert.equal(gutter.children[2].children[2].textContent, '');
+    assert.match(h.host.style['--terminal-gutter-width'], /px$/);
+
+    columns = { time: false, notes: true };
+    control.refresh();
+    flush();
+    assert.equal(gutter.children[0].children[0].textContent, '');
+    assert.equal(gutter.children[0].children[1].textContent, '41');
+
+    first.dispose();
+    control.refresh();
+    flush();
+    assert.equal(first.isDisposed, true);
+    assert.equal(provider.lookup(0), null);
+    second.line = 1;
+    h.resizeNow();
+    flush();
+    assert.equal(provider.lookup(1).seq, 42);
+    control.reset();
+    flush();
+    assert.equal(gutter.children.length, 0);
+    control.dispose();
+  });
+});
+
 test('gutter tracks first completed rows, keeps earliest same-line time, and omits future blanks', async () => {
   await withBrowserGlobals(({ flush }) => {
     const h = terminalFixture();

@@ -20,6 +20,8 @@ const { handleHighlightRequest } = require('../../core/agent/highlight-request.c
 function registerAgentIpc({
   isOwnFrame, sessions, getMainWindow, getScreenLock, sftpTransfers, entryTextWrite,
   getQuickBarStore, getHighlightStore, getAgentPrefsFile,
+  logOpen, logApps, logFilter, logPause, logRead, logNotes, logNotesEdit,
+  revokeLogTickets = () => {},
 }) {
   const getWin = getMainWindow;
 
@@ -192,6 +194,13 @@ function agentCtl() {
       quickBarRequest: (req) => dispatchQuickBarRequest(req, agentBridgeTicket),
       highlightAccess: () => currentHighlightAccess() && agentBridge !== null,
       highlightRequest: (req) => dispatchHighlightRequest(req, agentBridgeTicket),
+      logOpen,
+      logApps,
+      logFilter,
+      logPause,
+      logRead,
+      logNotes,
+      logNotesEdit,
       onResult: agentNotifyResult,
       writeLine: (entry, text, sessionId) => {
         const ok = entryTextWrite(entry, text);
@@ -510,6 +519,7 @@ ipcMain.handle(IPC.AGENT_TAKEOVER, (event, id, enable) => {
   const entry = sessions.get(id);
   const controllable = entry && (entry.agentControl === 'powershell'
     || entry.agentControl === 'serial'
+    || (entry.kind === 'logs' && entry.agentControl === 'logs')
     || (entry.kind === 'ssh' && entry.builtinSsh === true));
   if (!entry || entry.webContentsId !== event.sender.id || !controllable) {
     return { ok: false, error: 'no such controllable terminal session' };
@@ -520,6 +530,7 @@ ipcMain.handle(IPC.AGENT_TAKEOVER, (event, id, enable) => {
   } else {
     delete entry.agentInspectEpoch;
     _agentCtl?.revokeGrants(id);
+    if (entry.kind === 'ssh') revokeLogTickets(id);
   }
   agentNotifyChanged();
   return { ok: true, sessionId: id, takeover: enable && entry.agentInspectEpoch === agentEpoch };
@@ -528,6 +539,11 @@ ipcMain.handle(IPC.AGENT_TAKEOVER, (event, id, enable) => {
 
   return {
     notifyChanged: agentNotifyChanged,
+    hasTakeover(id, entry) {
+      return sessions.get(id) === entry && agentBridge !== null
+        && !getScreenLock()?.state?.().locked && entry.agentInspectEpoch === agentEpoch;
+    },
+    epoch: () => agentEpoch,
     enable: agentEnable,
     restoreAfterUnlock: () => (localCliAutoEnable ? agentEnable() : Promise.resolve()),
     disable: agentDisable,

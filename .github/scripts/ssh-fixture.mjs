@@ -84,8 +84,11 @@ function serveSftp(sftp, files, directories, writeGate) {
 // No access to external endpoints or command execution from strings. The
 // loopback shell recognizes only the listed fixture commands.
 export async function startSshFixture({ rz, sz, serverDir, downloadNames, resumeName }) {
-  if (![rz, sz, serverDir].every((p) => typeof p === 'string' && isAbsolute(p))) {
-    throw new Error('Pass absolute paths for the lrzsz test binaries and fixture directory');
+  if (typeof serverDir !== 'string' || !isAbsolute(serverDir)
+      || (rz !== undefined && (typeof rz !== 'string' || !isAbsolute(rz)))
+      || (sz !== undefined && (typeof sz !== 'string' || !isAbsolute(sz)))
+      || Boolean(rz) !== Boolean(sz)) {
+    throw new Error('Pass an absolute fixture directory and either both lrzsz paths or neither');
   }
   const hostKey = generateKeyPairSync('rsa', {
     modulusLength: 2048,
@@ -98,11 +101,15 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
   const connections = new Set();
   const peers = new Set();
   const execPeers = new Set();
+  const journalChannels = new Set();
+  const journalExecs = [];
+  const journalEntries = [];
   const peerRuns = [];
   const execRuns = [];
+  let journalSequence = 0;
   let authentications = 0;
   let sftpRequests = 0;
-  let rzAvailable = true;
+  let rzAvailable = Boolean(rz && sz);
   const server = new Server({ hostKeys: [hostKey] }, (client) => {
     connections.add(client);
     client.on('close', () => connections.delete(client));
@@ -234,6 +241,21 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
         });
       });
       session.on('exec', (accept, reject, info) => {
+        if (info.command.startsWith('sh -c ') && info.command.includes('HARBOR-LOG-SOURCE journal')
+            && info.command.includes('journalctl')) {
+          const channel = accept();
+          journalExecs.push(info.command);
+          journalChannels.add(channel);
+          channel.on('error', () => {});
+          channel.once('close', () => journalChannels.delete(channel));
+          const match = /--after-cursor=["']?s=[^;]+;i=([0-9a-f]+);/i.exec(info.command);
+          const after = match ? Number.parseInt(match[1], 16) : 0;
+          channel.write('HARBOR-LOG-SOURCE journal\n');
+          for (const row of journalEntries) {
+            if (row.sequence > after) channel.write(`${JSON.stringify(row.fields)}\n`);
+          }
+          return;
+        }
         if (info.command !== 'rz') { reject(); return; }
         const channel = accept();
         const run = { cmd: 'rz', pty: sessionPty, code: undefined, signal: undefined, diagnostic: '' };
@@ -297,6 +319,34 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
   });
+  const emitLog = ({ app, message, level = 6, unit = `${app}.service`, pid = 4242, layer = 'syslog' }) => {
+    const sequence = ++journalSequence;
+    const fields = {
+      MESSAGE: message,
+      PRIORITY: String(level),
+      SYSLOG_IDENTIFIER: app,
+      _COMM: app,
+      _PID: String(pid),
+      _SYSTEMD_UNIT: unit,
+      _TRANSPORT: layer,
+      __CURSOR: `s=${'a'.repeat(32)};i=${sequence.toString(16)};b=${'b'.repeat(32)};m=${sequence * 1000000};t=${Date.now() * 1000};x=${sequence.toString(16)}`,
+      __REALTIME_TIMESTAMP: String(Date.now() * 1000),
+    };
+    const row = { sequence, fields };
+    journalEntries.push(row);
+    for (const channel of journalChannels) {
+      try { channel.write(`${JSON.stringify(fields)}\n`); } catch { /* closed */ }
+    }
+    return fields.__CURSOR;
+  };
+  emitLog({ app: 'sshd', message: 'Accepted publickey for fixture from 127.0.0.1 port 40123 ssh2', level: 6 });
+  emitLog({ app: 'systemd', message: 'Started Harbor fixture service.', level: 6, unit: 'harbor-fixture.service' });
+  emitLog({ app: 'nginx', message: '127.0.0.1 - - [02/Jan/2025:03:04:05 +0000] "GET /health HTTP/1.1" 200 12', level: 6 });
+  emitLog({
+    app: 'kernel', message: 'r8169 0000:02:00.0 eth0: Link is Up - 1Gbps/Full - flow control rx/tx',
+    level: 6, unit: '', layer: 'kernel',
+  });
+  emitLog({ app: 'fixture-daemon', message: 'fixture note already in scrollback', level: 5, unit: 'fixture-daemon.service' });
   return {
     port: server.address().port,
     hostKey: utils.parseKey(hostKey).getPublicSSH(),
@@ -306,9 +356,16 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
     rzWriteGate,
     peerRuns,
     execRuns,
+    journalExecs,
+    emitLog,
     get sftpRequests() { return sftpRequests; },
     get authentications() { return authentications; },
     disconnectLatest() { [...connections].at(-1)?.end(); },
+    disconnectJournal() {
+      for (const channel of journalChannels) {
+        try { channel.close(); } catch { /* closed */ }
+      }
+    },
     set rzAvailable(value) { rzAvailable = value === true; },
     async close() {
       for (const child of peers) child.kill();

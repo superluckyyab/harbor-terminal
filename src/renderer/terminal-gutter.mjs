@@ -4,6 +4,8 @@ const ANCHOR_ROWS = 64;
 const MAX_ANCHORS = 512;
 const MAX_WRAP_LOOKBACK = 256;
 const GUTTER_WIDTH = '148px';
+const GUTTER_CH = 6.7; // advance of the fixed 11px gutter font
+const NOTE_MIN_CH = 12;
 
 export function formatMeasurementTooltip(startAt, rowAt) {
   const start = formatOutlineTime(startAt);
@@ -17,11 +19,20 @@ export function formatMeasurementTooltip(startAt, rowAt) {
   return `Start ${start.title} Δ ${delta}`;
 }
 
-export function attachTerminalGutter(term, termHost, enabled = false) {
+export function attachTerminalGutter(term, termHost, enabled = false, { lineProvider = null } = {}) {
   const gutter = document.createElement('div');
   gutter.className = 'terminal-gutter';
   gutter.setAttribute('aria-hidden', 'true');
   termHost.appendChild(gutter);
+  const noteResizer = document.createElement('div');
+  noteResizer.className = 'terminal-gutter-resizer';
+  noteResizer.hidden = true;
+  // Outside the redrawn gutter: re-inserting it would drop pointer capture.
+  if (lineProvider) termHost.appendChild(noteResizer);
+  const pointerWindow = termHost.ownerDocument?.defaultView
+    || (typeof globalThis.window !== 'undefined' ? globalThis.window : null);
+  let resizePointer = null;
+  let notesCompact = false;
 
   const listeners = [];
   const anchors = [];
@@ -184,14 +195,37 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
   function syncVisibility() {
     const visible = isVisible();
     termHost.classList.toggle('has-terminal-gutter', visible);
-    if (visible) termHost.style.setProperty('--terminal-gutter-width', GUTTER_WIDTH);
+    if (visible) {
+      const columns = lineProvider?.columns?.();
+      if (columns) {
+        const screen = termHost.querySelector('.xterm-screen');
+        const cellWidth = screen?.clientWidth && term.cols
+          ? screen.clientWidth / term.cols : 8;
+        const fixedWidth = ((columns.time ? 10 : 0) + 7 + 2) * GUTTER_CH + 8;
+        const paneWidth = Math.max(0, termHost.clientWidth);
+        // Without room for readable notes beside ~40 log columns, keep a
+        // coloured dot whose tooltip carries the full note.
+        const room = Math.min(Number(columns.noteWidth || 36) * GUTTER_CH,
+          paneWidth * 0.5, paneWidth - 40 * cellWidth - fixedWidth);
+        notesCompact = columns.notes && room < NOTE_MIN_CH * GUTTER_CH;
+        const noteWidth = !columns.notes ? 0 : notesCompact ? 2 * GUTTER_CH : room;
+        termHost.style.setProperty('--terminal-gutter-note-width', `${noteWidth}px`);
+        termHost.style.setProperty('--terminal-gutter-width', `${Math.ceil(fixedWidth + noteWidth)}px`);
+      } else {
+        termHost.style.setProperty('--terminal-gutter-width', GUTTER_WIDTH);
+      }
+      gutter.classList.toggle('log-notes-visible', columns?.notes === true);
+      gutter.classList.toggle('log-gutter', Boolean(columns));
+    }
     else termHost.style.removeProperty('--terminal-gutter-width');
     gutter.hidden = !visible;
+    noteResizer.hidden = !visible || notesCompact || lineProvider?.columns?.().notes !== true;
     if (!visible) {
       if (frame) cancelAnimationFrame(frame);
       frame = 0;
       gutter.style.removeProperty('width');
       gutter.replaceChildren();
+      termHost.style.removeProperty('--terminal-gutter-note-width');
     }
     return visible;
   }
@@ -286,6 +320,10 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
     lastBufferLength = buffer.length;
     lastFeedRow = row;
     highestRow = Math.max(highestRow, row - 1);
+    if (lineProvider) {
+      queueDraw();
+      return;
+    }
     rowsSinceAnchor += 1;
     const createdAt = Date.now();
     anchorCurrentRow(createdAt, row - 1, -1);
@@ -308,12 +346,17 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
     lastBufferLength = buffer.length;
     if (!rowHasText(buffer, row)) return;
     highestRow = Math.max(highestRow, row);
+    if (lineProvider) {
+      queueDraw();
+      return;
+    }
     const createdAt = Date.now();
     anchorCurrentRow(createdAt, row);
     queueDraw();
   }
 
   function onResize() {
+    if (lineProvider && !disposed) syncVisibility();
     if (disposed || term.buffer.active.type !== 'normal') return;
     const buffer = term.buffer.normal;
     const row = bufferRow(buffer);
@@ -363,22 +406,44 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
     const fragment = document.createDocumentFragment();
     for (let row = viewportStart; row <= viewportEnd; row += 1) {
       const selectedRow = selected && !selected.marker.isDisposed && selected.marker.line === row;
-      const createdAt = selectedRow ? selected.createdAt : timestampAtRow(row);
       const line = document.createElement('div');
       line.className = 'terminal-gutter-row';
-      if (selectedRow) line.classList.add('selected');
+      if (lineProvider) line.classList.add('terminal-gutter-log');
+      if (!lineProvider && selectedRow) line.classList.add('selected');
       line.style.top = `${(row - viewportStart) * rowHeight}px`;
       line.style.height = `${rowHeight}px`;
-      if (row === cursorRow) line.classList.add('cursor');
+      if (!lineProvider && row === cursorRow) line.classList.add('cursor');
       const time = document.createElement('span');
       time.className = 'terminal-gutter-time';
       time.dataset.row = String(row);
-      const formatted = createdAt !== null && formatOutlineTime(createdAt);
-      time.textContent = formatted ? `[${formatted.text}]` : '';
       const number = document.createElement('span');
       number.className = 'terminal-gutter-number';
-      number.textContent = String(trimOffset + row + 1);
-      line.append(time, number);
+      if (lineProvider) {
+        const columns = lineProvider.columns?.() || {};
+        line.style.gridTemplateColumns = `${columns.time ? '10ch' : '0ch'} 7ch var(--terminal-gutter-note-width, 0px)`;
+        const value = lineProvider.lookup?.(row);
+        const formatted = value && Number.isFinite(value.time) && formatOutlineTime(value.time);
+        time.textContent = columns.time && formatted ? `[${formatted.text}]` : '';
+        number.textContent = value && Number.isSafeInteger(value.seq) ? String(value.seq) : '';
+        const note = document.createElement('span');
+        note.className = 'terminal-gutter-note';
+        note.textContent = columns.notes && value?.note ? (notesCompact ? '●' : value.note) : '';
+        if (value?.note) {
+          note.style.color = value.noteColor || '';
+          note.title = `${value.note}\n${value.noteSource || 'Note rule'}`;
+          if (value.noteUser) {
+            note.classList.add('user-note');
+            note.addEventListener('click', () => lineProvider.noteClick?.(value));
+          }
+        }
+        line.append(time, number, note);
+      } else {
+        const createdAt = selectedRow ? selected.createdAt : timestampAtRow(row);
+        const formatted = createdAt !== null && formatOutlineTime(createdAt);
+        time.textContent = formatted ? `[${formatted.text}]` : '';
+        number.textContent = String(trimOffset + row + 1);
+        line.append(time, number);
+      }
       fragment.appendChild(line);
     }
     gutter.style.left = '0px';
@@ -392,6 +457,12 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
   addListener(term.onResize, onResize);
   addListener(term.buffer.onBufferChange, onBufferChange);
   gutter.addEventListener('click', onGutterClick);
+  noteResizer.addEventListener('pointerdown', onNoteResizeStart);
+  noteResizer.addEventListener('pointermove', onNoteResizeMove);
+  noteResizer.addEventListener('pointerup', onNoteResizeEnd);
+  noteResizer.addEventListener('pointercancel', onNoteResizeEnd);
+  pointerWindow?.addEventListener('pointerup', onNoteResizeEnd);
+  pointerWindow?.addEventListener('pointercancel', onNoteResizeEnd);
   termHost.addEventListener('pointermove', onPointerMove);
   termHost.addEventListener('pointerleave', onPointerLeave);
   setEnabled(enabled);
@@ -403,9 +474,33 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
     if (syncVisibility()) queueDraw();
   }
 
+  function onNoteResizeStart(event) {
+    if (!lineProvider?.columns?.().notes || event.button !== 0) return;
+    event.preventDefault();
+    resizePointer = { id: event.pointerId, x: event.clientX };
+    noteResizer.setPointerCapture?.(event.pointerId);
+  }
+
+  function onNoteResizeMove(event) {
+    if (!resizePointer || event.pointerId !== resizePointer.id) return;
+    const delta = (event.clientX - resizePointer.x) / GUTTER_CH;
+    if (!Number.isFinite(delta) || Math.abs(delta) < 0.1) return;
+    resizePointer.x = event.clientX;
+    lineProvider?.resizeNoteWidth?.(delta, false);
+    syncVisibility();
+    queueDraw();
+  }
+
+  function onNoteResizeEnd(event) {
+    if (!resizePointer || (event.pointerId !== undefined && event.pointerId !== resizePointer.id)) return;
+    resizePointer = null;
+    lineProvider?.resizeNoteWidth?.(0, true);
+    queueDraw();
+  }
+
   function setMeasuring(value) {
     if (disposed) return;
-    measuring = value === true;
+    measuring = !lineProvider && value === true;
     gutter.classList.toggle('measuring', measuring);
     const hadSelection = Boolean(selected);
     if (!measuring) clearSelection();
@@ -432,13 +527,39 @@ export function attachTerminalGutter(term, termHost, enabled = false) {
       selected = null;
     }
     gutter.removeEventListener('click', onGutterClick);
+    noteResizer.removeEventListener('pointerdown', onNoteResizeStart);
+    noteResizer.removeEventListener('pointermove', onNoteResizeMove);
+    noteResizer.removeEventListener('pointerup', onNoteResizeEnd);
+    noteResizer.removeEventListener('pointercancel', onNoteResizeEnd);
+    pointerWindow?.removeEventListener('pointerup', onNoteResizeEnd);
+    pointerWindow?.removeEventListener('pointercancel', onNoteResizeEnd);
     termHost.removeEventListener('pointermove', onPointerMove);
     termHost.removeEventListener('pointerleave', onPointerLeave);
     tooltip.remove();
     termHost.classList.remove('has-terminal-gutter');
     termHost.style.removeProperty('--terminal-gutter-width');
+    termHost.style.removeProperty('--terminal-gutter-note-width');
+    noteResizer.remove();
     gutter.remove();
   }
 
-  return { setEnabled, setMeasuring, dispose };
+  function reset() {
+    if (!lineProvider || disposed) return;
+    highestRow = -1;
+    trimOffset = 0;
+    anchors.splice(0).forEach((anchor) => {
+      anchor.disposeListener?.dispose();
+      anchor.marker.dispose();
+    });
+    leadingAnchor = null;
+    fallbackTime = null;
+    queueDraw();
+  }
+
+  function refresh() {
+    syncVisibility();
+    queueDraw();
+  }
+
+  return { setEnabled, setMeasuring, reset, refresh, dispose };
 }

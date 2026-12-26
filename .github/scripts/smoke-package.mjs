@@ -32,9 +32,11 @@ const child = spawn(executable, [
   // Chromium's own keychain test double keeps the encryption path real while
   // avoiding GUI-only authorization for an unsigned CI build.
   ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
-  ...(rz ? ['--inspect=127.0.0.1:0'] : []),
+  '--inspect=127.0.0.1:0',
   ...(process.platform === 'linux' && process.env.HARBOR_OZONE === 'headless' ? ['--ozone-platform=headless'] : []),
   '--disable-gpu',
+  '--disable-backgrounding-occluded-windows',
+  '--disable-renderer-backgrounding',
 ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 let log = '';
 let exit;
@@ -86,6 +88,27 @@ async function evaluate(expression, { awaitPromise = true } = {}) {
     throw new Error(reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text);
   }
   return reply.result.value;
+}
+
+const inspectorUrl = () => log.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/)?.[1];
+async function isolateMainInput() {
+  const main = new WebSocket(await waitFor('main-process inspector', inspectorUrl));
+  try {
+    await new Promise((resolve, reject) => { main.onopen = resolve; main.onerror = reject; });
+    const reply = await new Promise((resolve) => {
+      main.onmessage = ({ data }) => { const m = JSON.parse(data); if (m.id === 1) resolve(m); };
+      main.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: {
+        expression: `process.mainModule.require('electron').BrowserWindow.getAllWindows()
+          .map((win) => {
+            win.setIgnoreMouseEvents(true);
+            win.isFocused = () => true;
+            return win.isFocused();
+          }).join()`,
+        returnByValue: true,
+      } }));
+    });
+    assert.equal(reply.result?.result?.value, 'true', 'main window input isolated');
+  } finally { main.close(); }
 }
 
 // Optional visual evidence: set HARBOR_CAPTURE_DIR to an absolute path (the
@@ -148,6 +171,12 @@ try {
   console.log('CDP connected to packaged workbench');
   await cdp('Runtime.enable');
   await cdp('Page.enable');
+  // Local runs on a desk in use: the real pointer or another app taking focus
+  // breaks drags and the main-process focus gates. CI keeps the real checks.
+  if (process.env.HARBOR_SMOKE_ISOLATE_INPUT === '1') {
+    await cdp('Emulation.setFocusEmulationEnabled', { enabled: true });
+    await isolateMainInput();
+  }
   await waitForPackagedWorkbench({
     evaluate,
     waitFor,
@@ -225,13 +254,11 @@ try {
   await smokeWorkbench({ cdp, evaluate, waitFor, capture, profile, agentEnv: env });
   assert.deepEqual(runtimeErrors, []);
   console.log(`Packaged ${process.platform}/${process.arch}: dock resize, font zoom, scheduled Sender, Agent CLI review, Quick Commands and readable compact chrome passed.`);
-  if (rz) {
-    await smokeTransfers({
-      rz, sz, scratch, cdp, evaluate, waitFor, capture, profile, agentEnv: env,
-      inspector: () => log.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]+)/)?.[1],
-    });
-    assert.deepEqual(runtimeErrors, []);
-  }
+  await smokeTransfers({
+    rz, sz, scratch, cdp, evaluate, waitFor, capture, profile, agentEnv: env,
+    inspector: inspectorUrl,
+  });
+  assert.deepEqual(runtimeErrors, []);
 } catch (err) {
   if (log) console.error(log);
   console.error(`Isolated smoke profile: ${scratch}`);

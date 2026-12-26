@@ -100,7 +100,8 @@ function harness({ entries = {}, writes = [], locked = false, expiryMs,
     quickBarAccess = () => false,
     quickBarRequest = () => ({ ok: false, error: 'Quick Commands access is unavailable' }),
     highlightAccess = () => false,
-    highlightRequest = () => ({ ok: false, error: 'Highlight rule access is unavailable' }) } = {}) {
+    highlightRequest = () => ({ ok: false, error: 'Highlight rule access is unavailable' }),
+    logOpen, logApps, logFilter, logPause, logRead, logNotes, logNotesEdit } = {}) {
   const map = new Map(Object.entries(entries));
   const ctl = createAgentControl({
     getEntry: (id) => map.get(id),
@@ -113,6 +114,7 @@ function harness({ entries = {}, writes = [], locked = false, expiryMs,
     quickBarRequest,
     highlightAccess,
     highlightRequest,
+    logOpen, logApps, logFilter, logPause, logRead, logNotes, logNotesEdit,
     expiryMs,
     now: () => 1700000000000,
   });
@@ -700,7 +702,13 @@ test('CLI: list/exec/propose/status/inspect JSON end-to-end with real bridge', a
 test('MCP stdio: tool validation, result polling, and cancellation', async (t) => {
   const sshGranted = sshEntry();
   const sshDenied = sshEntry();
+  const logEntry = {
+    kind: 'logs', agentControl: 'logs', sourceId: sid(7), label: 'Logs: host',
+    remote: { host: 'host.example', user: 'user', port: 22 }, logSession: {},
+  };
   const granted = new Set([sshGranted]);
+  granted.add(logEntry);
+  const logCalls = [];
   let runCount = 0;
   let requestCount = 0;
   let holdRun = false;
@@ -719,10 +727,18 @@ test('MCP stdio: tool validation, result polling, and cancellation', async (t) =
       }
       return { stdout: 'command output\n', stderr: '', exitCode: 0 };
     },
+    logOpen: async (entry, id) => { logCalls.push(['open', id]); return { ok: true, status: 'opening' }; },
+    logApps: async (entry) => { logCalls.push(['apps', entry]); return { ok: true, apps: [{ app: 'sshd', count: 2 }] }; },
+    logFilter: async (_entry, filter) => { logCalls.push(['filter', filter]); return { ok: true, filter: filter || {} }; },
+    logPause: async (_entry, paused) => { logCalls.push(['pause', paused]); return { ok: true, paused }; },
+    logRead: async (_entry, query) => { logCalls.push(['read', query]); return { ok: true, entries: [{ seq: 1, message: 'untrusted line' }] }; },
+    logNotes: async (_entry, set) => { logCalls.push(['notes', set]); return { ok: true, activeSet: 'default', rules: [] }; },
+    logNotesEdit: async (_entry, operation) => { logCalls.push(['notes-edit', operation]); return { ok: true }; },
   });
   map.set(sid(7), sshGranted);
   map.set(sid(8), sshDenied);
-  ready(ctl, [sid(7), sid(8)]);
+  map.set(sid(9), logEntry);
+  ready(ctl, [sid(7), sid(8), sid(9)]);
   const bridge = await startAgentBridge({
     onRequest: (req) => { requestCount += 1; return ctl.handle(req); },
   });
@@ -747,14 +763,85 @@ test('MCP stdio: tool validation, result polling, and cancellation', async (t) =
 
   const tools = await client.request({ jsonrpc: '2.0', id: 'tools', method: 'tools/list' });
   assert.deepEqual(tools.result.tools.map((tool) => tool.name).sort(), [
-    'inspect_session', 'list_sessions', 'proposal_status', 'propose_command', 'run_command',
+    'inspect_session', 'list_sessions', 'log_apps', 'log_filter', 'log_notes',
+    'log_notes_edit', 'log_open', 'log_pause', 'log_read',
+    'proposal_status', 'propose_command', 'run_command',
   ]);
   for (const tool of tools.result.tools) {
     assert.equal(tool.inputSchema.additionalProperties, false);
-    for (const property of Object.values(tool.inputSchema.properties)) {
-      assert.equal(property.type, 'string');
-    }
   }
+  assert.equal(tools.result.tools.find((tool) => tool.name === 'log_pause')
+    .inputSchema.properties.paused.type, 'boolean');
+  assert.equal(tools.result.tools.find((tool) => tool.name === 'log_read')
+    .inputSchema.properties.query.type, 'object');
+
+  const listed = await client.request({
+    jsonrpc: '2.0', id: 'list-sessions', method: 'tools/call',
+    params: { name: 'list_sessions', arguments: {} },
+  });
+  const listedRows = listed.result.structuredContent.sessions;
+  assert.equal(listedRows.find((row) => row.id === sid(9)).sourceId, sid(7));
+  assert.equal(listedRows.find((row) => row.id === sid(9)).canRun, false);
+  assert.equal(Object.hasOwn(listedRows.find((row) => row.id === sid(7)), 'sourceId'), false);
+
+  const openedLog = await client.request({
+    jsonrpc: '2.0', id: 'log-open', method: 'tools/call',
+    params: { name: 'log_open', arguments: { sessionId: sid(7) } },
+  });
+  assert.equal(openedLog.result.isError, false);
+  assert.equal(openedLog.result.structuredContent.status, 'opening');
+  const logApps = await client.request({
+    jsonrpc: '2.0', id: 'log-apps', method: 'tools/call',
+    params: { name: 'log_apps', arguments: { sessionId: sid(9) } },
+  });
+  assert.equal(logApps.result.isError, false);
+  const logFilter = await client.request({
+    jsonrpc: '2.0', id: 'log-filter', method: 'tools/call',
+    params: { name: 'log_filter', arguments: { sessionId: sid(9), filter: { apps: ['sshd'] } } },
+  });
+  assert.equal(logFilter.result.isError, false);
+  const logRead = await client.request({
+    jsonrpc: '2.0', id: 'log-read', method: 'tools/call',
+    params: { name: 'log_read', arguments: { sessionId: sid(9), query: { limit: 3, after: 0 } } },
+  });
+  assert.equal(logRead.result.isError, false);
+  assert.match(logRead.result.content[0].text, /untrusted line/);
+  const logPause = await client.request({
+    jsonrpc: '2.0', id: 'log-pause', method: 'tools/call',
+    params: { name: 'log_pause', arguments: { sessionId: sid(9), paused: true } },
+  });
+  assert.equal(logPause.result.isError, false);
+  const logNotes = await client.request({
+    jsonrpc: '2.0', id: 'log-notes', method: 'tools/call',
+    params: { name: 'log_notes', arguments: { sessionId: sid(9) } },
+  });
+  assert.equal(logNotes.result.isError, false);
+  const logNotesEdit = await client.request({
+    jsonrpc: '2.0', id: 'log-notes-edit', method: 'tools/call',
+    params: { name: 'log_notes_edit', arguments: {
+      sessionId: sid(9), operation: { op: 'builtin', enabled: false },
+    } },
+  });
+  assert.equal(logNotesEdit.result.isError, false);
+  assert.deepEqual(logCalls.map(([name]) => name),
+    ['open', 'apps', 'filter', 'read', 'pause', 'notes', 'notes-edit']);
+  const badLogBoolean = await client.request({
+    jsonrpc: '2.0', id: 'bad-log-boolean', method: 'tools/call',
+    params: { name: 'log_pause', arguments: { sessionId: sid(9), paused: 'true' } },
+  });
+  assert.equal(badLogBoolean.error.code, -32602);
+  const badLogFilter = await client.request({
+    jsonrpc: '2.0', id: 'bad-log-filter', method: 'tools/call',
+    params: { name: 'log_filter', arguments: { sessionId: sid(9), filter: { notAFilter: true } } },
+  });
+  assert.equal(badLogFilter.error.code, -32602);
+  const badLogOperation = await client.request({
+    jsonrpc: '2.0', id: 'bad-log-operation', method: 'tools/call',
+    params: { name: 'log_notes_edit', arguments: {
+      sessionId: sid(9), operation: { op: 'builtin', enabled: false, unexpected: true },
+    } },
+  });
+  assert.equal(badLogOperation.error.code, -32602);
 
   const grantedReply = await client.request({
     jsonrpc: '2.0', id: 'granted-run', method: 'tools/call',
@@ -817,6 +904,65 @@ test('MCP stdio: tool validation, result polling, and cancellation', async (t) =
   assert.deepEqual(parseArgs(['mcp']), { connectionFile: null, mcp: true });
   assert.throws(() => parseArgs(['mcp', 'extra']));
   assert.throws(() => parseArgs(['--connection', '/tmp/bridge.json', 'mcp', 'extra']));
+  assert.deepEqual(parseArgs(['log-pause', sid(9), 'off']).req,
+    { op: 'log-pause', sessionId: sid(9), paused: false });
+  assert.deepEqual(parseArgs(['log-filter', sid(9), '--clear']).req,
+    { op: 'log-filter', sessionId: sid(9), filter: {} });
+  assert.equal(parseArgs(['log-read', sid(9), '--stdin']).jsonField, 'query');
+  assert.throws(() => parseArgs(['log-pause', sid(9), 'maybe']));
+});
+
+test('CLI Log Viewer commands pass bounded JSON operations through the authorized bridge', async (t) => {
+  const source = sshEntry();
+  const logEntry = {
+    kind: 'logs', agentControl: 'logs', sourceId: sid(31), label: 'Logs: host',
+    remote: { host: 'host.example', user: 'user', port: 22 }, logSession: {},
+  };
+  const granted = new Set([source, logEntry]);
+  const calls = [];
+  const writes = [];
+  const { ctl } = harness({
+    entries: { [sid(31)]: source, [sid(32)]: logEntry },
+    canInspect: (entry) => granted.has(entry),
+    runResult: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
+    logOpen: async (_entry, id) => { calls.push(['open', id]); return { ok: true, status: 'opening' }; },
+    logApps: async () => ({ ok: true, apps: [{ app: 'sshd', count: 4 }] }),
+    logFilter: async (_entry, filter) => { calls.push(['filter', filter]); return { ok: true, filter: filter || {} }; },
+    logPause: async (_entry, paused) => { calls.push(['pause', paused]); return { ok: true, paused }; },
+    logRead: async (_entry, query) => { calls.push(['read', query]); return { ok: true, entries: [{ seq: 2 }] }; },
+    logNotes: async (_entry, set) => { calls.push(['notes', set]); return { ok: true, activeSet: set || null, rules: [] }; },
+    logNotesEdit: async (_entry, operation) => { calls.push(['notes-edit', operation]); return { ok: true }; },
+    writes,
+  });
+  ready(ctl, [sid(31), sid(32)]);
+  const bridge = await startAgentBridge({ onRequest: (request) => ctl.handle(request) });
+  t.after(async () => { ctl.destroy(); await bridge.stop(); });
+  const run = (...args) => execFileP(process.execPath, [CLI, '--connection', bridge.connectionFile, ...args]);
+  const runStdin = (args, value) => execFileStdin(
+    [CLI, '--connection', bridge.connectionFile, ...args], JSON.stringify(value));
+
+  assert.equal(ctl.list().find((row) => row.id === sid(32)).canRun, false);
+  assert.deepEqual(JSON.parse((await run('log-open', sid(31))).stdout),
+    { ok: true, status: 'opening' });
+  assert.deepEqual(JSON.parse((await run('log-apps', sid(32))).stdout).apps[0],
+    { app: 'sshd', count: 4 });
+  assert.deepEqual(JSON.parse((await run('log-notes', sid(32))).stdout),
+    { ok: true, activeSet: null, rules: [] });
+  assert.deepEqual(JSON.parse((await runStdin(['log-read', sid(32), '--stdin'], { after: 1, limit: 2 })).stdout).entries,
+    [{ seq: 2 }]);
+  assert.deepEqual(JSON.parse((await run('log-filter', sid(32), '--clear')).stdout).filter, {});
+  assert.deepEqual(JSON.parse((await runStdin(['log-filter', sid(32), '--stdin'], { apps: ['sshd'] })).stdout).filter,
+    { apps: ['sshd'] });
+  assert.equal(JSON.parse((await run('log-pause', sid(32), 'on')).stdout).paused, true);
+  assert.equal(JSON.parse((await run('log-pause', sid(32), 'off')).stdout).paused, false);
+  assert.equal(JSON.parse((await runStdin(['log-notes-edit', sid(32), '--stdin'], {
+    op: 'note-add', rule: { pattern: 'failed', note: '登录失败', color: 'red' },
+  })).stdout).ok, true);
+  assert.deepEqual(calls.map(([name]) => name), [
+    'open', 'notes', 'read', 'filter', 'filter', 'pause', 'pause', 'notes-edit',
+  ]);
+  assert.deepEqual(writes, []);
+  await assert.rejects(run('log-apps', sid(33)));
 });
 
 test('CLI: stale/invalid descriptor never reaches a bridge', { skip: process.platform === 'win32' }, async () => {

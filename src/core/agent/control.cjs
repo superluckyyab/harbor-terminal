@@ -76,6 +76,7 @@ function remoteEndpoint(remote) {
 // by main after resolving the trusted transport — never by renderer state.
 function controlKind(entry) {
   if (entry?.kind === 'ssh' && entry.builtinSsh === true) return 'ssh';
+  if (entry?.kind === 'logs' && entry.agentControl === 'logs') return 'logs';
   if (entry?.kind === 'local' && entry.agentControl === 'powershell') return 'powershell';
   if (entry?.kind === 'serial' && entry.agentControl === 'serial') return 'serial';
   return null;
@@ -108,6 +109,15 @@ function createAgentControl({
   quickBarRequest = () => ({ ok: false, error: 'Quick Commands access is unavailable' }),
   highlightAccess = () => false,
   highlightRequest = () => ({ ok: false, error: 'Highlight rule access is unavailable' }),
+  logOpen = () => ({ ok: false, error: 'Log Viewer is unavailable' }),
+  logApps = (entry) => entry.logSession?.state?.().apps || [],
+  logFilter = (entry, filter) => filter === undefined
+    ? { ok: true, filter: entry.logSession?.state?.().filter || {} }
+    : entry.logSession?.setFilter?.(filter) || { ok: false, error: 'Log Viewer is unavailable' },
+  logPause = (entry, paused) => entry.logSession?.setPaused?.(paused) || { ok: false, error: 'Log Viewer is unavailable' },
+  logRead = (entry, query) => entry.logSession?.query?.(query) || [],
+  logNotes = () => ({ ok: false, error: 'Log notes are unavailable' }),
+  logNotesEdit = () => ({ ok: false, error: 'Log notes are unavailable' }),
   onResult = () => {},
   now = () => Date.now(),
   expiryMs = EXPIRY_MS,
@@ -220,8 +230,9 @@ function createAgentControl({
       canExec: granted && canPropose,
       takeover: granted,
       canRun: granted && entry.sshStarting !== true
-        && kind !== null && typeof runResult === 'function'
+        && kind !== null && kind !== 'logs' && typeof runResult === 'function'
         && (kind !== 'serial' || canPropose),
+      ...(entry.kind === 'logs' && typeof entry.sourceId === 'string' ? { sourceId: entry.sourceId } : {}),
     };
   };
 
@@ -248,6 +259,75 @@ function createAgentControl({
       && canInspect(entry) === true;
   }
 
+  async function handleLogOperation(req) {
+    const shapes = {
+      'log-open': ['v', 'token', 'op', 'sessionId'],
+      'log-apps': ['v', 'token', 'op', 'sessionId'],
+      'log-filter': ['v', 'token', 'op', 'sessionId', 'filter'],
+      'log-pause': ['v', 'token', 'op', 'sessionId', 'paused'],
+      'log-read': ['v', 'token', 'op', 'sessionId', 'query'],
+      'log-notes': ['v', 'token', 'op', 'sessionId', 'set'],
+      'log-notes-edit': ['v', 'token', 'op', 'sessionId', 'operation'],
+    };
+    const allowed = shapes[req.op];
+    if (!allowed || Object.keys(req).some((key) => !allowed.includes(key))) {
+      return { ok: false, error: 'unsupported operation' };
+    }
+    if (typeof req.sessionId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(req.sessionId)) {
+      return { ok: false, error: 'invalid session id' };
+    }
+    const entry = getEntry(req.sessionId);
+    if (!entry || getEntry(req.sessionId) !== entry || !inspectable(entry)) {
+      return { ok: false, error: 'session needs a live takeover for Log Viewer access' };
+    }
+    if (req.op === 'log-open') {
+      if (controlKind(entry) !== 'ssh' || !rowFor(req.sessionId, entry).canRun) {
+        return { ok: false, error: 'log-open requires a takeover-enabled built-in SSH session' };
+      }
+    } else if (entry.kind !== 'logs' || !entry.logSession) {
+      return { ok: false, error: 'operation requires a live Log Viewer session' };
+    }
+    if (req.op === 'log-filter' && req.filter !== undefined
+        && (!req.filter || typeof req.filter !== 'object' || Array.isArray(req.filter))) {
+      return { ok: false, error: 'filter must be an object' };
+    }
+    if (req.op === 'log-pause' && typeof req.paused !== 'boolean') {
+      return { ok: false, error: 'paused must be a boolean' };
+    }
+    if (req.op === 'log-read' && req.query !== undefined
+        && (!req.query || typeof req.query !== 'object' || Array.isArray(req.query))) {
+      return { ok: false, error: 'query must be an object' };
+    }
+    if (req.op === 'log-notes' && req.set !== undefined
+        && (typeof req.set !== 'string' || req.set.length > 48)) {
+      return { ok: false, error: 'invalid note set name' };
+    }
+    if (req.op === 'log-notes-edit'
+        && (!req.operation || typeof req.operation !== 'object' || Array.isArray(req.operation))) {
+      return { ok: false, error: 'operation must be an object' };
+    }
+    let result;
+    try {
+      switch (req.op) {
+        case 'log-open': result = await logOpen(entry, req.sessionId); break;
+        case 'log-apps': result = await logApps(entry); break;
+        case 'log-filter': result = await logFilter(entry, req.filter); break;
+        case 'log-pause': result = await logPause(entry, req.paused); break;
+        case 'log-read': result = await logRead(entry, req.query || {}); break;
+        case 'log-notes': result = await logNotes(entry, req.set); break;
+        case 'log-notes-edit': result = await logNotesEdit(entry, req.operation); break;
+        default: return { ok: false, error: 'unsupported operation' };
+      }
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error).slice(0, 160) };
+    }
+    if (getEntry(req.sessionId) !== entry || !inspectable(entry)) {
+      return { ok: false, error: 'takeover revoked' };
+    }
+    if (result && typeof result === 'object' && !Array.isArray(result)) return result;
+    return { ok: true, result };
+  }
+
   function publishResult(run, status, result = null) {
     if (running.get(run.id) !== run) return;
     running.delete(run.id);
@@ -260,6 +340,7 @@ function createAgentControl({
       rememberFinished({ id: run.id, sessionId: run.session.id, status: 'target-closed' });
       return;
     }
+
     const safe = status === 'completed' ? result : null;
     const finalStatus = status === 'completed' && safe ? 'completed' : 'outcome-unknown';
     const record = {
@@ -382,6 +463,9 @@ function createAgentControl({
         }
         return highlightRequest(req);
       }
+      if (typeof req.op === 'string' && req.op.startsWith('log-')) {
+        return handleLogOperation(req);
+      }
       if (req.op === 'exec') return this.exec(req.sessionId, req.command);
       if (req.op === 'propose') return this.propose(req.sessionId, req.command);
       if (req.op === 'propose-result') {
@@ -502,7 +586,10 @@ function createAgentControl({
       const upload = projectUpload(getUpload(entry));
       return {
         ok: true, sessionId,
-        connection: entry.sshStarting === true ? 'connecting' : 'connected',
+        connection: entry.kind === 'logs'
+          ? (entry.logSession?.exited ? 'closed'
+            : entry.logSession?.state?.().source === 'reconnecting' ? 'connecting' : 'connected')
+          : entry.sshStarting === true ? 'connecting' : 'connected',
         upload,
       };
     },

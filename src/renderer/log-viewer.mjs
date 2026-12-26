@@ -1,0 +1,878 @@
+import { compileLogNotes, matchNote } from '../core/logs/notes.cjs';
+
+const LAYER_NAMES = {
+  kernel: 'Kernel',
+  system: 'System services',
+  user: 'User',
+  other: 'Other',
+};
+const APP_COLORS = [33, 39, 45, 51, 75, 81, 87, 111, 117, 123, 141, 147, 153, 159, 177, 183];
+const LEVELS = [
+  ['Emergency', 'EMERG', 196],
+  ['Alert', 'ALERT', 196],
+  ['Critical', 'CRIT', 196],
+  ['Error', 'ERROR', 196],
+  ['Warning', 'WARN', 220],
+  ['Notice', 'NOTE', 75],
+  ['Info', 'INFO', 75],
+  ['Debug', 'DEBUG', 245],
+];
+const LOG_NOTE_WIDTH_KEY = 'harbor.logs.note-width.v1';
+
+function appColor(app) {
+  let hash = 2166136261;
+  for (const char of app) hash = Math.imul(hash ^ char.codePointAt(0), 16777619);
+  return APP_COLORS[(hash >>> 0) % APP_COLORS.length];
+}
+
+function renderEntry(entry) {
+  const level = Number.isInteger(entry.level) && LEVELS[entry.level] ? entry.level : -1;
+  const app = `\x1b[38;5;${appColor(entry.app)}m${entry.app}${entry.pid ? `[${entry.pid}]` : ''}\x1b[0m`;
+  const badge = level >= 0 && level <= 4
+    ? `\x1b[38;5;${LEVELS[level][2]}m[${LEVELS[level][1]}]\x1b[0m `
+    : '';
+  return `${app} ${badge}${entry.message}\r\n`;
+}
+
+function escLiteral(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function noteColorToCss(color, palette = {}) {
+  if (typeof color !== 'string') return '';
+  if (/^#[\da-f]{6}$/i.test(color)) return color;
+  const token = color.toLowerCase();
+  const key = token.startsWith('bright')
+    ? `bright${token.slice(6, 7).toUpperCase()}${token.slice(7)}`
+    : token;
+  const resolved = palette[key];
+  return typeof resolved === 'string' && /^#[\da-f]{6}$/i.test(resolved) ? resolved : '';
+}
+
+function createDialog(title) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'log-dialog';
+  const form = document.createElement('form');
+  form.method = 'dialog';
+  const heading = document.createElement('h3');
+  heading.textContent = title;
+  form.appendChild(heading);
+  dialog.appendChild(form);
+  document.body.appendChild(dialog);
+  return { dialog, form };
+}
+
+function addField(parent, labelText, control) {
+  const label = document.createElement('label');
+  label.className = 'log-field';
+  const text = document.createElement('span');
+  text.textContent = labelText;
+  label.append(text, control);
+  parent.appendChild(label);
+  return control;
+}
+
+function storedNoteWidth() {
+  try {
+    const stored = localStorage.getItem(LOG_NOTE_WIDTH_KEY);
+    if (stored === null) return 36;
+    const value = Number(stored);
+    if (Number.isFinite(value)) return Math.max(12, Math.min(512, value));
+  } catch { /* private mode */ }
+  return 36;
+}
+
+export function createLogViewer({ record, pane, term, getPalette = () => ({}) }) {
+  const root = document.createElement('div');
+  root.className = 'log-toolbar';
+  root.setAttribute('aria-label', 'Log Viewer controls');
+
+  const appsButton = document.createElement('button');
+  appsButton.type = 'button';
+  appsButton.className = 'log-control';
+  appsButton.textContent = 'Apps';
+  const appsPopup = document.createElement('div');
+  appsPopup.className = 'log-popup log-apps-popup';
+  appsPopup.hidden = true;
+
+  const level = document.createElement('select');
+  level.className = 'log-control';
+  level.setAttribute('aria-label', 'Maximum log severity');
+  const allLevels = document.createElement('option');
+  allLevels.value = '';
+  allLevels.textContent = 'All levels';
+  level.appendChild(allLevels);
+  for (let i = 0; i < LEVELS.length; i += 1) {
+    const option = document.createElement('option');
+    option.value = String(i);
+    option.textContent = `≤ ${LEVELS[i][0]}`;
+    level.appendChild(option);
+  }
+
+  const text = document.createElement('input');
+  text.type = 'search';
+  text.maxLength = 200;
+  text.className = 'log-control log-text-filter';
+  text.placeholder = 'Filter text';
+  text.setAttribute('aria-label', 'Filter log text');
+
+  const pauseButton = document.createElement('button');
+  pauseButton.type = 'button';
+  pauseButton.className = 'log-control';
+  pauseButton.textContent = 'Pause';
+
+  const notesButton = document.createElement('button');
+  notesButton.type = 'button';
+  notesButton.className = 'log-control';
+  notesButton.textContent = 'Notes';
+  const notesPopup = document.createElement('div');
+  notesPopup.className = 'log-popup log-notes-popup';
+  notesPopup.hidden = true;
+
+  const addNoteButton = document.createElement('button');
+  addNoteButton.type = 'button';
+  addNoteButton.className = 'log-control log-add-note';
+  addNoteButton.textContent = '+ Note';
+
+  const count = document.createElement('span');
+  count.className = 'log-count';
+  count.textContent = '0 / 0';
+
+  const sourceStatus = document.createElement('span');
+  sourceStatus.className = 'log-source-status';
+
+  root.append(appsButton, appsPopup, level, text, pauseButton, notesButton,
+    notesPopup, addNoteButton, count, sourceStatus);
+  pane.insertBefore(root, pane.firstChild);
+
+  let state = { apps: [], filter: {}, paused: false, shown: 0, total: 0, source: 'unknown', status: null };
+  let filterState = {};
+  let noteState = { sets: [], activeSet: null, selectedSet: null, builtinEnabled: true, rules: [] };
+  let matcher = compileLogNotes({ userRules: [], builtinEnabled: true });
+  let rulesRevision = 0;
+  let filterTimer = null;
+  let writing = false;
+  let generation = 0;
+  let writeQueue = [];
+  let pendingAcks = new Set();
+  let rendered = [];
+  let revision = 0;
+  let rowMap = { key: '', rows: new Map() };
+  let noteCache = new Map();
+  let disposed = false;
+  let opened = false;
+  let appsSearch = '';
+  let resetScrollPending = false;
+  let renderedAppsSignature = '';
+  let renderedFilterSignature = '';
+  let noteWidth = storedNoteWidth();
+  record.logNoteWidth = noteWidth;
+
+  function currentRecord() {
+    return !disposed && !record.disposed;
+  }
+
+  function setNoteMatcher(next) {
+    noteState = next;
+    matcher = compileLogNotes({
+      userRules: next.rules || [],
+      userSet: next.activeSet || undefined,
+      builtinEnabled: next.builtinEnabled !== false,
+    });
+    rulesRevision += 1;
+    noteCache.clear();
+    record.terminalGutter?.refresh();
+  }
+
+  function noteFor(entry) {
+    const old = noteCache.get(entry.seq);
+    if (old && old.revision === rulesRevision) return old.note;
+    const matched = matchNote(entry, matcher);
+    const note = matched ? {
+      text: matched.text,
+      color: noteColorToCss(matched.color, getPalette()),
+      source: matched.sourceName || (matched.builtin ? 'Built-in' : noteState.activeSet || 'User set'),
+      ruleId: matched.ruleId,
+      user: matched.source === 'user',
+    } : null;
+    noteCache.set(entry.seq, { revision: rulesRevision, note });
+    if (noteCache.size > 12000) noteCache.delete(noteCache.keys().next().value);
+    return note;
+  }
+
+  // Every rendered entry ends with a newline, so counting unwrapped rows back
+  // from the cursor maps rows exactly; markers drift when a full scrollback
+  // reflows.
+  function entryAtRow(row) {
+    const buffer = term.buffer.normal;
+    const end = buffer.baseY + buffer.cursorY;
+    if (row >= end || row < 0) return null;
+    const top = Math.min(row, buffer.viewportY);
+    const key = `${revision}:${end}:${term.cols}:${buffer.length}:${top}`;
+    if (rowMap.key !== key) {
+      const rows = new Map();
+      for (let at = end - 1, index = rendered.length - 1; at >= top && index >= 0; at -= 1) {
+        const line = buffer.getLine(at);
+        if (!line) break;
+        if (line.isWrapped) continue;
+        if (at < top + term.rows) rows.set(at, rendered[index]);
+        index -= 1;
+      }
+      rowMap = { key, rows };
+    }
+    return rowMap.rows.get(row) || null;
+  }
+
+  const lineProvider = {
+    lookup(row) {
+      const entry = entryAtRow(row);
+      if (!entry) return null;
+      const note = record.notesColumnEnabled ? noteFor(entry) : null;
+      return {
+        entry,
+        time: entry.time,
+        seq: entry.seq,
+        note: note?.text || '',
+        noteColor: note?.color || '',
+        noteSource: note?.source || '',
+        noteRuleId: note?.ruleId || '',
+        noteUser: note?.user === true,
+      };
+    },
+    entryAtRow,
+    noteClick(value) {
+      if (!value?.noteUser || !value.noteRuleId) return;
+      const rule = noteState.rules?.find((item) => item.id === value.noteRuleId);
+      if (rule) addNoteDialog({ rule, entry: value.entry });
+    },
+    resizeNoteWidth(delta, persist = true) {
+      noteWidth = Math.max(12, Math.min(512, noteWidth + delta));
+      record.logNoteWidth = noteWidth;
+      record.terminalGutter?.refresh();
+      if (persist) {
+        try { localStorage.setItem(LOG_NOTE_WIDTH_KEY, String(noteWidth)); } catch { /* private mode */ }
+        try { record.fit?.fit(); } catch { /* pane is gone */ }
+      }
+    },
+    columns() {
+      return {
+        time: record.logTimeEnabled !== false,
+        notes: record.notesColumnEnabled === true,
+        noteWidth,
+      };
+    },
+  };
+
+  function acknowledgePending() {
+    const ids = [...pendingAcks];
+    pendingAcks.clear();
+    for (const id of ids) window.harbor.logAck(record.id, id).catch(() => {});
+  }
+
+  function clearRendered() {
+    rendered = [];
+    revision += 1;
+  }
+
+  function processQueue() {
+    if (writing || disposed || writeQueue.length === 0) return;
+    writing = true;
+    const item = writeQueue.shift();
+    if (item.reset) {
+      clearRendered();
+      noteCache.clear();
+      try { term.reset(); } catch { term.clear(); }
+      record.terminalGutter?.reset();
+      resetScrollPending = true;
+      writing = false;
+      if (writeQueue.length) processQueue();
+      else {
+        term.scrollToBottom();
+        resetScrollPending = false;
+        acknowledgePending();
+      }
+      return;
+    }
+    const entries = [item.entry];
+    while (entries.length < 64 && writeQueue[0] && !writeQueue[0].reset) {
+      entries.push(writeQueue.shift().entry);
+    }
+    const itemGeneration = generation;
+    const chunkText = entries.map(renderEntry).join('');
+    term.write(chunkText, () => {
+      if (disposed) return;
+      if (itemGeneration === generation) {
+        rendered.push(...entries);
+        const limit = (Number(term.options.scrollback) || 0) + term.rows;
+        if (rendered.length > limit + 1000) rendered.splice(0, rendered.length - limit);
+        revision += 1;
+      }
+      writing = false;
+      record.terminalGutter?.refresh();
+      if (writeQueue.length) processQueue();
+      else {
+        if (resetScrollPending) {
+          try { term.scrollToBottom(); } catch { /* gone */ }
+          resetScrollPending = false;
+        }
+        acknowledgePending();
+      }
+    });
+  }
+
+  function receiveBatch(batch) {
+    if (!batch || !Array.isArray(batch.entries) || !Number.isSafeInteger(batch.id)) return;
+    pendingAcks.add(batch.id);
+    if (batch.reset) {
+      generation += 1;
+      writeQueue = [{ reset: true }];
+      noteCache.clear();
+      resetScrollPending = false;
+    }
+    for (const entry of batch.entries) writeQueue.push({ entry });
+    if (writeQueue.length === 0 && !writing) acknowledgePending();
+    else processQueue();
+  }
+
+  function updateCount() {
+    count.textContent = `${Number(state.shown || 0).toLocaleString()} / ${Number(state.buffered || 0).toLocaleString()}`;
+    count.title = `${Number(state.total || 0).toLocaleString()} entries collected`;
+    sourceStatus.textContent = state.status
+      ? `${state.source || 'unknown'} · ${state.status}`
+      : state.source || '';
+  }
+
+  function activeApps() {
+    const included = Array.isArray(filterState.apps) ? new Set(filterState.apps) : null;
+    const excluded = new Set(filterState.excludeApps || []);
+    const layers = Array.isArray(filterState.layers) ? new Set(filterState.layers) : null;
+    return new Set((state.apps || []).filter((item) =>
+      (!layers || layers.has(item.layer))
+      && (included ? included.has(item.app) : !excluded.has(item.app))).map((item) => item.app));
+  }
+
+  function appSetSignature() {
+    return JSON.stringify((state.apps || []).map((item) => [item.app, item.layer]));
+  }
+
+  function updateAppCounts() {
+    const counts = new Map((state.apps || []).map((row) => [row.app, row]));
+    for (const label of appsPopup.querySelectorAll('.log-app-option')) {
+      const row = counts.get(label.dataset.app);
+      const stat = label.querySelector('small');
+      if (row && stat) stat.textContent = `${row.count}${row.errors ? ` · ${row.errors} errors` : ''}`;
+    }
+  }
+
+  function renderAppsPopup({ preserve = false } = {}) {
+    const scrollTop = appsPopup.scrollTop;
+    const active = preserve && appsPopup.contains(document.activeElement)
+      ? {
+        key: document.activeElement.dataset.focusKey || '',
+        start: document.activeElement.selectionStart,
+        end: document.activeElement.selectionEnd,
+      }
+      : null;
+    appsPopup.replaceChildren();
+    const search = document.createElement('input');
+    search.type = 'search';
+    search.placeholder = 'Search applications';
+    search.value = appsSearch;
+    search.maxLength = 64;
+    search.setAttribute('aria-label', 'Search applications');
+    search.dataset.focusKey = 'search';
+    search.addEventListener('input', () => {
+      appsSearch = search.value.toLocaleLowerCase();
+      renderAppsPopup({ preserve: true });
+      const next = appsPopup.querySelector('[data-focus-key="search"]');
+      next?.focus();
+      next?.setSelectionRange(next.value.length, next.value.length);
+    });
+    const actions = document.createElement('div');
+    actions.className = 'log-popup-actions';
+    const all = document.createElement('button');
+    all.type = 'button';
+    all.textContent = 'All';
+    all.addEventListener('click', () => void applyFilter({
+      apps: undefined, excludeApps: undefined, layers: undefined,
+    }));
+    const none = document.createElement('button');
+    none.type = 'button';
+    none.textContent = 'None';
+    none.addEventListener('click', () => void applyFilter({
+      apps: [], excludeApps: undefined, layers: undefined,
+    }));
+    actions.append(all, none);
+    appsPopup.append(search, actions);
+    const selected = activeApps();
+    const allLayers = Object.keys(LAYER_NAMES);
+    const grouped = new Map(Object.keys(LAYER_NAMES).map((key) => [key, []]));
+    for (const app of state.apps || []) {
+      if (!app.app.toLocaleLowerCase().includes(appsSearch)) continue;
+      (grouped.get(app.layer) || grouped.get('other')).push(app);
+    }
+    for (const [layer, rows] of grouped) {
+      if (!rows.length) continue;
+      const heading = document.createElement('div');
+      heading.className = 'log-app-layer';
+      const layerInput = document.createElement('input');
+      layerInput.type = 'checkbox';
+      layerInput.checked = !Array.isArray(filterState.layers) || filterState.layers.includes(layer);
+      layerInput.setAttribute('aria-label', `Show ${LAYER_NAMES[layer]} layer`);
+      layerInput.dataset.focusKey = `layer:${layer}`;
+      layerInput.addEventListener('change', () => {
+        const next = new Set(Array.isArray(filterState.layers) ? filterState.layers : allLayers);
+        if (layerInput.checked) next.add(layer);
+        else next.delete(layer);
+        const layers = [...next];
+        void applyFilter({ layers: layers.length === allLayers.length ? undefined : layers });
+      });
+      const title = document.createElement('span');
+      title.textContent = LAYER_NAMES[layer] || LAYER_NAMES.other;
+      heading.append(layerInput, title);
+      appsPopup.appendChild(heading);
+      for (const row of rows) {
+        const label = document.createElement('label');
+        label.className = 'log-app-option';
+        label.dataset.app = row.app;
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = selected.has(row.app);
+        checkbox.dataset.focusKey = `app:${row.app}`;
+        checkbox.addEventListener('change', () => {
+          const changes = {};
+          if (Array.isArray(filterState.apps)) {
+            const next = new Set(filterState.apps);
+            if (checkbox.checked) next.add(row.app);
+            else next.delete(row.app);
+            changes.apps = [...next];
+            changes.excludeApps = undefined;
+          } else {
+            const next = new Set(filterState.excludeApps || []);
+            if (checkbox.checked) next.delete(row.app);
+            else next.add(row.app);
+            changes.excludeApps = next.size ? [...next] : undefined;
+          }
+          if (checkbox.checked && Array.isArray(filterState.layers)
+              && !filterState.layers.includes(row.layer)) {
+            changes.layers = [...new Set([...filterState.layers, row.layer])];
+          }
+          void applyFilter(changes);
+        });
+        const name = document.createElement('span');
+        name.textContent = row.app;
+        const stat = document.createElement('small');
+        stat.textContent = `${row.count}${row.errors ? ` · ${row.errors} errors` : ''}`;
+        const only = document.createElement('button');
+        only.type = 'button';
+        only.className = 'log-app-only';
+        only.textContent = 'Only';
+        only.dataset.focusKey = `only:${row.app}`;
+        only.addEventListener('click', () => void applyFilter({
+          apps: [row.app], excludeApps: undefined, layers: [row.layer],
+        }));
+        label.append(checkbox, name, stat, only);
+        appsPopup.appendChild(label);
+      }
+    }
+    renderedAppsSignature = appSetSignature();
+    renderedFilterSignature = JSON.stringify(filterState);
+    if (preserve) {
+      appsPopup.scrollTop = scrollTop;
+      if (active) {
+        const next = [...appsPopup.querySelectorAll('[data-focus-key]')]
+          .find((node) => node.dataset.focusKey === active.key);
+        next?.focus();
+        if (next instanceof HTMLInputElement && active.start !== null && active.start !== undefined) {
+          next.setSelectionRange(active.start, active.end);
+        }
+      }
+    }
+  }
+
+  async function applyFilter(changes) {
+    const next = { ...filterState };
+    for (const [key, value] of Object.entries(changes)) {
+      if (value === undefined) delete next[key];
+      else next[key] = value;
+    }
+    filterState = Object.fromEntries(Object.entries(next).map(([key, value]) => [
+      key, Array.isArray(value) ? [...value] : value,
+    ]));
+    try {
+      const result = await window.harbor.logFilter(record.id, filterState);
+      if (result?.ok === false) throw new Error(result.error || 'filter rejected');
+    } catch (error) {
+      filterState = { ...(state.filter || {}) };
+      if (!record.disposed) record.setLogStatus?.(`Filter was not changed: ${error.message}`, true);
+    }
+  }
+
+  async function loadNotes() {
+    if (!currentRecord()) return;
+    try {
+      const next = await window.harbor.logNotesState(record.id);
+      if (next?.ok && currentRecord()) {
+        setNoteMatcher(next);
+        renderNotesPopup();
+      }
+    } catch (error) {
+      if (!record.disposed) record.setLogStatus?.(`Notes could not be loaded: ${error.message}`, true);
+    }
+  }
+
+  async function editNotes(operation) {
+    try {
+      const result = await window.harbor.logNotesEdit(record.id, operation);
+      if (!result?.ok) throw new Error(result?.error || 'edit rejected');
+      await loadNotes();
+      return result;
+    } catch (error) {
+      if (!record.disposed) record.setLogStatus?.(`Notes were not changed: ${error.message}`, true);
+      return { ok: false, error: error.message };
+    }
+  }
+
+  function renderNotesPopup() {
+    notesPopup.replaceChildren();
+    const builtins = document.createElement('label');
+    builtins.className = 'log-notes-option';
+    const builtinsInput = document.createElement('input');
+    builtinsInput.type = 'checkbox';
+    builtinsInput.checked = noteState.builtinEnabled !== false;
+    builtinsInput.addEventListener('change', () => {
+      void editNotes({ op: 'builtin', enabled: builtinsInput.checked });
+    });
+    builtins.append(builtinsInput, document.createTextNode('Built-in protocol notes'));
+    notesPopup.appendChild(builtins);
+
+    const selector = document.createElement('select');
+    selector.setAttribute('aria-label', 'Active note set');
+    const noSet = document.createElement('option');
+    noSet.value = '';
+    noSet.textContent = 'No user set';
+    selector.appendChild(noSet);
+    for (const row of noteState.sets || []) {
+      const option = document.createElement('option');
+      option.value = row.name;
+      option.textContent = `${row.name}${row.broken ? ' (unreadable)' : ''}`;
+      option.disabled = row.broken === true;
+      selector.appendChild(option);
+    }
+    selector.value = noteState.activeSet || '';
+    selector.addEventListener('change', () => {
+      void editNotes({ op: 'set-use', name: selector.value || null });
+    });
+    notesPopup.appendChild(selector);
+
+    const actions = document.createElement('div');
+    actions.className = 'log-popup-actions';
+    const create = document.createElement('button');
+    create.type = 'button';
+    create.textContent = 'New set…';
+    create.addEventListener('click', () => void createSetDialog());
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.textContent = 'Open file…';
+    open.addEventListener('click', async () => {
+      try {
+        const result = await window.harbor.logNotesOpen(record.id);
+        if (!result?.ok) throw new Error(result?.error || 'open failed');
+      } catch (error) {
+        record.setLogStatus?.(`Notes file could not be opened: ${error.message}`, true);
+      }
+    });
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = 'Delete set…';
+    remove.disabled = !noteState.activeSet;
+    remove.addEventListener('click', () => void removeSetDialog());
+    actions.append(create, open, remove);
+    notesPopup.appendChild(actions);
+    const warning = document.createElement('small');
+    warning.className = 'log-notes-warning';
+    warning.textContent = (noteState.warnings || []).join(' · ');
+    if (warning.textContent) notesPopup.appendChild(warning);
+  }
+
+  function createSetDialog() {
+    const { dialog, form } = createDialog('Create note set');
+    const name = document.createElement('input');
+    name.maxLength = 48;
+    name.required = true;
+    name.autocomplete = 'off';
+    addField(form, 'Name', name);
+    const buttons = document.createElement('div');
+    buttons.className = 'log-dialog-actions';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.textContent = 'Cancel';
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.textContent = 'Create';
+    buttons.append(cancel, save);
+    form.appendChild(buttons);
+    const close = () => { dialog.close(); dialog.remove(); };
+    cancel.addEventListener('click', close);
+    save.addEventListener('click', async () => {
+      if (!name.value.trim()) return;
+      save.disabled = true;
+      if ((await editNotes({ op: 'set-create', name: name.value.trim() }))?.ok) {
+        await editNotes({ op: 'set-use', name: name.value.trim() });
+      }
+      close();
+    });
+    dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(); });
+    dialog.showModal();
+    name.focus();
+  }
+
+  function removeSetDialog() {
+    if (!noteState.activeSet) return;
+    const { dialog, form } = createDialog('Delete note set');
+    const message = document.createElement('p');
+    message.textContent = `Delete “${noteState.activeSet}” and its rules?`;
+    form.appendChild(message);
+    const buttons = document.createElement('div');
+    buttons.className = 'log-dialog-actions';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.textContent = 'Cancel';
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = 'Delete';
+    buttons.append(cancel, remove);
+    form.appendChild(buttons);
+    const close = () => { dialog.close(); dialog.remove(); };
+    cancel.addEventListener('click', close);
+    remove.addEventListener('click', async () => {
+      remove.disabled = true;
+      try {
+        const result = await window.harbor.logNotesRemoveSet(record.id, noteState.activeSet);
+        if (!result?.ok) throw new Error(result?.error || 'delete rejected');
+        await loadNotes();
+      } catch (error) {
+        record.setLogStatus?.(`Note set was not deleted: ${error.message}`, true);
+      }
+      close();
+    });
+    dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(); });
+    dialog.showModal();
+  }
+
+  function addNoteDialog(existing = null) {
+    const selection = existing ? '' : (term.getSelection?.() || '').replace(/\r?\n/g, ' ').trim();
+    const position = existing ? null : term.getSelectionPosition?.();
+    const entry = existing?.entry || (position ? lineProvider.entryAtRow(position.start.y) : null);
+    let selectedText = selection.slice(0, 160);
+    if (!existing && entry && selectedText) {
+      const prefix = new RegExp(`^${escLiteral(entry.app)}(?:\\[${escLiteral(entry.pid || '')}\\])?\\s+(?:\\[(?:EMERG|ALERT|CRIT|ERROR|WARN|NOTE|INFO|DEBUG)\\]\\s+)?`);
+      selectedText = selectedText.replace(prefix, '');
+    }
+    const editing = existing?.rule || null;
+    const { dialog, form } = createDialog(editing ? 'Edit log note' : 'Add log note');
+    const match = document.createElement('select');
+    for (const [value, label] of [['text', 'Literal text'], ['regex', 'Regular expression']]) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      match.appendChild(option);
+    }
+    const pattern = document.createElement('input');
+    pattern.maxLength = 512;
+    match.value = editing ? 'regex' : 'text';
+    pattern.value = editing?.pattern || selectedText;
+    const app = document.createElement('input');
+    app.maxLength = 64;
+    app.placeholder = 'Any application';
+    app.value = editing?.app || entry?.app || '';
+    const note = document.createElement('input');
+    note.maxLength = 160;
+    note.placeholder = 'What is happening?';
+    note.value = editing?.note || '';
+    const color = document.createElement('input');
+    color.type = 'color';
+    color.value = noteColorToCss(editing?.color, getPalette()) || '#50fa7b';
+    addField(form, 'Match', match);
+    addField(form, 'Pattern', pattern);
+    addField(form, 'Application', app);
+    addField(form, 'Note', note);
+    addField(form, 'Color', color);
+    const error = document.createElement('small');
+    error.className = 'log-dialog-error';
+    error.hidden = true;
+    form.appendChild(error);
+    const buttons = document.createElement('div');
+    buttons.className = 'log-dialog-actions';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.textContent = 'Cancel';
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.textContent = editing ? 'Save note' : 'Add note';
+    let remove = null;
+    if (editing) {
+      remove = document.createElement('button');
+      remove.type = 'button';
+      remove.textContent = 'Delete';
+      buttons.append(cancel, remove, save);
+    } else {
+      buttons.append(cancel, save);
+    }
+    form.appendChild(buttons);
+    const close = () => { dialog.close(); dialog.remove(); };
+    cancel.addEventListener('click', close);
+    save.addEventListener('click', async () => {
+      const fields = {
+        pattern: match.value === 'text' ? escLiteral(pattern.value) : pattern.value,
+        flags: editing ? editing.flags : 'iu',
+        note: note.value,
+        color: color.value,
+        priority: editing?.priority ?? 50,
+      };
+      if (app.value.trim()) fields.app = app.value.trim();
+      else if (editing) fields.app = undefined;
+      save.disabled = true;
+      const operation = editing
+        ? { op: 'note-update', ruleId: editing.id, fields }
+        : { op: 'note-add', rule: { enabled: true, ...fields } };
+      const result = await editNotes(operation);
+      if (result?.ok) close();
+      else {
+        save.disabled = false;
+        error.textContent = result?.error || 'The note was rejected.';
+        error.hidden = false;
+      }
+    });
+    remove?.addEventListener('click', async () => {
+      if (!window.confirm(`Delete this rule from “${noteState.activeSet}”?`)) return;
+      remove.disabled = true;
+      const result = await editNotes({ op: 'note-remove', ruleId: editing.id });
+      if (result?.ok) close();
+      else {
+        remove.disabled = false;
+        error.textContent = result?.error || 'The note was rejected.';
+        error.hidden = false;
+      }
+    });
+    dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(); });
+    dialog.showModal();
+    pattern.focus();
+  }
+
+  appsButton.addEventListener('click', () => {
+    appsPopup.hidden = !appsPopup.hidden;
+    notesPopup.hidden = true;
+    if (!appsPopup.hidden) renderAppsPopup();
+  });
+  notesButton.addEventListener('click', () => {
+    notesPopup.hidden = !notesPopup.hidden;
+    appsPopup.hidden = true;
+    if (!notesPopup.hidden) void loadNotes();
+  });
+  addNoteButton.addEventListener('click', addNoteDialog);
+  pauseButton.addEventListener('click', async () => {
+    try {
+      const result = await window.harbor.logPause(record.id, !state.paused);
+      if (result?.ok === false) throw new Error(result.error || 'pause rejected');
+    } catch (error) {
+      record.setLogStatus?.(`Pause state was not changed: ${error.message}`, true);
+    }
+  });
+  level.addEventListener('change', () => {
+    void applyFilter({ level: level.value === '' ? undefined : Number(level.value) });
+  });
+  text.addEventListener('input', () => {
+    clearTimeout(filterTimer);
+    filterTimer = setTimeout(() => {
+      filterTimer = null;
+      void applyFilter({ text: text.value || undefined });
+    }, 150);
+  });
+  text.addEventListener('blur', () => {
+    if (filterTimer === null) text.value = state.filter?.text || '';
+  });
+
+  const unsubs = [
+    window.harbor.onLogBatch(record.id, receiveBatch),
+    window.harbor.onLogsState(record.id, (next) => {
+      state = { ...state, ...next };
+      level.value = Number.isInteger(state.filter?.level) ? String(state.filter.level) : '';
+      const textPending = filterTimer !== null || document.activeElement === text;
+      const incomingFilter = { ...(state.filter || {}) };
+      if (textPending) incomingFilter.text = text.value || undefined;
+      filterState = incomingFilter;
+      if (!textPending) text.value = state.filter?.text || '';
+      pauseButton.textContent = state.paused ? 'Resume' : 'Pause';
+      updateCount();
+      if (!appsPopup.hidden) {
+        const appsSignature = appSetSignature();
+        const filterSignature = JSON.stringify(filterState);
+        if (appsSignature !== renderedAppsSignature || filterSignature !== renderedFilterSignature) {
+          renderAppsPopup({ preserve: true });
+        } else {
+          updateAppCounts();
+        }
+      }
+    }),
+    window.harbor.onLogsNotesChanged(record.id, () => void loadNotes()),
+  ];
+
+  return {
+    element: root,
+    lineProvider,
+    refresh() {
+      noteCache.clear();
+      record.terminalGutter?.refresh();
+    },
+    refreshTheme() {
+      noteCache.clear();
+      record.terminalGutter?.refresh();
+    },
+    async open(ticket = null) {
+      if (opened) {
+        generation += 1;
+        writeQueue = [];
+        pendingAcks.clear();
+        clearRendered();
+        term.reset();
+        record.terminalGutter?.reset();
+      }
+      const result = await window.harbor.openLogSession(record.id, record.request.sourceId, ticket);
+      if (!result?.ok) throw new Error(result?.error || 'Log Viewer could not be opened');
+      opened = true;
+      record.agentControl = 'logs';
+      record.takeoverActive = result.takeover === true;
+      state = { ...state, ...(result.state || {}) };
+      updateCount();
+      await loadNotes();
+      return result;
+    },
+    async reconnect() {
+      generation += 1;
+      writeQueue = [];
+      pendingAcks.clear();
+      clearRendered();
+      term.reset();
+      record.exited = false;
+      record.sessionReady = false;
+      return this.open(null);
+    },
+    exit() {
+      record.exited = true;
+      record.sessionReady = false;
+      sourceStatus.textContent = 'disconnected';
+    },
+    dispose() {
+      disposed = true;
+      clearTimeout(filterTimer);
+      for (const unsub of unsubs) { try { unsub(); } catch { /* gone */ } }
+      clearRendered();
+      root.remove();
+      appsPopup.remove();
+      notesPopup.remove();
+    },
+  };
+}
+
+export { renderEntry as renderLogEntry, escLiteral as escapeLogPattern };

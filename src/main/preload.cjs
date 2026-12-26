@@ -47,6 +47,18 @@ contextBridge.exposeInMainWorld('harbor', {
   platform: process.platform,
   createSession: (id, request, agentInspect) => ipcRenderer.invoke(IPC.SESSION_CREATE, id, request,
     agentInspect === true && navigator.userActivation?.isActive === true),
+  openLogSession: (id, sourceId, ticket = null) => ipcRenderer.invoke(IPC.LOG_OPEN, id, sourceId, ticket),
+  logAck: (id, batchId) => ipcRenderer.invoke(IPC.LOG_ACK, id, batchId),
+  logFilter: (id, filter) => ipcRenderer.invoke(IPC.LOG_FILTER, id, filter),
+  logPause: (id, paused) => ipcRenderer.invoke(IPC.LOG_PAUSE, id, paused),
+  logNotesState: (id, set) => ipcRenderer.invoke(IPC.LOG_NOTES_STATE, id, set),
+  logNotesEdit: (id, operation) => ipcRenderer.invoke(IPC.LOG_NOTES_EDIT, id, operation),
+  logNotesRemoveSet: (id, name) => navigator.userActivation?.isActive
+    ? ipcRenderer.invoke(IPC.LOG_NOTES_REMOVE_SET, id, name)
+    : Promise.reject(new Error('Deleting a note set requires a user gesture')),
+  logNotesOpen: (id) => navigator.userActivation?.isActive
+    ? ipcRenderer.invoke(IPC.LOG_NOTES_OPEN, id)
+    : Promise.reject(new Error('Opening notes requires a user gesture')),
   write: (id, data) => ipcRenderer.invoke(IPC.SESSION_WRITE, id, data),
   scheduledWrite: (id, data) => ipcRenderer.invoke(IPC.SESSION_SCHEDULED_WRITE, id, data),
   // Local agent bridge: toggle + sanitized state; the connection token
@@ -114,6 +126,15 @@ contextBridge.exposeInMainWorld('harbor', {
   autoLog: (action) => ipcRenderer.invoke(IPC.SESSION_AUTO_LOG, action),
   scpTransfer: (id, action, remotePath) => ipcRenderer.invoke(IPC.SFTP_TRANSFER, id, action, remotePath),
   onLogState: (id, cb) => subscribe(IPC.SESSION_LOGSTATE, id, cb),
+  onLogBatch: (id, cb) => subscribe(IPC.LOG_BATCH, id, cb),
+  onLogsState: (id, cb) => subscribe(IPC.LOG_STATE, id, cb),
+  onLogsNotesChanged: (id, cb) => subscribe(IPC.LOG_NOTES_CHANGED, id, cb),
+  onLogOpenRequest: (cb) => {
+    if (typeof cb !== 'function') throw new Error('callback required');
+    const receive = (_event, sourceId, ticket) => cb(sourceId, ticket);
+    ipcRenderer.on(IPC.LOG_OPEN_REQUEST, receive);
+    return () => ipcRenderer.removeListener(IPC.LOG_OPEN_REQUEST, receive);
+  },
   listSerialPorts: () => ipcRenderer.invoke(IPC.SERIAL_LIST),
   sendSerialPassword: (id, token, revision, entryId) => navigator.userActivation.isActive
     ? ipcRenderer.invoke(IPC.SERIAL_PASSWORD, id, token, revision, entryId)

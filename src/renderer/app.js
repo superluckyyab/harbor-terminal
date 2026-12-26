@@ -29,6 +29,7 @@ import {
 import { copyHostValue, outlineCommandsForExport } from './context-actions.mjs';
 import { attachTerminalGutter } from './terminal-gutter.mjs';
 import { createTerminalHighlighter } from './terminal-highlighter.js';
+import { createLogViewer } from './log-viewer.mjs';
 import { createTypedCommandRecorder } from './typed-outline.mjs';
 import { wireTerminalHints } from './terminal-hints.mjs';
 import { createAgentSentView } from './agent-sent-view.mjs';
@@ -151,6 +152,7 @@ const ctxChip = $('ctx-chip');
 const ctxTarget = $('ctx-target');
 const ctxRail = document.querySelector('.ctx-rail');
 const ctxTimeGutter = $('ctx-time-gutter');
+const ctxNotesToggle = $('ctx-notes-toggle');
 const measureTimeBtn = $('btn-measure-time');
 const reconnectBtn = $('btn-reconnect');
 const ctxTakeover = $('ctx-takeover');
@@ -185,6 +187,13 @@ let activeId = null;
 let splitSecondaryId = null;
 let terminalGutterEnabled = false;
 let terminalTimeMeasuring = false;
+const LOG_GUTTER_KEY = 'harbor.logs.gutter.v1';
+let logGutterPrefs = (() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LOG_GUTTER_KEY) || 'null');
+    return { time: raw?.time !== false, notes: raw?.notes !== false };
+  } catch { return { time: true, notes: true }; }
+})();
 let splitEnabled = false;
 let splitDirection = 'columns'; // 'columns' side-by-side | 'rows' stacked
 let bottomActiveId = null;
@@ -2069,6 +2078,7 @@ function powerShellRequest(request) {
 }
 
 function requestAgentControl(request) {
+  if (request?.type === 'logs') return 'logs';
   if (request?.type === 'ssh' && request?.sshClient === 'builtin') return 'ssh';
   if (powerShellRequest(request)) return 'powershell';
   if (request?.type === 'serial') return 'serial';
@@ -2098,6 +2108,9 @@ function updateCtxRow() {
     reconnectBtn.disabled = true;
     ctxTakeover.hidden = true;
     takeoverBtn.hidden = true;
+    ctxNotesToggle.hidden = true;
+    measureTimeBtn.hidden = false;
+    ctxTimeGutter.checked = terminalGutterEnabled;
     return;
   }
   if (ctxChip.textContent !== t.kind) ctxChip.textContent = t.kind;
@@ -2105,6 +2118,11 @@ function updateCtxRow() {
   const address = ctxLabel(t.request, t.nameSpan.textContent);
   if (ctxTarget.textContent !== address) ctxTarget.textContent = address;
   reconnectBtn.disabled = !t.exited;
+  const isLogs = t.kind === 'logs';
+  ctxNotesToggle.hidden = !isLogs;
+  measureTimeBtn.hidden = isLogs;
+  ctxTimeGutter.checked = isLogs ? t.logTimeEnabled === true : terminalGutterEnabled;
+  if (isLogs) ctxNotesToggle.querySelector('input').checked = t.notesColumnEnabled === true;
   // dsh takeover controls live on this same row for built-in SSH, Windows
   // PowerShell, and Serial panes. Main still re-verifies the exact resolved
   // transport/executable before accepting the grant.
@@ -2233,7 +2251,7 @@ function senderTargetRecord() {
   if (senderTargetId === null) return null;
   const t = centerTabs.get(senderTargetId) ?? bottomTabs.get(senderTargetId);
   if (t && !t.disposed && t.sessionReady && !t.exited
-    && t.kind !== 'tunnel' && !t.localMode) return t;
+    && t.kind !== 'tunnel' && !t.localMode && !t.readOnly) return t;
   return null;
 }
 
@@ -2400,6 +2418,27 @@ function reconnectTab(id) {
   });
 }
 
+function canOpenLogViewer(record) {
+  return Boolean(record && !record.disposed && !record.exited && record.sessionReady
+    && record.kind === 'ssh' && record.request?.sshClient === 'builtin');
+}
+
+function openLogViewer(source, ticket = null) {
+  if (!canOpenLogViewer(source)) {
+    setStatus('Open Log Viewer from a connected built-in SSH tab.', true);
+    return null;
+  }
+  const host = source.request.host || source.title || 'SSH';
+  const request = {
+    type: 'logs',
+    sourceId: source.id,
+    host: source.request.host,
+    user: source.request.user,
+    port: source.request.port,
+  };
+  return createTab(request, `Logs: ${host}`, 'center', { logTicket: ticket });
+}
+
 async function offerSerialPassword(record, afterSave = false) {
   const token = record.serialToken;
   const current = () => record.serialToken === token && !record.disposed && record.sessionReady
@@ -2456,7 +2495,8 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     return null;
   }
   const id = crypto.randomUUID().replace(/-/g, '');
-  const networkTab = zone === 'center' && ['ssh', 'sftp', 'tcp', 'telnet'].includes(request.type);
+  const isLogs = request.type === 'logs';
+  const networkTab = zone === 'center' && ['ssh', 'sftp', 'tcp', 'telnet', 'logs'].includes(request.type);
   const parentEl = zone === 'bottom' ? bottomAreaEl : areaEl;
   const listEl = zone === 'bottom' ? bottomTabsEl : tabsEl;
 
@@ -2495,9 +2535,9 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   trigBanner.className = 'trig-banner';
   trigBanner.hidden = true;
   pane.appendChild(trigBanner);
-  const agentSentView = request.type === 'tunnel' ? null : createAgentSentView(document);
+  const agentSentView = ['tunnel', 'logs'].includes(request.type) ? null : createAgentSentView(document);
   const initialAgentControl = requestAgentControl(request);
-  const supportsAgentResults = initialAgentControl !== null;
+  const supportsAgentResults = ['ssh', 'powershell', 'serial'].includes(initialAgentControl);
   const agentResultView = supportsAgentResults
     ? createAgentResultView(document, { autoOpen: zone !== 'bottom' })
     : null;
@@ -2533,6 +2573,8 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     fontSize: terminalFontSize,
     lineHeight: 1.25,
     cursorBlink: true,
+    disableStdin: isLogs,
+    ...(isLogs ? { scrollback: 10000 } : {}),
     theme: THEMES[currentTheme].term,
   });
   const fit = new FitAddon();
@@ -2543,7 +2585,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
 
   const record = {
     id, term, fit, search, pane, termHost, banner, syncBanner, lmBanner, li, tabBtn, nameSpan,
-    localMode: false, readOnly: false, ggPending: false, sendTrigger: null, trigBanner,
+    localMode: false, readOnly: isLogs, ggPending: false, sendTrigger: null, trigBanner,
     title: uiOpts.displayTitle || title, request,
     duplicateBase: uiOpts.duplicateBase || null,
     kind: request.type, zone,
@@ -2554,9 +2596,23 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     agentControl: initialAgentControl,
     takeoverActive: false,
   };
+  if (isLogs) {
+    record.logTimeEnabled = logGutterPrefs.time;
+    record.notesColumnEnabled = logGutterPrefs.notes;
+    record.setLogStatus = setStatus;
+    record.logViewer = createLogViewer({
+      record, pane, term, getPalette: () => THEMES[currentTheme].term,
+    });
+    record.cleanupFns.push(() => record.logViewer.dispose());
+  }
   if (zone === 'center') {
-    record.terminalGutter = attachTerminalGutter(term, termHost, terminalGutterEnabled);
-    record.terminalGutter.setMeasuring(terminalTimeMeasuring);
+    const gutterEnabled = isLogs
+      ? record.logTimeEnabled || record.notesColumnEnabled
+      : terminalGutterEnabled;
+    record.terminalGutter = attachTerminalGutter(term, termHost, gutterEnabled, {
+      lineProvider: record.logViewer?.lineProvider || null,
+    });
+    record.terminalGutter.setMeasuring(isLogs ? false : terminalTimeMeasuring);
     record.cleanupFns.push(() => record.terminalGutter.dispose());
   }
   record.terminalHighlighter = createTerminalHighlighter({
@@ -2577,7 +2633,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       record.cleanupFns.push(() => { if (record.shellOutline) record.shellOutline.dispose(); });
     } catch { record.shellOutline = null; }
   }
-  if (record.kind !== 'tunnel') {
+  if (!['tunnel', 'logs'].includes(record.kind)) {
     try {
       record.typedOutline = createTypedCommandRecorder({
         term,
@@ -2661,7 +2717,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       }
     }));
   }
-  if (record.kind !== 'tunnel') {
+  if (!['tunnel', 'logs'].includes(record.kind)) {
     try {
       record.cleanupFns.push(window.harbor.onAgentSent(id, (text) => {
         if (!record.disposed && !record.exited && record.sessionReady
@@ -2762,11 +2818,12 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       if (record.accountArm) record.accountArm.stop();
       record.exited = true;
       record.sessionReady = false;
+      record.logViewer?.exit();
       record.logActive = false;
       record.serialToken = null;
       record.typedOutline?.altScreen();
       hints.reset();
-      if (networkTab) {
+      if (networkTab && !isLogs) {
         // A dead full-screen program cannot restore the normal buffer itself.
         term.write('\x1b[?47l\x1b[!p\x1b[?2004l');
       }
@@ -2780,7 +2837,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       cancelSendTrigger(record);
       cancelSenderJobFor(id); // a dead target can't accept more paced writes
       console.info('[harbor-terminal] session exit', id, exitCode);
-      term.write(`\r\n\x1b[90m[process exited: code ${exitCode}${signal ? `, signal ${signal}` : ''}]\x1b[0m\r\n`);
+      if (!isLogs) term.write(`\r\n\x1b[90m[process exited: code ${exitCode}${signal ? `, signal ${signal}` : ''}]\x1b[0m\r\n`);
       setStatus(`${record.title} exited (${exitCode}).`);
       nameSpan.textContent = `${record.displayTitle || record.spawnLabel || record.title} (exited)`;
       if (zone === 'center' && record.request) {
@@ -3040,7 +3097,9 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     () => sshAuth.close(id, null),
   );
   async function startConnection() {
-    const result = await window.harbor.createSession(id, request);
+    const result = isLogs
+      ? await record.logViewer.open(uiOpts.logTicket || null)
+      : await window.harbor.createSession(id, request);
     if (record.disposed) {
       window.harbor.close(id).catch(() => {});
       return;
@@ -3049,13 +3108,16 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       record.sshRecovering = result.recovering === true;
       record.sessionReady = !record.sshRecovering;
       record.modemCapable = result.canModem === true;
-      record.agentControl = result.agentControl || null;
+      record.agentControl = result.agentControl || (isLogs ? 'logs' : null);
+      record.takeoverActive = result.takeover === true;
       refreshDropTargets();
       if (record.accountFlush) record.accountFlush();
       record.spawnLabel = result.label || null;
       record.title = record.displayTitle || result.label || title;
       nameSpan.textContent = record.title;
-      setStatus(record.sshRecovering
+      setStatus(isLogs
+        ? `${title} streaming logs.`
+        : record.sshRecovering
         ? `${result.label || title}: reconnecting…`
         : request.sshClient === 'builtin'
           ? `${result.label || title} connected.`
@@ -3063,8 +3125,10 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
             ? `${result.label || title} started (awaiting login).`
             : `${result.label || title} started.`
       );
-      saveSuccessfulSessionProfile(record);
-      recordRecentSession(record);
+      if (!isLogs) {
+        saveSuccessfulSessionProfile(record);
+        recordRecentSession(record);
+      }
       // These autosaves are important enough to prefer durability over a
       // momentary connect-path delay: wait for the serial queue, bounded so
       // a stuck disk/IPC write cannot hold the terminal UI hostage.
@@ -3079,6 +3143,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     record.accountArm?.stop();
     record.exited = true;
     record.sessionReady = false;
+    record.logViewer?.exit();
     record.typedOutline?.altScreen();
     nameSpan.textContent = record.title + ' (disconnected)';
     banner.querySelector('.banner-title').textContent = 'Connection failed';
@@ -3095,7 +3160,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     record.exited = false;
     banner.hidden = true;
     nameSpan.textContent = record.title + ' (connecting)';
-    term.write('\r\n\x1b[90m[reconnecting…]\x1b[0m\r\n');
+    if (!record.logViewer) term.write('\r\n\x1b[90m[reconnecting…]\x1b[0m\r\n');
     refreshDocks();
     try {
       await startConnection();
@@ -3381,7 +3446,7 @@ function activeTerm() {
 // ---------- Local Mode (per tab, read-only browsing; never persisted) ----------
 
 function setLocalMode(record, on) {
-  if (!record || record.disposed || record.zone !== 'center') return;
+  if (!record || record.disposed || record.zone !== 'center' || record.kind === 'logs') return;
   if (on) {
     record.localMode = true;
     refreshDropTargets();
@@ -3723,7 +3788,8 @@ function showTerminalMenu(t, e) {
     { label: 'Select All', action: () => { try { t.term.selectAll(); t.term.focus(); } catch { /* gone */ } } },
     'sep',
     { label: 'Rename…', action: () => void renameTabRecord(t) },
-    { label: 'Duplicate', disabled: t.kind === 'tunnel', action: () => duplicateTabRecord(t) },
+    { label: 'Open Log Viewer', disabled: !canOpenLogViewer(t), action: () => openLogViewer(t) },
+    { label: 'Duplicate', disabled: ['tunnel', 'logs'].includes(t.kind), action: () => duplicateTabRecord(t) },
     { label: 'Reconnect', disabled: !(t.zone === 'center' && t.exited), action: () => reconnectTab(t.id) },
     { label: 'Properties…', action: () => showTerminalProperties(t) },
     'sep',
@@ -4205,8 +4271,10 @@ async function renameActiveTab() {
 
 function duplicateTabRecord(t) {
   if (!t || t.disposed || !t.request) { setStatus('No live tab to duplicate.', true); return; }
-  if (t.request.type === 'tunnel') {
-    setStatus('Tunnels cannot be duplicated — each would bind the same port.', true);
+  if (['tunnel', 'logs'].includes(t.request.type)) {
+    setStatus(t.request.type === 'logs'
+      ? 'Log Viewer tabs cannot be duplicated.'
+      : 'Tunnels cannot be duplicated — each would bind the same port.', true);
     return;
   }
   const base = t.duplicateBase || t.displayTitle || t.title;
@@ -4222,10 +4290,10 @@ function duplicateActiveTab() {
 
 function saveWorkspace() {
   try {
-    // Tunnels are never serialized — a restore would rebind the same port.
+    // Tunnels and Log Viewer feeds cannot be restored as independent sessions.
     const ids = [...centerTabs.keys()].filter((id) => {
       const t = centerTabs.get(id);
-      return t && !t.disposed && t.request && t.request.type !== 'tunnel';
+      return t && !t.disposed && t.request && !['tunnel', 'logs'].includes(t.request.type);
     });
     const skipped = centerTabs.size - ids.length;
     const tabs = ids.map((id) => {
@@ -4245,7 +4313,7 @@ function saveWorkspace() {
       },
     });
     localStorage.setItem(WORKSPACE_STORAGE_KEY, json);
-    const suffix = skipped > 0 ? ` (${skipped} tunnel${skipped === 1 ? '' : 's'} skipped)` : '';
+    const suffix = skipped > 0 ? ` (${skipped} transient tab${skipped === 1 ? '' : 's'} skipped)` : '';
     setStatus(`Workspace saved${suffix} — ${tabs.length} tab${tabs.length === 1 ? '' : 's'}.`);
   } catch (err) {
     setStatus(`Workspace not saved: ${err.message}`, true);
@@ -4332,6 +4400,7 @@ async function restoreWorkspace() {
 const PALETTE_ACTIONS = [
   ['New Session…', 'newSession', '⌘N'],
   ['New Local Tab', 'newLocalTab'],
+  ['Open Log Viewer', 'openLogViewer'],
   ['Find in Current Terminal', 'find'],
   ['Rename Active Tab…', 'renameTab'],
   ['Duplicate Active Tab', 'duplicateTab'],
@@ -4499,6 +4568,7 @@ function applyTheme(key, { announce = true } = {}) {
   currentTheme = k;
   for (const [, tab] of centerTabs) tab.terminalHighlighter?.refresh();
   for (const [, tab] of bottomTabs) tab.terminalHighlighter?.refresh();
+  for (const [, tab] of centerTabs) tab.logViewer?.refreshTheme();
   try { localStorage.setItem(THEME_STORAGE_KEY, k); } catch { /* storage unavailable */ }
   if (announce) setStatus(`Theme: ${t.name}`);
 }
@@ -4568,6 +4638,7 @@ function openScpDialog() {
 const menuActions = {
   newSession: () => openModal(),
   newLocalTab: () => createTab({ type: 'local' }, 'local'),
+  openLogViewer: () => openLogViewer(centerTabs.get(activeId)),
   splitColumns: () => setSplit(true, 'columns'),
   splitRows: () => setSplit(true, 'rows'),
   splitClose: () => setSplit(false),
@@ -4811,6 +4882,8 @@ const MENUS = [
   ]],
   ['Tool', [
     ['Refresh Serial Devices', 'refreshSerial'],
+    ['sep'],
+    ['Open Log Viewer', 'openLogViewer'],
     ['sep'],
     ['Tunnels…', 'tunnels', '⌘⇧U'],
     ['Modem Transfer…', 'modemTransfer'],
@@ -5546,18 +5619,45 @@ ctxChip.addEventListener('contextmenu', contextCopyMenu);
 ctxTarget.addEventListener('contextmenu', contextCopyMenu);
 document.addEventListener('keydown', copyContextSelectionOnKey, true);
 ctxTimeGutter.addEventListener('change', () => {
-  terminalGutterEnabled = ctxTimeGutter.checked;
-  if (!terminalGutterEnabled) {
-    terminalTimeMeasuring = false;
-    measureTimeBtn.setAttribute('aria-pressed', 'false');
+  const active = centerTabs.get(activeId);
+  if (active?.kind === 'logs') {
+    logGutterPrefs.time = ctxTimeGutter.checked;
+    try { localStorage.setItem(LOG_GUTTER_KEY, JSON.stringify(logGutterPrefs)); } catch { /* private mode */ }
+    for (const record of centerTabs.values()) {
+      if (record.kind !== 'logs') continue;
+      record.logTimeEnabled = logGutterPrefs.time;
+      record.terminalGutter?.setEnabled(record.logTimeEnabled || record.notesColumnEnabled);
+      record.terminalGutter?.refresh();
+    }
+  } else {
+    terminalGutterEnabled = ctxTimeGutter.checked;
+    if (!terminalGutterEnabled) {
+      terminalTimeMeasuring = false;
+      measureTimeBtn.setAttribute('aria-pressed', 'false');
+    }
+    for (const t of centerTabs.values()) {
+      if (t.kind === 'logs') continue;
+      t.terminalGutter?.setEnabled(terminalGutterEnabled);
+      t.terminalGutter?.setMeasuring(terminalTimeMeasuring);
+    }
   }
-  for (const t of centerTabs.values()) {
-    t.terminalGutter?.setEnabled(terminalGutterEnabled);
-    t.terminalGutter?.setMeasuring(terminalTimeMeasuring);
+  layoutPanes();
+});
+ctxNotesToggle.querySelector('input').addEventListener('change', (event) => {
+  const active = centerTabs.get(activeId);
+  if (!active || active.kind !== 'logs') return;
+  logGutterPrefs.notes = event.currentTarget.checked;
+  try { localStorage.setItem(LOG_GUTTER_KEY, JSON.stringify(logGutterPrefs)); } catch { /* private mode */ }
+  for (const record of centerTabs.values()) {
+    if (record.kind !== 'logs') continue;
+    record.notesColumnEnabled = logGutterPrefs.notes;
+    record.terminalGutter?.setEnabled(record.logTimeEnabled || record.notesColumnEnabled);
+    record.terminalGutter?.refresh();
   }
   layoutPanes();
 });
 measureTimeBtn.addEventListener('click', () => {
+  if (centerTabs.get(activeId)?.kind === 'logs') return;
   terminalTimeMeasuring = !terminalTimeMeasuring;
   if (terminalTimeMeasuring && !ctxTimeGutter.checked) ctxTimeGutter.click();
   measureTimeBtn.setAttribute('aria-pressed', terminalTimeMeasuring ? 'true' : 'false');
@@ -6232,6 +6332,14 @@ function syncAgentState() {
   }).catch(() => {});
 }
 window.harbor.onAgentChanged?.(syncAgentState);
+window.harbor.onLogOpenRequest?.((sourceId, ticket) => {
+  const source = centerTabs.get(sourceId);
+  if (!canOpenLogViewer(source)) {
+    setStatus('dsh requested a Log Viewer for a source tab that is no longer connected.', true);
+    return;
+  }
+  void openLogViewer(source, ticket);
+});
 window.harbor.onHighlightChanged?.(() => { void reloadHighlightRules(); });
 syncAgentState(); // Local CLI may have started before this listener existed
 

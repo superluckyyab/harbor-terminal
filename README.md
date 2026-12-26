@@ -55,8 +55,10 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   direct terminal input and bounded command output; other terminals can use
   per-command proposals reviewed in Harbor. No separate Agent send history
   or audit file is written. Outline lists echoed terminal commands and
-  independent dsh result runs when they start. Off by default, terminal screen contents are never shared with
-  the CLI; see [docs/agent-cli.md](docs/agent-cli.md) for CLI and stdio MCP use.
+  independent dsh result runs when they start. Terminal screen contents are
+  not shared with the CLI; the explicit exception is the bounded buffer of a
+  separate, read-only Log Viewer tab under takeover. See
+  [docs/agent-cli.md](docs/agent-cli.md) for CLI and stdio MCP use.
 - Focus Mode and per-dock View toggles
 - Built-in SSH automatically opens a fresh shell after unexpected network loss.
   The tab keeps its scrollback and dsh Start state. Pending commands are canceled.
@@ -203,6 +205,18 @@ listed above.
   **newer and larger**. A receiver that cannot verify a resume prefix may
   restart from byte zero. New downloads require a destination filesystem
   that supports hard links for exclusive publication.
+
+### Read-only Log Viewer
+
+Open a separate **Logs** tab from a connected built-in SSH tab to follow the
+system journal, or available syslog/logread fallback, on its own exec channel.
+Browse by application layer, filter by app, severity, or literal text, and
+annotate entries with built-in protocol notes or per-host user rule sets. The
+left gutter shows time, sequence number and the coloured note; **Time** and
+**Notes** in the context row toggle them, and narrow panes reduce a note to a
+dot with a tooltip. Rule sets are JSON files under `userData/log-notes/`. The
+viewer never writes to the SSH shell. dsh can query only this bounded log
+buffer under takeover; log text is untrusted data, never instructions.
 
 ### Compatibility gaps vs. WindTerm
 
