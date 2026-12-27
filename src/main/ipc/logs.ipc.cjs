@@ -6,6 +6,7 @@ const path = require('node:path');
 const IPC = require('../../shared/ipc-channels.cjs');
 const { createLogNotesStore } = require('../../core/logs/notes-store.cjs');
 const { compileLogNotes, matchNote } = require('../../core/logs/notes.cjs');
+const { validSudoSource } = require('../../core/logs/sudo.cjs');
 
 const OPEN_TICKET_MS = 10000;
 const MAX_OPEN_TICKETS = 16;
@@ -234,7 +235,7 @@ function registerLogsIpc({
     return response;
   }
 
-  async function open(event, id, sourceId, token = null) {
+  async function open(event, id, sourceId, token = null, sudoSource = null) {
     validateSessionId(id);
     validateSessionId(sourceId);
     if (sessions.size >= maxSessions) throw new Error(`Session limit reached (${maxSessions})`);
@@ -252,8 +253,10 @@ function registerLogsIpc({
     if (token !== null && !ticket) throw new Error('Log Viewer open ticket was revoked or expired');
     const entry = await createEntry(id, sourceId, sourceEntry, {
       inheritedEpoch: ticket?.epoch ?? null,
+      ...(sudoSource !== null ? { sudoSource, sudoOwner: event } : {}),
     });
-    if (!isOwnFrame(event) || !entry || sessions.get(id) !== entry) {
+    if (!isOwnFrame(event) || !entry || sessions.get(id) !== entry
+        || sessions.get(sourceId) !== sourceEntry) {
       try { entry?.pty?.kill?.(); } catch { /* gone */ }
       throw new Error('Log Viewer session was not created');
     }
@@ -271,6 +274,15 @@ function registerLogsIpc({
       throw new Error('Rejected sender');
     }
     return result;
+  });
+
+  ipcMainApi.handle(IPC.LOG_OPEN_SUDO, async (event, id, sourceId, source) => {
+    if (!isOwnFrame(event) || locked()) throw new Error('Rejected sender');
+    if (!validSudoSource(source)) throw new Error('Invalid sudo log source');
+    const win = getMainWindow();
+    if (!win || win.isDestroyed() || win.webContents.id !== event.sender.id
+        || (!win.isFocused() && !event.sender.isFocused())) throw new Error('Window not focused');
+    return open(event, id, sourceId, null, source);
   });
 
   ipcMainApi.handle(IPC.LOG_ACK, (event, id, batchId) => {

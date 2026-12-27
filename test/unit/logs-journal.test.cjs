@@ -147,15 +147,14 @@ test('source command falls back to logread and marks an unavailable source', {
       '#!/bin/sh',
       `if [ "$1" = "--help" ]; then printf "%s\\\\n" ${JSON.stringify(help)}; exit 0; fi`,
       `printf "%s\\\\n" "$*" >> "${argsFile}"`,
-      'printf "router log\\\\n"',
+      `if [ "$#" = 0 ]; then echo old; echo recent; else echo 'router log'; fi`,
       '',
     ].join('\n'), { mode: 0o700 });
     await fsp.chmod(logread, 0o700);
   };
   await writeLogread('Usage: logread -f');
   const env = { ...process.env, PATH: bin };
-  await fsp.writeFile(path.join(bin, 'tail'), '#!/bin/sh\nprintf "router log\\\\n"\n', { mode: 0o700 });
-  await fsp.chmod(path.join(bin, 'tail'), 0o700);
+  await fsp.symlink('/usr/bin/tail', path.join(bin, 'tail'));
   const fallback = spawnSync('/bin/sh', ['-c', buildSourceCommand()], {
     encoding: 'utf8',
     env: { ...process.env, PATH: bin },
@@ -174,12 +173,26 @@ test('source command falls back to logread and marks an unavailable source', {
   assert.match((await fsp.readFile(argsFile, 'utf8')).trim(), /^-f -l 12$/);
   await fsp.writeFile(argsFile, '');
   await writeLogread('Usage: logread -f');
-  const busyBox = spawnSync('/bin/sh', ['-c', buildSourceCommand({ lines: 12 })], {
+  const busyBox = spawnSync('/bin/sh', ['-c', buildSourceCommand({ lines: 1 })], {
     encoding: 'utf8',
     env,
   });
   assert.equal(busyBox.status, 0, busyBox.stderr);
   assert.equal((await fsp.readFile(argsFile, 'utf8')).trim(), '-f');
+  assert.equal(busyBox.stdout, 'HARBOR-LOG-SOURCE syslog\nrecent\nrouter log\n');
+  const resumed = spawnSync('/bin/sh', ['-c', buildSourceCommand({ lines: 1, resume: true })], {
+    encoding: 'utf8',
+    env,
+  });
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.equal(resumed.stdout, 'HARBOR-LOG-SOURCE syslog\nrouter log\n');
+  await fsp.writeFile(path.join(bin, 'journalctl'), '#!/bin/sh\necho journal\n', { mode: 0o700 });
+  const preferred = spawnSync('/bin/sh', ['-c', buildSourceCommand({ preferSyslog: true, lines: 1 })], {
+    encoding: 'utf8',
+    env,
+  });
+  assert.equal(preferred.status, 0, preferred.stderr);
+  assert.equal(preferred.stdout, busyBox.stdout);
 });
 
 test('line splitter joins split UTF-8, caps memory and counts dropped lines', () => {

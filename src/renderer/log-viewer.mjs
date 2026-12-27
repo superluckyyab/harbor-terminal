@@ -82,7 +82,29 @@ function storedNoteWidth() {
   return 36;
 }
 
-export function createLogViewer({ record, pane, term, getPalette = () => ({}) }) {
+function logPresentation(state, exited) {
+  if (exited || state.source === 'none') {
+    return ['disconnected', 'Log source unavailable', state.status || 'Reconnect to try again.'];
+  }
+  if (state.source === 'reconnecting') {
+    return ['retrying', 'Reconnecting to log source', state.status || 'Waiting for the SSH connection.'];
+  }
+  if (state.source === 'connecting') {
+    return ['connecting', 'Connecting to log source', state.status || 'Waiting for the remote SSH command to identify a log source.'];
+  }
+  if (state.paused) return ['paused', 'Display paused', 'Click Resume to show incoming logs.'];
+  if (!state.buffered) {
+    const source = state.source === 'journal' ? 'journalctl' : 'syslog / logread';
+    return ['waiting', `Waiting for ${source}`, state.status || 'No entries received yet. Check that this account can read the logs.'];
+  }
+  if (!state.shown) return ['filtered', 'No logs match these filters', 'Choose Apps > All, select All levels and clear Filter text.'];
+  return ['running', '', ''];
+}
+
+export function createLogViewer({
+  record, pane, term, getPalette = () => ({}), onPhaseChange = () => {},
+  onOpenSudo = () => {},
+}) {
   const root = document.createElement('div');
   root.className = 'log-toolbar';
   root.setAttribute('aria-label', 'Log Viewer controls');
@@ -143,9 +165,29 @@ export function createLogViewer({ record, pane, term, getPalette = () => ({}) })
 
   root.append(appsButton, appsPopup, level, text, pauseButton, notesButton,
     notesPopup, addNoteButton, count, sourceStatus);
+  if (!record.request.sudoSource) {
+    const sudoButton = document.createElement('button');
+    sudoButton.type = 'button';
+    sudoButton.className = 'log-control log-sudo';
+    sudoButton.textContent = 'Use sudo...';
+    sudoButton.setAttribute('aria-label', 'Use sudo to open a separate log viewer');
+    sudoButton.title = 'Open a separate log viewer using sudo on this SSH host';
+    sudoButton.addEventListener('click', (event) => {
+      if (event.isTrusted && currentRecord()) void onOpenSudo();
+    });
+    root.insertBefore(sudoButton, count);
+  }
   pane.insertBefore(root, pane.firstChild);
 
-  let state = { apps: [], filter: {}, paused: false, shown: 0, total: 0, source: 'unknown', status: null };
+  const empty = document.createElement('div');
+  empty.className = 'log-empty';
+  empty.setAttribute('role', 'status');
+  const emptyTitle = document.createElement('strong');
+  const emptyDetail = document.createElement('span');
+  empty.append(emptyTitle, emptyDetail);
+  record.termHost.appendChild(empty);
+  let phase = 'connecting';
+  let state = { apps: [], filter: {}, paused: false, shown: 0, total: 0, source: 'connecting', status: null };
   let filterState = {};
   let noteState = { sets: [], activeSet: null, selectedSet: null, builtinEnabled: true, rules: [] };
   let matcher = compileLogNotes({ userRules: [], builtinEnabled: true });
@@ -289,6 +331,7 @@ export function createLogViewer({ record, pane, term, getPalette = () => ({}) })
       else {
         term.scrollToBottom();
         resetScrollPending = false;
+        updateCount();
         acknowledgePending();
       }
       return;
@@ -299,6 +342,7 @@ export function createLogViewer({ record, pane, term, getPalette = () => ({}) })
     }
     const itemGeneration = generation;
     const chunkText = entries.map(renderEntry).join('');
+    empty.hidden = true;
     term.write(chunkText, () => {
       if (disposed) return;
       if (itemGeneration === generation) {
@@ -337,9 +381,18 @@ export function createLogViewer({ record, pane, term, getPalette = () => ({}) })
   function updateCount() {
     count.textContent = `${Number(state.shown || 0).toLocaleString()} / ${Number(state.buffered || 0).toLocaleString()}`;
     count.title = `${Number(state.total || 0).toLocaleString()} entries collected`;
-    sourceStatus.textContent = state.status
-      ? `${state.source || 'unknown'} · ${state.status}`
-      : state.source || '';
+    const source = record.exited ? 'disconnected'
+      : record.request.sudoSource ? `sudo: ${state.source}` : state.source;
+    sourceStatus.textContent = state.status ? `${source} · ${state.status}` : source;
+    sourceStatus.title = sourceStatus.textContent;
+    const [next, title, detail] = logPresentation(state, record.exited);
+    if (next !== phase) {
+      phase = next;
+      if (currentRecord()) onPhaseChange();
+    }
+    empty.hidden = !title || rendered.length > 0 || writing || writeQueue.length > 0;
+    if (emptyTitle.textContent !== title) emptyTitle.textContent = title;
+    if (emptyDetail.textContent !== detail) emptyDetail.textContent = detail;
   }
 
   function activeApps() {
@@ -818,8 +871,10 @@ export function createLogViewer({ record, pane, term, getPalette = () => ({}) })
     window.harbor.onLogsNotesChanged(record.id, () => void loadNotes()),
   ];
 
+  updateCount();
   return {
     element: root,
+    get phase() { return phase; },
     lineProvider,
     refresh() {
       noteCache.clear();
@@ -838,8 +893,12 @@ export function createLogViewer({ record, pane, term, getPalette = () => ({}) })
         term.reset();
         record.terminalGutter?.reset();
       }
-      const result = await window.harbor.openLogSession(record.id, record.request.sourceId, ticket);
+      const { sourceId, sudoSource } = record.request;
+      const result = sudoSource
+        ? await window.harbor.openSudoLogSession(record.id, sourceId, sudoSource)
+        : await window.harbor.openLogSession(record.id, sourceId, ticket);
       if (!result?.ok) throw new Error(result?.error || 'Log Viewer could not be opened');
+      if (!currentRecord() || record.exited) return result;
       opened = true;
       record.agentControl = 'logs';
       record.takeoverActive = result.takeover === true;
@@ -861,7 +920,7 @@ export function createLogViewer({ record, pane, term, getPalette = () => ({}) })
     exit() {
       record.exited = true;
       record.sessionReady = false;
-      sourceStatus.textContent = 'disconnected';
+      updateCount();
     },
     dispose() {
       disposed = true;
@@ -869,6 +928,7 @@ export function createLogViewer({ record, pane, term, getPalette = () => ({}) })
       for (const unsub of unsubs) { try { unsub(); } catch { /* gone */ } }
       clearRendered();
       root.remove();
+      empty.remove();
       appsPopup.remove();
       notesPopup.remove();
     },

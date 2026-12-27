@@ -368,9 +368,6 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       .catch((err) => JSON.parse(err.stdout || '{}'));
     assert.equal(blockedExec.ok, false,
       'stopped takeover rejects further exec writes');
-    await click(stripBtn);
-    await waitFor('takeover back on after Start', async () =>
-      (await sessionFromCli(id))?.takeover === true);
 
     const openLogViewer = async () => {
       await clickText('.menu-label', 'Tool');
@@ -385,11 +382,6 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     assert.notEqual(logId, id);
     const logSession = async () => (await agentCli('list')).sessions.find((s) => s.id === logId);
     await waitFor('Log Viewer appears in Agent list', async () => (await logSession())?.kind === 'logs');
-    await click('#btn-takeover');
-    await waitFor('inherited Log Viewer takeover', async () => {
-      const row = await logSession();
-      return row?.kind === 'logs' && row.sourceId === id && row.takeover === true && row.canRun === false;
-    });
     await waitFor('initial fake journal entries collected', () => evaluate(`
       document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('5 /')
         && document.querySelector('#terminal-area .pane.active .log-source-status')?.textContent === 'journal'
@@ -398,6 +390,48 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
         .includes('fixture note already in scrollback')
     `));
+    assert.equal((await sessionFromCli(id)).takeover, false);
+    assert.equal((await logSession()).takeover, false);
+    assert.equal(await evaluate(`document.querySelector('#terminal-area .pane.active .log-empty')?.hidden`), true,
+      'journal entries are visible without dsh on either tab');
+    console.log('Manual Log Viewer rendered journal entries with both dsh grants off.');
+    const splitWasEnabled = await evaluate(
+      `document.querySelector('#btn-split')?.getAttribute('aria-pressed') === 'true'`);
+    await click('#terminal-area .pane.active .log-sudo');
+    await waitFor('sudo log reader confirmation', () => evaluate(
+      `document.querySelector('#prompt-dialog[open] #prompt-select')?.value === 'journal'`));
+    await click('#prompt-ok');
+    await waitFor('private sudo prompt', () => evaluate(
+      `document.querySelector('#ssh-auth[open] #ssh-auth-title')?.textContent === 'Log Viewer: sudo'`));
+    assert.equal(await evaluate(`document.querySelector('#ssh-auth-remember-wrap').hidden
+      && document.querySelector('#ssh-auth-onekey-wrap').hidden`), true);
+    await evaluate(`document.querySelector('#ssh-auth-fields input[type=password]').value = 'fixture-sudo-only'`);
+    await click('#ssh-auth-go');
+    const sudoId = await waitFor('sudo fixture logs displayed', () => evaluate(`(() => {
+      const p = document.querySelector('#terminal-area .pane.active');
+      return p?.querySelector('.xterm-rows')?.textContent.includes('sudo journal visible') && p.dataset.sessionId;
+    })()`));
+    assert.notEqual(sudoId, logId);
+    assert.equal((await sessionFromCli(sudoId)).takeover, false);
+    assert.equal(await evaluate(`document.querySelector('#terminal-area .pane.active').textContent.includes('fixture-sudo-only')`), false);
+    assert.equal(await evaluate(`window.harbor.write(${JSON.stringify(sudoId)}, 'ignored')`), false);
+    await capture('log-viewer-sudo');
+    await click(`#tabs li[data-sid="${sudoId}"] .close`);
+    await waitFor('sudo viewer closed', () => evaluate(`!document.querySelector('#tabs li[data-sid="${sudoId}"]')`));
+    await click(`#tabs li[data-sid="${logId}"] .tab`);
+    if (splitWasEnabled && !(await evaluate(
+      `document.querySelector('#terminal-area')?.classList.contains('split')`))) {
+      await click('#btn-split');
+      await click('#btn-split');
+      await waitFor('split view restored after closing sudo viewer', () => evaluate(
+        `document.querySelector('#terminal-area')?.classList.contains('split')`));
+    }
+    console.log('Manual sudo log viewer: isolated credential prompt, no inherited takeover, read-only fixture logs passed.');
+    await click('#btn-takeover');
+    await waitFor('explicit Log Viewer takeover', async () => {
+      const row = await logSession();
+      return row?.kind === 'logs' && row.sourceId === id && row.takeover === true && row.canRun === false;
+    });
     const initialLogs = await agentCliStdin(['log-read', logId, '--stdin'], { limit: 5 });
     assert.ok(initialLogs.entries.some((entry) => entry.message.includes('Accepted publickey for fixture')),
       'initial SSH journal entry is retained for reading');
@@ -521,8 +555,11 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await waitFor('Kernel layer restored', () => evaluate(
       `document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('46 /')`));
     await clickText('#terminal-area .pane.active .log-apps-popup .log-popup-actions button', 'None');
-    await waitFor('empty application filter', () => evaluate(
-      `document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('0 /')`));
+    await waitFor('empty application filter', () => evaluate(`
+      document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('0 /')
+        && document.querySelector('#terminal-area .pane.active .log-empty:not([hidden])')
+          ?.textContent.includes('No logs match')
+    `));
     await evaluate(`(() => {
       const row = [...document.querySelectorAll('#terminal-area .pane.active .log-app-option')]
         .find((item) => item.querySelector('span')?.textContent === 'nginx');
@@ -531,6 +568,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await waitFor('one-app filter', () => evaluate(`
       document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('1 /')
         && document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent.includes('nginx')
+        && document.querySelector('#terminal-area .pane.active .log-empty')?.hidden
     `));
     assert.equal(await evaluate(`document.querySelector('#terminal-area .pane.active .xterm-rows')
       ?.textContent.includes('Accepted publickey for fixture')`), false,
@@ -850,6 +888,9 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await waitFor('reopened Log Viewer closed', () => evaluate(
       `!document.querySelector('#tabs li[data-sid="${logId}"]')`));
     await click(`#tabs li[data-sid="${id}"] .tab`);
+    await click(stripBtn);
+    await waitFor('takeover back on after Start', async () =>
+      (await sessionFromCli(id))?.takeover === true);
     console.log('Packaged Log Viewer: separate journal exec, live filtering, gutter notes, takeover CLI edits, resume cursor, and per-host note-set restore passed.');
     if (!rz) return;
 

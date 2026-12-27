@@ -746,7 +746,19 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 }
 .log-text-filter { width: min(190px, 24vw); }
 .log-count { margin-left: auto; white-space: nowrap; color: var(--accent); }
-.log-source-status { white-space: nowrap; color: var(--muted); }
+.log-source-status {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted);
+}
+.log-toolbar ~ .terminal-host { isolation: isolate; }
+.log-empty {
+  position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column;
+  align-items: center; justify-content: safe center; gap: 5px; padding: 12px;
+  background: var(--terminal-bg, var(--bg)); color: var(--muted); font-size: var(--ui-font-size);
+  text-align: center; overflow-wrap: anywhere; overflow: auto;
+}
+.log-empty strong { color: var(--text); font-weight: 600; }
+.log-empty > * { max-width: min(100%, 58ch); flex: none; }
+.log-empty span { user-select: text; }
 .log-popup {
   position: absolute; z-index: 50; top: calc(100% - 1px); max-height: min(300px, 55vh);
   overflow: auto; padding: 7px; border: 1px solid var(--border); border-radius: 4px;
@@ -798,6 +810,8 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 }
 @container log-toolbar (max-width: 300px) {
   .log-toolbar > select, .log-text-filter, .log-add-note { display: none; }
+  .log-toolbar .log-sudo { padding-inline: 4px; font-size: 0; }
+  .log-toolbar .log-sudo::after { content: 'sudo'; font-size: 11px; }
 }
 .terminal-highlight-tooltip {
   position: fixed; z-index: 9999; pointer-events: none; padding: 6px 8px;

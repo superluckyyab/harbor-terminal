@@ -241,6 +241,21 @@ export async function startSshFixture({ rz, sz, serverDir, downloadNames, resume
         });
       });
       session.on('exec', (accept, reject, info) => {
+        const sudo = /exec sudo -k -S -p (HARBOR-SUDO-[a-f0-9]{32}) -- journalctl --no-pager --all -o json -n 2000 -f'$/u.exec(info.command);
+        if (sudo && !sessionPty) {
+          const channel = accept();
+          channel.on('error', () => {});
+          channel.write('HARBOR-LOG-SOURCE journal\n');
+          channel.stderr.write(sudo[1]);
+          let reply = '';
+          channel.on('data', (chunk) => {
+            reply += chunk.toString('utf8');
+            if (reply === 'fixture-sudo-only\n') {
+              channel.write(`${JSON.stringify({ SYSLOG_IDENTIFIER: 'fixture', MESSAGE: 'sudo journal visible' })}\n`);
+            } else if (reply.includes('\n') || reply.length > 64) channel.close();
+          });
+          return;
+        }
         if (info.command.startsWith('sh -c ') && info.command.includes('HARBOR-LOG-SOURCE journal')
             && info.command.includes('journalctl')) {
           const channel = accept();

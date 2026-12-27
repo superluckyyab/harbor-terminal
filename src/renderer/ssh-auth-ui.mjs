@@ -125,6 +125,7 @@ export function initSshAuth({ $, api, blocked }) {
   function show(id, challenge) {
     if (!challenge || typeof challenge.token !== 'string'
         || !Array.isArray(challenge.prompts)) return;
+    const sudo = challenge.logSudo === true;
     const passwordChoice = typeof challenge.passwordUsername === 'string';
     const canChooseIdentity = challenge.identityChoice === true;
     if (!challenge.prompts.length && !passwordChoice && !canChooseIdentity) return;
@@ -220,7 +221,10 @@ export function initSshAuth({ $, api, blocked }) {
     identityButton.textContent = 'Browse…';
     identityButton.hidden = true;
     fieldsEl.append(identityButton, identityName);
-    endpointEl.textContent = String(challenge.endpoint || 'the server').replace(/^[^@]+@/, '');
+    $('ssh-auth-title').textContent = sudo ? 'Log Viewer: sudo' : 'SSH Authentication';
+    $('ssh-auth-go').textContent = sudo ? 'Read logs' : 'Connect';
+    const endpoint = String(challenge.endpoint || 'the server');
+    endpointEl.textContent = sudo ? endpoint : endpoint.replace(/^[^@]+@/, '');
     const instruction = String(challenge.instruction || '');
     instructionEl.textContent = /^Enter your SSH password\.?$/i.test(instruction)
       ? '' : instruction.slice(0, 512);

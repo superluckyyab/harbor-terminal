@@ -15,7 +15,9 @@ function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
-function buildSourceCommand({ cursor = null, lines = 2000, resume = false } = {}) {
+function buildSourceCommand({
+  cursor = null, lines = 2000, resume = false, preferSyslog = false,
+} = {}) {
   const limit = Number.isInteger(lines) ? Math.max(1, Math.min(100000, lines)) : 2000;
   const safeCursor = typeof cursor === 'string' && CURSOR_RE.test(cursor) ? cursor : null;
   const journalArgs = [
@@ -27,11 +29,15 @@ function buildSourceCommand({ cursor = null, lines = 2000, resume = false } = {}
   const plainArgs = [...journalArgs, '-f'];
   const command = (args) => `exec journalctl ${args.map((arg) => `"${arg}"`).join(' ')}`;
   const logreadLines = resume ? 0 : limit;
-  const script = [
-    `if command -v journalctl >/dev/null 2>&1; then if journalctl --help 2>/dev/null | grep -q -- --output-fields; then printf "%s\\n" "HARBOR-LOG-SOURCE journal"; ${command(fieldsArgs)}; else printf "%s\\n" "HARBOR-LOG-SOURCE journal"; ${command(plainArgs)}; fi; fi`,
+  const journal = `if command -v journalctl >/dev/null 2>&1; then if journalctl --help 2>/dev/null | grep -q -- --output-fields; then printf "%s\\n" "HARBOR-LOG-SOURCE journal"; ${command(fieldsArgs)}; else printf "%s\\n" "HARBOR-LOG-SOURCE journal"; ${command(plainArgs)}; fi; fi`;
+  const dump = resume ? '' : `if command -v tail >/dev/null 2>&1; then logread | tail -n ${limit}; fi; `;
+  const fallback = [
     `if [ -r /var/log/syslog ]; then printf "%s\\n" "HARBOR-LOG-SOURCE syslog"; exec tail -n ${tailLines} -F /var/log/syslog; fi`,
     `if [ -r /var/log/messages ]; then printf "%s\\n" "HARBOR-LOG-SOURCE syslog"; exec tail -n ${tailLines} -F /var/log/messages; fi`,
-    `if command -v logread >/dev/null 2>&1; then if logread --help 2>&1 | grep -q -- "-l"; then printf "%s\\n" "HARBOR-LOG-SOURCE syslog"; exec logread -f -l ${logreadLines}; else printf "%s\\n" "HARBOR-LOG-SOURCE syslog"; exec logread -f; fi; fi`,
+    `if command -v logread >/dev/null 2>&1; then if logread --help 2>&1 | grep -q -- "-l"; then printf "%s\\n" "HARBOR-LOG-SOURCE syslog"; exec logread -f -l ${logreadLines}; else printf "%s\\n" "HARBOR-LOG-SOURCE syslog"; ${dump}exec logread -f; fi; fi`,
+  ];
+  const script = [
+    ...(preferSyslog ? [...fallback, journal] : [journal, ...fallback]),
     `printf "%s\\n" "HARBOR-LOG-SOURCE none"`,
   ].join('; ');
   return `sh -c ${shellQuote(script)}`;

@@ -26,6 +26,7 @@ const { registerOutlineExportIpc } = require('./ipc/outline-export.ipc.cjs');
 const { registerHighlightIpc } = require('./ipc/highlight.ipc.cjs');
 const { registerLogsIpc } = require('./ipc/logs.ipc.cjs');
 const { createLogSession } = require('../core/logs/session.cjs');
+const { createSudoLogRequest } = require('../core/logs/sudo.cjs');
 const { SerialPort } = require('serialport');
 const { createSerialPrompt, sendSerialPassword } = require('../core/terminal/serial-password.cjs');
 const { verifySshHost } = require('../core/transport/ssh/known-hosts.cjs');
@@ -410,6 +411,9 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
     entry.sshRecovering = recovering;
     if (recovering) {
       sshOwner = { sender: event.sender, senderFrame: event.senderFrame };
+      for (const related of sessions.values()) {
+        if (related.sudoLogs && related.sourceId === id) related.pty.kill();
+      }
       abortSftpTransfer(entry.webContentsId, id);
       killScpForSession(id);
       const st = modemStates.get(entry.webContentsId);
@@ -707,6 +711,7 @@ ipcMain.handle(IPC.SSH_REPLY, (event, id, token, answers) => {
   }
   if (answers !== null && (!(prompt.replyMethods.has('keyboard-interactive')
       || prompt.replyMethods.has('passphrase')
+      || prompt.replyMethods.has('sudo')
       || (prompt.replyMethods.has('password') && !prompt.passwordUsername))
     || !Array.isArray(answers) || answers.length !== prompt.count
     || answers.some(x => typeof x !== 'string' || Buffer.byteLength(x, 'utf8') > 4096 || /[\x00\r\n]/.test(x)))) return false;
@@ -781,7 +786,9 @@ function logEndpoint(entry) {
   return `${remote.user ? `${remote.user}@` : ''}${host}:${Number.isInteger(port) && port > 0 ? port : 22}`;
 }
 
-async function createLogEntry(id, sourceId, sourceEntry, { inheritedEpoch = null } = {}) {
+async function createLogEntry(id, sourceId, sourceEntry, {
+  inheritedEpoch = null, sudoSource = null, sudoOwner = null,
+} = {}) {
   if (sessions.size >= MAX_SESSIONS || sessions.has(id)
       || sessions.get(sourceId) !== sourceEntry || sourceEntry.kind !== 'ssh'
       || sourceEntry.builtinSsh !== true || sourceEntry.sshStarting === true
@@ -789,9 +796,22 @@ async function createLogEntry(id, sourceId, sourceEntry, { inheritedEpoch = null
     throw new Error('Log Viewer requires a live built-in SSH session');
   }
   let entry;
+  const endpoint = logEndpoint(sourceEntry);
+  const ownsSudo = () => isOwnFrame(sudoOwner) && sessions.get(id) === entry
+    && sessions.get(sourceId) === sourceEntry && !sourceEntry.sshStarting
+    && (mainWindow.isFocused() || sudoOwner.sender.isFocused());
+  const sudo = sudoSource === null ? null : createSudoLogRequest(sudoSource, {
+    owns: ownsSudo,
+    ask: (signal) => askSsh(sudoOwner, id, {
+      endpoint, logSudo: true, replyMethods: ['sudo'],
+      instruction: 'Enter the remote account sudo password to read logs. It will not be saved.',
+      prompts: [{ text: 'sudo password', echo: false }],
+    }, signal, null, ownsSudo, false),
+  });
   const feed = createLogSession({
     openExec: (command, signal) => sourceEntry.pty.openExec(command, signal),
     sourceAlive: () => sessions.get(sourceId) === sourceEntry,
+    sudo,
     onExit: (exitCode, signal) => {
       if (sessions.get(id) !== entry) return;
       const win = mainWindow;
@@ -803,24 +823,24 @@ async function createLogEntry(id, sourceId, sourceEntry, { inheritedEpoch = null
       agentIpc.notifyChanged();
     },
   });
-  const endpoint = logEndpoint(sourceEntry);
   entry = {
     id,
     pty: feed,
     logSession: feed,
     webContentsId: mainWindow.webContents.id,
     remote: sourceEntry.remote ? { ...sourceEntry.remote } : null,
-    label: `Logs: ${sourceEntry.label || endpoint || 'SSH'}`,
+    label: `${sudo ? 'Logs (sudo)' : 'Logs'}: ${sourceEntry.label || endpoint || 'SSH'}`,
     kind: 'logs',
     agentControl: 'logs',
     builtinSsh: false,
     sourceId,
+    sudoLogs: Boolean(sudo),
     sshStarting: false,
     modem: null,
     canModem: false,
     log: null,
   };
-  if (inheritedEpoch !== null) entry.agentInspectEpoch = inheritedEpoch;
+  if (!sudo && inheritedEpoch !== null) entry.agentInspectEpoch = inheritedEpoch;
   sessions.set(id, entry);
   agentIpc.notifyChanged();
   return entry;
@@ -2013,6 +2033,7 @@ function publishLockState(state) {
     // already-established shells otherwise keep running.
     for (const [id2, entry2] of [...sessions.entries()]) {
       entry2.serialPrompt?.reset();
+      if (entry2.sudoLogs) entry2.pty.kill();
       if (entry2.builtinSsh && entry2.sshStarting) {
         if (entry2.sshRecovering) entry2.pty.kill();
         destroySession(id2);

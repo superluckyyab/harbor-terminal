@@ -210,6 +210,14 @@ listed above.
 
 Open a separate **Logs** tab from a connected built-in SSH tab to follow the
 system journal, or available syslog/logread fallback, on its own exec channel.
+Collection starts automatically. **Start dsh** only grants agent access; it is
+not required to view logs.
+A separate SSH channel uses the original login, not a `sudo -i` shell in
+another tab. For restricted logs, choose **Use sudo...** and a log source.
+This opens a new tab with no inherited dsh access and runs only that reader
+through `sudo -k -S`. If prompted, enter the remote sudo password in the
+masked dialog. Harbor does not save or replay it. Reopen after lock or SSH
+recovery. The host must permit that command without an interactive TTY.
 Browse by application layer, filter by app, severity, or literal text, and
 annotate entries with built-in protocol notes or per-host user rule sets. The
 left gutter shows time, sequence number and the coloured note; **Time** and

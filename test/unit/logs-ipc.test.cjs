@@ -27,11 +27,12 @@ function harness({ maxSessions = 10, userData = '/tmp/harbor-log-ipc-test' } = {
   let epoch = 1;
   let owned = true;
   let locked = false;
+  let focused = true;
   let created = 0;
   const win = {
     webContents: { id: ownerId, send: (...args) => sent.push(args) },
     isDestroyed: () => false,
-    isFocused: () => true,
+    isFocused: () => focused,
   };
   const ipcMain = { handle: (name, handler) => handlers.set(name, handler) };
   const feed = () => {
@@ -74,28 +75,54 @@ function harness({ maxSessions = 10, userData = '/tmp/harbor-log-ipc-test' } = {
     isTakeover: (_id, entry) => entry.agentInspectEpoch === epoch,
     agentEpoch: () => epoch,
     getEndpoint: () => 'fixture:test@fixture.example:22',
-    createEntry: async (id, linkedSourceId, linkedSource, { inheritedEpoch }) => {
+    createEntry: async (id, linkedSourceId, linkedSource, {
+      inheritedEpoch, sudoSource = null, sudoOwner = null,
+    }) => {
       created += 1;
       const session = feed();
       const entry = {
         id, webContentsId: ownerId, kind: 'logs', agentControl: 'logs',
         sourceId: linkedSourceId, remote: linkedSource.remote, pty: session, logSession: session,
         ...(inheritedEpoch === null ? {} : { agentInspectEpoch: inheritedEpoch }),
+        ...(sudoSource !== null ? { sudoSource, sudoOwner } : {}),
       };
       sessions.set(id, entry);
       return entry;
     },
   });
-  const event = { sender: { id: ownerId, isFocused: () => true } };
+  const event = { sender: { id: ownerId, isFocused: () => focused } };
   const handler = (channel) => handlers.get(channel);
   return {
     ipc, sessions, sent, source, event, handler,
     setEpoch: (value) => { epoch = value; },
     setOwned: (value) => { owned = value; },
     setLocked: (value) => { locked = value; },
+    setFocused: (value) => { focused = value; },
     get created() { return created; },
   };
 }
+
+test('sudo logs require a focused owner and fixed source; never inherit a dsh ticket', async () => {
+  const h = harness();
+  try {
+    const open = h.handler(IPC.LOG_OPEN_SUDO);
+    h.setFocused(false);
+    await assert.rejects(open(h.event, logId, sourceId, 'journal'), /focused/);
+    h.setFocused(true);
+    h.setLocked(true);
+    await assert.rejects(open(h.event, logId, sourceId, 'journal'), /Rejected/);
+    h.setLocked(false);
+    await assert.rejects(open(h.event, logId, sourceId, 'journal; id'), /Invalid/);
+    h.setOwned(false);
+    await assert.rejects(open(h.event, logId, sourceId, 'journal'), /Rejected/);
+    h.setOwned(true);
+    assert.equal(h.created, 0);
+    const opened = await open(h.event, logId, sourceId, 'journal');
+    assert.equal(opened.takeover, false);
+    assert.equal(h.sessions.get(logId).sudoSource, 'journal');
+    assert.equal(h.sessions.get(logId).sudoOwner, h.event);
+  } finally { h.ipc.close(); }
+});
 
 test('Log open ticket is source-bound, one-use, and inherits only its epoch', async () => {
   const h = harness();

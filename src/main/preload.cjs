@@ -48,6 +48,9 @@ contextBridge.exposeInMainWorld('harbor', {
   createSession: (id, request, agentInspect) => ipcRenderer.invoke(IPC.SESSION_CREATE, id, request,
     agentInspect === true && navigator.userActivation?.isActive === true),
   openLogSession: (id, sourceId, ticket = null) => ipcRenderer.invoke(IPC.LOG_OPEN, id, sourceId, ticket),
+  openSudoLogSession: (id, sourceId, source) => navigator.userActivation?.isActive
+    ? ipcRenderer.invoke(IPC.LOG_OPEN_SUDO, id, sourceId, source)
+    : Promise.reject(new Error('Opening sudo logs requires a user gesture')),
   logAck: (id, batchId) => ipcRenderer.invoke(IPC.LOG_ACK, id, batchId),
   logFilter: (id, filter) => ipcRenderer.invoke(IPC.LOG_FILTER, id, filter),
   logPause: (id, paused) => ipcRenderer.invoke(IPC.LOG_PAUSE, id, paused),

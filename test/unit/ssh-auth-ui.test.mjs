@@ -124,3 +124,41 @@ test('password-only prompts without presets show Remember and render host:port w
     else globalThis.document = previousDocument;
   }
 });
+
+test('sudo log prompts use the masked SSH dialog without OneKeys or password remembering', async () => {
+  const previousDocument = globalThis.document;
+  const dom = harness();
+  globalThis.document = dom.document;
+  let reply;
+  try {
+    const ui = initSshAuth({
+      $: dom.$, blocked: () => false,
+      api: {
+        async chooseIdentity() { return { canceled: true }; },
+        async replySsh(_id, _token, value) { reply = Array.isArray(value) ? [...value] : value; return true; },
+      },
+    });
+    ui.show('sudo-logs', {
+      token: 'sudo-reply-token',
+      endpoint: 'fixture-user@host.example:2222',
+      logSudo: true,
+      replyMethods: ['sudo'],
+      instruction: 'Enter the remote account sudo password to read logs. It will not be saved.',
+      prompts: [{ text: 'sudo password', echo: false }],
+    });
+    assert.equal(dom.$('ssh-auth-title').textContent, 'Log Viewer: sudo');
+    assert.equal(dom.$('ssh-auth-go').textContent, 'Read logs');
+    assert.equal(dom.$('ssh-auth-endpoint').textContent, 'fixture-user@host.example:2222');
+    assert.equal(dom.$('ssh-auth-remember-wrap').hidden, true);
+    assert.equal(dom.$('ssh-auth-onekey-wrap').hidden, true);
+    const input = dom.$('ssh-auth-fields').children[0].children[1].children[0];
+    assert.equal(input.type, 'password');
+    input.value = 'fixture-answer';
+    dom.$('ssh-auth-form').emit('submit', { isTrusted: true });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(reply, ['fixture-answer']);
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+  }
+});

@@ -18,6 +18,7 @@ module.exports = Object.freeze({
   SESSION_LOGSTATE: 'session:logstate',
 
   LOG_OPEN: 'logs:open',
+  LOG_OPEN_SUDO: 'logs:open-sudo',
   LOG_ACK: 'logs:ack',
   LOG_FILTER: 'logs:filter',
   LOG_PAUSE: 'logs:pause',

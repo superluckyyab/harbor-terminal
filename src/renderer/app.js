@@ -1568,7 +1568,8 @@ function rebuildExplorer() {
     name.textContent = label;
     const st = document.createElement('span');
     st.className = 'state';
-    st.textContent = t.exited ? 'exited' : t.logActive ? 'recording' : t.sessionReady ? 'running' : 'starting';
+    st.textContent = t.exited ? 'exited' : t.logViewer?.phase
+      || (t.logActive ? 'recording' : t.sessionReady ? 'running' : 'starting');
     li.append(sq, name, st);
     if (t.color) li.dataset.tabcolor = t.color; else delete li.dataset.tabcolor;
     li.classList.toggle('selected', id === activeId);
@@ -2135,7 +2136,7 @@ function updateCtxRow() {
     takeoverBtn.classList.toggle('active', on);
     ctxTakeover.querySelector('.takeover-label').textContent = on
       ? 'dsh takeover' : 'dsh control off';
-    takeoverBtn.textContent = on ? 'Stop' : 'Start';
+    takeoverBtn.textContent = isLogs ? (on ? 'Stop dsh' : 'Start dsh') : (on ? 'Stop' : 'Start');
   }
 }
 
@@ -2423,7 +2424,7 @@ function canOpenLogViewer(record) {
     && record.kind === 'ssh' && record.request?.sshClient === 'builtin');
 }
 
-function openLogViewer(source, ticket = null) {
+function openLogViewer(source, ticket = null, sudoSource = null) {
   if (!canOpenLogViewer(source)) {
     setStatus('Open Log Viewer from a connected built-in SSH tab.', true);
     return null;
@@ -2435,8 +2436,30 @@ function openLogViewer(source, ticket = null) {
     host: source.request.host,
     user: source.request.user,
     port: source.request.port,
+    sudoSource,
   };
-  return createTab(request, `Logs: ${host}`, 'center', { logTicket: ticket });
+  const title = sudoSource ? `Logs (sudo): ${host}` : `Logs: ${host}`;
+  return createTab(request, title, 'center', { logTicket: ticket });
+}
+
+async function openSudoLogViewer(viewer) {
+  const source = centerTabs.get(viewer.request.sourceId);
+  if (!canOpenLogViewer(source)) {
+    setStatus('Reconnect the original built-in SSH tab first.', true);
+    return;
+  }
+  if (anyDialogOpen()) return;
+  const selected = await promptDialog({
+    title: 'Open logs with sudo', okLabel: 'Open with sudo', prefill: 'journal',
+    note: `Open a separate read-only tab on ${source.request.host}:${source.request.port || 22}. Only the selected log reader runs with sudo. No password is saved or shared with dsh.`,
+    choices: [
+      ['journal', 'System journal (journalctl)'], ['syslog', '/var/log/syslog'],
+      ['messages', '/var/log/messages'], ['logread', 'Device log (logread)'],
+    ],
+  });
+  if (!selected || viewer.disposed || centerTabs.get(viewer.id) !== viewer
+      || centerTabs.get(source.id) !== source || document.body.classList.contains('screen-is-locked')) return;
+  return openLogViewer(source, null, selected);
 }
 
 async function offerSerialPassword(record, afterSave = false) {
@@ -2602,6 +2625,8 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     record.setLogStatus = setStatus;
     record.logViewer = createLogViewer({
       record, pane, term, getPalette: () => THEMES[currentTheme].term,
+      onPhaseChange: rebuildExplorer,
+      onOpenSudo: () => openSudoLogViewer(record),
     });
     record.cleanupFns.push(() => record.logViewer.dispose());
   }
@@ -3116,7 +3141,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       record.title = record.displayTitle || result.label || title;
       nameSpan.textContent = record.title;
       setStatus(isLogs
-        ? `${title} streaming logs.`
+        ? `${title} opened.`
         : record.sshRecovering
         ? `${result.label || title}: reconnecting…`
         : request.sshClient === 'builtin'
@@ -3741,7 +3766,8 @@ function terminalPropertiesText(t) {
     `Title: ${t.nameSpan.textContent}`,
     `Protocol: ${t.kind}`,
     `Endpoint: ${describeEndpoint(t.request) || ctxLabel(t.request, t.title)}`,
-    `State: ${t.disposed ? 'closed' : t.exited ? 'exited' : t.sessionReady ? 'running' : 'starting'}`,
+    `State: ${t.disposed ? 'closed' : t.exited ? 'exited'
+      : t.logViewer?.phase || (t.sessionReady ? 'running' : 'starting')}`,
     `Zone: ${t.zone === 'bottom' ? 'bottom Shell dock' : 'center workbench'}`,
     `Terminal size: ${t.term.cols}×${t.term.rows}`,
     t.request?.terminalType ? `Terminal type: ${t.request.terminalType}` : null,

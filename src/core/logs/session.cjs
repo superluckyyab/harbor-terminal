@@ -91,6 +91,7 @@ function createLogSession({
   now = () => Date.now(),
   lines = 2000,
   commandFor = buildSourceCommand,
+  sudo = null,
   retryDelays = RETRY_DELAYS,
   flushInterval = FLUSH_INTERVAL_MS,
   stateInterval = STATE_INTERVAL_MS,
@@ -133,7 +134,7 @@ function createLogSession({
   let attachGeneration = 0;
   let opening = false;
   let lineDrops = 0;
-  let hasOpened = false;
+  let preferSyslog = false;
 
   function filterSnapshot() {
     return Object.fromEntries(Object.entries(filter).map(([key, value]) => [
@@ -141,10 +142,10 @@ function createLogSession({
     ]));
   }
 
-  function emitState() {
+  function emitState(force = false) {
     if (killed) return;
     const elapsed = now() - lastStateAt;
-    if (elapsed < stateInterval) {
+    if (!force && elapsed < stateInterval) {
       if (stateTimer) return;
       stateTimer = setTimeout(() => {
         stateTimer = null;
@@ -233,13 +234,17 @@ function createLogSession({
     else resumeChannel();
   }
 
-  function flush() {
+  function flush(final = false) {
+    if (final) clearTimeout(flushTimer);
     flushTimer = null;
     if (killed || paused || pending.length === 0) return;
-    const batch = pending.splice(0, MAX_BATCH_ENTRIES);
-    outbound.push({ generation, reset: false, snapshot: false, entries: batch.map(copyEntry) });
-    pump();
-    if (pending.length) scheduleFlush();
+    do {
+      const batch = pending.splice(0, MAX_BATCH_ENTRIES);
+      outbound.push({ generation, reset: false, snapshot: false, entries: batch.map(copyEntry) });
+      pump();
+      // A one-shot reader has no next tick after exit. Respect the normal IPC window.
+    } while (final && pending.length && !killed && !paused && unacked.size < MAX_UNACKED_BATCHES);
+    if (!final && pending.length) scheduleFlush();
   }
 
   function scheduleFlush() {
@@ -286,8 +291,12 @@ function createLogSession({
     exited = true;
     if (flushTimer) clearTimeout(flushTimer);
     flushTimer = null;
-    if (stateTimer) clearTimeout(stateTimer);
-    stateTimer = null;
+    if (stateTimer) {
+      clearTimeout(stateTimer);
+      stateTimer = null;
+      // A fast no-source response can otherwise be lost when the tab exits.
+      emitState(true);
+    }
     try { onExit(exitCode, signal); } catch { /* observer */ }
     for (const callback of exitHandlers) {
       try { callback(exitCode, signal); } catch { /* listener */ }
@@ -335,19 +344,26 @@ function createLogSession({
     const abort = channelAbort;
     const forceReplay = forceHistory;
     const commandCursor = forceReplay ? null : cursor;
-    const resume = hasOpened && !forceReplay;
+    const resume = nextSeq > 1 && !forceReplay;
+    status = null;
+    statusShown = false;
     source = 'connecting';
     emitState();
     let current;
     try {
-      current = await openExec(commandFor({ cursor: commandCursor, lines, resume }), abort.signal);
+      current = await openExec(
+        sudo ? sudo.command : commandFor({ cursor: commandCursor, lines, resume, preferSyslog }),
+        abort.signal,
+      );
     } catch {
       if (attempt === attachGeneration) {
         opening = false;
         channelAbort = null;
       }
       if (attempt !== attachGeneration || killed) return;
-      retry();
+      setStatus('Could not open a separate SSH channel for the log command.', true);
+      if (sudo) finish();
+      else retry();
       return;
     }
     if (attempt !== attachGeneration) {
@@ -360,7 +376,6 @@ function createLogSession({
       if (!killed) finish(null, null);
       return;
     }
-    hasOpened = true;
     if (forceReplay) forceHistory = false;
     channel = current;
     let sourceSeen = false;
@@ -368,6 +383,7 @@ function createLogSession({
     let attemptProducedEntry = false;
     let stderrBytes = 0;
     const stderrChunks = [];
+    const invalidJournal = 'journalctl did not return JSON log entries.';
     const splitter = createLineSplitter({
       onLine(line) {
         if (!sourceSeen) {
@@ -384,11 +400,15 @@ function createLogSession({
           if (entry) {
             if (skipThroughTime !== null && entry.time <= skipThroughTime) return;
             if (entry.cursor) cursor = entry.cursor;
+            preferSyslog = false;
+            if (status === invalidJournal) status = null;
             attemptProducedEntry = true;
             reconnectCount = 0;
             emptyCursorCloses = 0;
             lastSeenTime = Math.max(lastSeenTime ?? entry.time, entry.time);
             pushEntry(entry);
+          } else if (!attemptProducedEntry && !status && line.trim() && !line.startsWith('-- ')) {
+            setStatus(invalidJournal);
           }
         } else if (source === 'syslog') {
           const entry = parseSyslogLine(line, now());
@@ -411,10 +431,12 @@ function createLogSession({
       emitState();
     };
     const onStdout = (chunk) => {
+      if (channel !== current || killed) return;
       splitter.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       updateDrops();
     };
     const onStderr = (chunk) => {
+      if (channel !== current || killed) return;
       if (statusShown || stderrBytes >= 4096) return;
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       const slice = bytes.subarray(0, 4096 - stderrBytes);
@@ -423,16 +445,30 @@ function createLogSession({
       const text = sanitizeLogText(new TextDecoder('utf-8').decode(Buffer.concat(stderrChunks)), 240).trim();
       if (text) setStatus(text, true);
     };
-    const onClose = () => {
+    const onClose = (code) => {
+      if (attempt !== attachGeneration || killed || channel !== current) return;
       splitter.end();
       updateDrops();
-      if (attempt !== attachGeneration || killed) return;
       channel = null;
       channelAbort = null;
+      if (sudo) {
+        abort.abort();
+        if (!attemptProducedEntry) {
+          setStatus('The sudo log reader exited without entries. Check the selected source and sudo policy.', true);
+        }
+        flush(true);
+        finish(Number.isInteger(code) ? code : null, null);
+        return;
+      }
       if (source === 'none') {
         finish(null, null);
         return;
       }
+      if (source === 'journal' && nextSeq === 1 && Number.isInteger(code) && code !== 0) {
+        preferSyslog = true;
+      }
+      if (!sourceSeen) setStatus('The SSH command closed before reporting a log source.', true);
+      else if (!attemptProducedEntry) setStatus('The remote log stream closed without returning entries.', true);
       if (attemptHadCursor && !attemptProducedEntry) {
         emptyCursorCloses += 1;
         if (emptyCursorCloses >= 3) {
@@ -446,14 +482,23 @@ function createLogSession({
       retry();
     };
     const onError = () => {
-      if (attempt !== attachGeneration || killed) return;
+      if (attempt !== attachGeneration || killed || channel !== current) return;
+      setStatus('The SSH log channel failed.', true);
       try { current.destroy?.(); } catch { /* channel closing */ }
       onClose();
     };
-    current.on('data', onStdout);
-    current.stderr?.on?.('data', onStderr);
     current.once?.('close', onClose);
     current.once?.('error', onError);
+    if (sudo) {
+      sudo.listen(current, abort.signal, () => attemptProducedEntry, (message) => {
+        if (attempt !== attachGeneration || killed || channel !== current) return;
+        closeChannel();
+        source = 'none';
+        setStatus(message);
+        finish();
+      });
+    } else current.stderr?.on?.('data', onStderr);
+    current.on('data', onStdout);
   }
 
   void attach();
@@ -520,7 +565,7 @@ function createLogSession({
   }
 
   function sourceRecovered() {
-    if (killed || exited) return;
+    if (sudo || killed || exited) return;
     clearTimeout(retryTimer);
     retryTimer = null;
     reconnectCount = 0;
