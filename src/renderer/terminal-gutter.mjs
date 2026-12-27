@@ -427,10 +427,26 @@ export function attachTerminalGutter(term, termHost, enabled = false, { lineProv
         number.textContent = value && Number.isSafeInteger(value.seq) ? String(value.seq) : '';
         const note = document.createElement('span');
         note.className = 'terminal-gutter-note';
-        note.textContent = columns.notes && value?.note ? (notesCompact ? '●' : value.note) : '';
-        if (value?.note) {
+        const display = columns.notes && value ? (value.note || '') : '';
+        note.textContent = '';
+        if (columns.notes && (display || value?.marked)) {
+          note.textContent = notesCompact
+            ? (value?.marked ? '★' : '●')
+            : `${value?.marked ? '★ ' : ''}${display}`;
+        }
+        // Marks stay visible when the notes column is closed: the star rides
+        // in front of the sequence number instead.
+        if (!columns.notes && value?.marked && number.textContent) {
+          number.textContent = `★${number.textContent}`;
+          number.title = 'Marked line';
+        }
+        if (columns.notes && (display || value?.marked)) {
           note.style.color = value.noteColor || '';
-          note.title = `${value.note}\n${value.noteSource || 'Note rule'}`;
+          // The full multi-line note/remark is only ever revealed on hover;
+          // the column itself keeps its width and shows just the first line.
+          const full = value.noteFull || display;
+          note.title = `${full || 'Marked line'}\n— ${value.noteSource || 'Note rule'}`;
+          if ((value.noteFull || '').includes('\n')) note.classList.add('multiline-note');
           if (value.noteUser) {
             note.classList.add('user-note');
             note.addEventListener('click', () => lineProvider.noteClick?.(value));

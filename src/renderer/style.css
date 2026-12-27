@@ -745,6 +745,11 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
   color: var(--text); background: var(--bg); font: inherit;
 }
 .log-text-filter { width: min(190px, 24vw); }
+.log-note-filter { width: min(150px, 18vw); }
+.log-marked-toggle[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+.terminal-gutter-note.multiline-note { cursor: help; }
+.log-remark-preview { margin: 0 0 8px; font-size: 12px; opacity: 0.8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 420px; }
+.log-field textarea { font: inherit; resize: vertical; min-height: 4em; width: 100%; box-sizing: border-box; }
 .log-count { margin-left: auto; white-space: nowrap; color: var(--accent); }
 .log-source-status {
   max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted);

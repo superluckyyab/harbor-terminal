@@ -16,7 +16,7 @@ const LAYERS = new Set(['kernel', 'system', 'user', 'other']);
 
 function cleanFilter(value = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
-      || Object.keys(value).some((key) => !['layers', 'apps', 'excludeApps', 'level', 'text'].includes(key))) {
+      || Object.keys(value).some((key) => !['layers', 'apps', 'excludeApps', 'level', 'text', 'noteText', 'marked'].includes(key))) {
     throw new Error('invalid log filter');
   }
   const cleanList = (list, field) => {
@@ -48,6 +48,14 @@ function cleanFilter(value = {}) {
         || /[\x00-\x1f\x7f]/.test(value.text)) throw new Error('invalid text');
     filter.text = value.text;
   }
+  if (value.noteText !== undefined
+      && (typeof value.noteText !== 'string' || value.noteText.length > 200
+        || /[\x00-\x1f\x7f]/.test(value.noteText))) {
+    throw new Error('invalid noteText');
+  }
+  if (value.noteText) filter.noteText = value.noteText;
+  if (value.marked !== undefined && typeof value.marked !== 'boolean') throw new Error('invalid marked');
+  if (value.marked === true) filter.marked = true;
   return filter;
 }
 
@@ -60,7 +68,7 @@ function entryBytes(entry) {
     + 128;
 }
 
-function matches(entry, filter) {
+function matches(entry, filter, extendMatch = null) {
   if (filter.layers && !filter.layers.includes(entry.layer)) return false;
   if (filter.apps && !filter.apps.includes(entry.app)) return false;
   if (filter.excludeApps && filter.excludeApps.includes(entry.app)) return false;
@@ -68,6 +76,9 @@ function matches(entry, filter) {
       && (entry.level === null ? filter.level < 7 : entry.level > filter.level)) return false;
   if (filter.text && !`${entry.app} ${entry.unit || ''} ${entry.message}`.toLocaleLowerCase()
     .includes(filter.text.toLocaleLowerCase())) return false;
+  // noteText/marked are opaque to the core: the host injects annotation and
+  // overlay knowledge through extendMatch.
+  if (extendMatch && !extendMatch(entry, filter)) return false;
   return true;
 }
 
@@ -87,6 +98,7 @@ function copyEntry(entry) {
 
 function createLogSession({
   openExec,
+  extendMatch = null,
   sourceAlive = () => true,
   now = () => Date.now(),
   lines = 2000,
@@ -162,7 +174,7 @@ function createLogSession({
       filter: filterSnapshot(),
       total: nextSeq - 1,
       buffered: entries.length,
-      shown: entries.reduce((count, entry) => count + (matches(entry, filter) ? 1 : 0), 0),
+      shown: entries.reduce((count, entry) => count + (matches(entry, filter, extendMatch) ? 1 : 0), 0),
       droppedLines: lineDrops,
       apps: [...appRows.values()].map((row) => ({ ...row })),
     };
@@ -182,7 +194,7 @@ function createLogSession({
   function matchingEntries(limit = MAX_RESET_ENTRIES) {
     const result = [];
     for (let i = entries.length - 1; i >= 0 && result.length < limit; i -= 1) {
-      if (matches(entries[i], filter)) result.push(copyEntry(entries[i]));
+      if (matches(entries[i], filter, extendMatch)) result.push(copyEntry(entries[i]));
     }
     return result.reverse();
   }
@@ -277,7 +289,7 @@ function createLogSession({
       if (!appRow.unit && stored.unit) appRow.unit = stored.unit;
     }
     try { for (const callback of dataHandlers) callback(copyEntry(stored)); } catch { /* listener */ }
-    if (matches(stored, filter) && !paused) {
+    if (matches(stored, filter, extendMatch) && !paused) {
       pending.push(stored);
       scheduleFlush();
     }
@@ -542,7 +554,7 @@ function createLogSession({
       const entry = entries[i];
       if (after !== undefined && entry.seq <= after) continue;
       if (before !== undefined && entry.seq >= before) continue;
-      if (!matches(entry, queryFilter)) continue;
+      if (!matches(entry, queryFilter, extendMatch)) continue;
       if (selected.length >= limit) {
         more = true;
         break;
@@ -620,7 +632,7 @@ function createLogSession({
     state() {
       return {
         source, status, paused, filter: filterSnapshot(), total: nextSeq - 1, buffered: entries.length,
-        shown: entries.reduce((count, entry) => count + (matches(entry, filter) ? 1 : 0), 0),
+        shown: entries.reduce((count, entry) => count + (matches(entry, filter, extendMatch) ? 1 : 0), 0),
         droppedLines: lineDrops, apps: [...appRows.values()].map((row) => ({ ...row })),
       };
     },

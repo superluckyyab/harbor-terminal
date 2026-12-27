@@ -7,6 +7,7 @@ const IPC = require('../../shared/ipc-channels.cjs');
 const { createLogNotesStore } = require('../../core/logs/notes-store.cjs');
 const { compileLogNotes, matchNote } = require('../../core/logs/notes.cjs');
 const { validSudoSource } = require('../../core/logs/sudo.cjs');
+const { createEntryOverlayStore, overlayKey } = require('../../core/logs/entry-overlays.cjs');
 
 const OPEN_TICKET_MS = 10000;
 const MAX_OPEN_TICKETS = 16;
@@ -29,6 +30,10 @@ function registerLogsIpc({
 }) {
   const tickets = new Map();
   let notesStore = null;
+  // Per-endpoint annotation state shared by the synchronous filter hook and
+  // the renderer-facing overlay IPC: note rules and entry overlays are read
+  // asynchronously, then cached here so matching stays synchronous.
+  const annotations = new Map(); // endpoint -> {matcher, overlays:Object, stores:Map}
 
   function store() {
     if (!notesStore) {
@@ -62,6 +67,7 @@ function registerLogsIpc({
   }
 
   function attachEntry(entry) {
+    void refreshAnnotations(entry);
     const feed = entry.logSession;
     feed.on('batch', (batch) => {
       if (locked()) {
@@ -81,7 +87,10 @@ function registerLogsIpc({
 
   function notifyNotesChanged() {
     for (const entry of sessions.values()) {
-      if (entry.kind === 'logs') send(entry, IPC.LOG_NOTES_CHANGED, entry.id);
+      if (entry.kind === 'logs') {
+        void refreshAnnotations(entry);
+        send(entry, IPC.LOG_NOTES_CHANGED, entry.id);
+      }
     }
   }
 
@@ -117,6 +126,69 @@ function registerLogsIpc({
       return { ok: false, error: 'Log Viewer request could not be delivered' };
     }
     return { ok: true, status: 'opening' };
+  }
+
+  function overlayStoreFor(endpoint) {
+    const key = require('node:crypto').createHash('sha256').update(String(endpoint)).digest('hex').slice(0, 32);
+    const file = path.join(appApi.getPath('userData'), 'log-notes', `overlay-${key}.json`);
+    return createEntryOverlayStore({ file });
+  }
+
+  function annotationState(endpoint) {
+    let state = annotations.get(endpoint);
+    if (!state) {
+      state = { matcher: compileLogNotes({ userRules: [], builtinEnabled: true }), overlays: {}, store: null };
+      annotations.set(endpoint, state);
+    }
+    return state;
+  }
+
+  async function refreshAnnotations(entry) {
+    if (!entry || entry.kind !== 'logs' || !entry.logSession) return;
+    const endpoint = getEndpoint(entry);
+    const state = annotationState(endpoint);
+    if (!state.store) state.store = overlayStoreFor(endpoint);
+    const [matcher, overlays] = await Promise.all([
+      noteMatcher(entry).catch(() => null),
+      state.store.snapshot().catch(() => null),
+    ]);
+    if (sessions.get(entry.id) !== entry) return;
+    if (matcher) state.matcher = matcher;
+    if (overlays) state.overlays = overlays;
+    const filter = entry.logSession.state().filter || {};
+    if (sessions.get(entry.id) === entry && (filter.noteText || filter.marked)) {
+      try { entry.logSession.setFilter(filter); } catch { /* exited */ }
+    }
+  }
+
+  // Synchronous filter hook injected into the log session at creation: the
+  // core matches() knows nothing about notes or overlays, so noteText/marked
+  // criteria are evaluated here against the cached annotation state.
+  function matchAnnotations(endpoint) {
+    return (logEntry, filter) => {
+      if (!filter.noteText && !filter.marked) return true;
+      const state = annotations.get(endpoint);
+      if (!state) return false;
+      const key = overlayKey(logEntry.app, logEntry.message);
+      const overlay = state.overlays[key];
+      if (filter.marked && overlay?.marked !== true) return false;
+      if (filter.noteText) {
+        const needle = filter.noteText.toLocaleLowerCase();
+        const note = matchNote(logEntry, state.matcher);
+        const haystack = `${note?.text || ''}\n${overlay?.remark || ''}`.toLocaleLowerCase();
+        if (!haystack.includes(needle)) return false;
+      }
+      return true;
+    };
+  }
+
+  async function overlayStateResult(entry) {
+    const endpoint = getEndpoint(entry);
+    const state = annotationState(endpoint);
+    if (!state.store) state.store = overlayStoreFor(endpoint);
+    const overlays = await state.store.snapshot();
+    state.overlays = overlays;
+    return { ok: true, overlays };
   }
 
   async function endpointState(entry) {
@@ -303,6 +375,31 @@ function registerLogsIpc({
     return entry.logSession.setPaused(paused);
   });
 
+  ipcMainApi.handle(IPC.LOG_OVERLAY_STATE, async (event, id) => {
+    const entry = logsForOwner(event, id);
+    if (!entry) return { ok: false, error: 'no such Log Viewer session' };
+    const result = await overlayStateResult(entry);
+    if (!isOwnFrame(event) || sessions.get(id) !== entry) throw new Error('Rejected sender');
+    return result;
+  });
+
+  ipcMainApi.handle(IPC.LOG_OVERLAY_EDIT, async (event, id, operation) => {
+    const entry = logsForOwner(event, id);
+    if (!entry) return { ok: false, error: 'no such Log Viewer session' };
+    const endpoint = getEndpoint(entry);
+    const state = annotationState(endpoint);
+    if (!state.store) state.store = overlayStoreFor(endpoint);
+    const overlays = await state.store.edit(operation,
+      () => !locked() && isOwnFrame(event) && sessions.get(id) === entry);
+    if (!isOwnFrame(event) || sessions.get(id) !== entry) throw new Error('Rejected sender');
+    state.overlays = overlays;
+    const filter = entry.logSession.state().filter || {};
+    if (filter.noteText || filter.marked) {
+      try { entry.logSession.setFilter(filter); } catch { /* exited */ }
+    }
+    return { ok: true, overlays };
+  });
+
   ipcMainApi.handle(IPC.LOG_NOTES_STATE, async (event, id, requestedSet) => {
     const entry = logsForOwner(event, id);
     if (!entry) return { ok: false, error: 'no such Log Viewer session' };
@@ -345,6 +442,8 @@ function registerLogsIpc({
 
   return {
     requestOpen,
+    matchAnnotations,
+    refreshAnnotations,
     revokeTicketsFor(sourceId) {
       for (const [token, ticket] of tickets) if (ticket.sourceId === sourceId) tickets.delete(token);
     },

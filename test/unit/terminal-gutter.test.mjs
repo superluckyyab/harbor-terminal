@@ -227,7 +227,7 @@ test('log gutter maps entry timestamps, sequences, and lazy notes only to marker
     assert.equal(gutter.children[0].children[0].textContent, '[03:04:05]');
     assert.equal(gutter.children[0].children[1].textContent, '41');
     assert.equal(gutter.children[0].children[2].textContent, 'SSH 登录成功');
-    assert.equal(gutter.children[0].children[2].title, 'SSH 登录成功\ndefault');
+    assert.equal(gutter.children[0].children[2].title, 'SSH 登录成功\n— default');
     assert.equal(gutter.children[1].children[1].textContent, '');
     assert.equal(gutter.children[2].children[1].textContent, '42');
     assert.equal(gutter.children[2].children[2].textContent, '');

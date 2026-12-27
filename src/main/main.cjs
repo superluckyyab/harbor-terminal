@@ -827,6 +827,7 @@ async function createLogEntry(id, sourceId, sourceEntry, {
   });
   const feed = createLogSession({
     openExec: (command, signal) => sourceEntry.pty.openExec(command, signal),
+    extendMatch: logsIpc?.matchAnnotations(endpoint) || null,
     sourceAlive: () => sessions.get(sourceId) === sourceEntry,
     sudo,
     onExit: (exitCode, signal) => {

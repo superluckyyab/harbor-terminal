@@ -54,6 +54,8 @@ contextBridge.exposeInMainWorld('harbor', {
   logAck: (id, batchId) => ipcRenderer.invoke(IPC.LOG_ACK, id, batchId),
   logFilter: (id, filter) => ipcRenderer.invoke(IPC.LOG_FILTER, id, filter),
   logPause: (id, paused) => ipcRenderer.invoke(IPC.LOG_PAUSE, id, paused),
+  logOverlayState: (id) => ipcRenderer.invoke(IPC.LOG_OVERLAY_STATE, id),
+  logOverlayEdit: (id, operation) => ipcRenderer.invoke(IPC.LOG_OVERLAY_EDIT, id, operation),
   logNotesState: (id, set) => ipcRenderer.invoke(IPC.LOG_NOTES_STATE, id, set),
   logNotesEdit: (id, operation) => ipcRenderer.invoke(IPC.LOG_NOTES_EDIT, id, operation),
   logNotesRemoveSet: (id, name) => navigator.userActivation?.isActive

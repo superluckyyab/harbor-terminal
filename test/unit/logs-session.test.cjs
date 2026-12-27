@@ -208,6 +208,48 @@ test('log session filters display, resets, pauses display, and queries the whole
   assert.throws(() => session.query({ app: 'sshd', limit: 10 }), /invalid log filter/);
 });
 
+test('noteText and marked filters pass validation and defer to the injected extendMatch hook', async (t) => {
+  const channel = new FakeChannel();
+  const batches = [];
+  // The core knows nothing about notes: the host decides per entry. Here the
+  // hook matches entries whose message carries the "annotated" keyword.
+  const session = createLogSession({
+    openExec: async () => channel,
+    extendMatch: (entry, filter) => {
+      if (filter.marked && !entry.message.includes('starred')) return false;
+      if (filter.noteText && !entry.message.includes(filter.noteText)) return false;
+      return true;
+    },
+    onBatch: (batch) => batches.push(batch),
+    flushInterval: 10,
+    stateInterval: 20,
+  });
+  t.after(() => session.kill());
+  await ready();
+  channel.output(marker(),
+    journal('plain entry', { cursor: cursorFor('one') }),
+    journal('starred entry', { cursor: cursorFor('two') }),
+    journal('starred annotated entry', { cursor: cursorFor('three') }));
+  await sleep(20);
+  session.ack(batches.at(-1).id);
+
+  session.setFilter({ marked: true });
+  assert.deepEqual(batches.at(-1).entries.map((entry) => entry.seq), [2, 3]);
+  session.ack(batches.at(-1).id);
+
+  session.setFilter({ marked: true, noteText: 'annotated' });
+  assert.deepEqual(batches.at(-1).entries.map((entry) => entry.seq), [3]);
+  session.ack(batches.at(-1).id);
+
+  session.setFilter({});
+  assert.deepEqual(batches.at(-1).entries.map((entry) => entry.seq), [1, 2, 3]);
+
+  assert.throws(() => session.setFilter({ noteText: 'x'.repeat(201) }), /invalid noteText/);
+  assert.throws(() => session.setFilter({ noteText: 5 }), /invalid noteText/);
+  assert.throws(() => session.setFilter({ marked: 'yes' }), /invalid marked/);
+  assert.doesNotThrow(() => session.setFilter({ marked: false }));
+});
+
 test('log session reset and pause are bounded; filters do not stop collection', async (t) => {
   const channel = new FakeChannel();
   const batches = [];

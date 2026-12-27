@@ -10,8 +10,8 @@ const NOTE_FLAGS = new Set(['i', 'm', 's', 'u']);
 const CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\p{Cf}]/gu;
 
 function sanitizeNoteText(value) {
-  return String(value).replace(/\r\n|\r|\n/g, ' ↵ ').replace(/\t/g, ' ')
-    .replace(CONTROL_RE, '').slice(0, 200);
+  return String(value).replace(/\r\n?/g, '\n').replace(/\t/g, ' ')
+    .replace(CONTROL_RE, '').replace(/\n{3,}/g, '\n\n').slice(0, 500);
 }
 
 function validApp(value) {
@@ -25,8 +25,8 @@ function validateLogNote(rule) {
   if (!NOTE_ID_RE.test(rule.id || '')) throw new Error('invalid note rule id');
   if (rule.enabled !== undefined && typeof rule.enabled !== 'boolean') throw new Error('enabled must be boolean');
   if (!validApp(rule.app)) throw new Error('app must be an exact name or trailing-* prefix');
-  if (typeof rule.note !== 'string' || rule.note.length > 160 || !rule.note.trim()
-      || /[\x00-\x1f\x7f]/.test(rule.note)) throw new Error('note must be 1 to 160 printable characters');
+  if (typeof rule.note !== 'string' || rule.note.length > 500 || !rule.note.trim()
+      || /[\x00-\x08\x0b-\x1f\x7f]/.test(rule.note)) throw new Error('note must be 1 to 500 printable characters');
   const flags = rule.flags === undefined ? '' : rule.flags;
   if (typeof flags !== 'string' || [...flags].some((flag) => !NOTE_FLAGS.has(flag))
       || new Set(flags).size !== flags.length) throw new Error('flags may contain only i, m, s, u');

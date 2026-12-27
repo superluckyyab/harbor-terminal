@@ -1,4 +1,5 @@
 import { compileLogNotes, matchNote } from '../core/logs/notes.cjs';
+import { overlayKey } from '../core/logs/overlay-key.cjs';
 
 const LAYER_NAMES = {
   kernel: 'Kernel',
@@ -138,6 +139,20 @@ export function createLogViewer({
   text.placeholder = 'Filter text';
   text.setAttribute('aria-label', 'Filter log text');
 
+  const noteText = document.createElement('input');
+  noteText.type = 'search';
+  noteText.maxLength = 200;
+  noteText.className = 'log-control log-text-filter log-note-filter';
+  noteText.placeholder = 'Filter notes';
+  noteText.setAttribute('aria-label', 'Filter notes and remarks');
+
+  const markedToggle = document.createElement('button');
+  markedToggle.type = 'button';
+  markedToggle.className = 'log-control log-marked-toggle';
+  markedToggle.textContent = 'Marked';
+  markedToggle.setAttribute('aria-pressed', 'false');
+  markedToggle.title = 'Show only marked lines';
+
   const pauseButton = document.createElement('button');
   pauseButton.type = 'button';
   pauseButton.className = 'log-control';
@@ -163,7 +178,7 @@ export function createLogViewer({
   const sourceStatus = document.createElement('span');
   sourceStatus.className = 'log-source-status';
 
-  root.append(appsButton, appsPopup, level, text, pauseButton, notesButton,
+  root.append(appsButton, appsPopup, level, text, noteText, markedToggle, pauseButton, notesButton,
     notesPopup, addNoteButton, count, sourceStatus);
   if (!record.request.sudoSource) {
     const sudoButton = document.createElement('button');
@@ -201,6 +216,9 @@ export function createLogViewer({
   let revision = 0;
   let rowMap = { key: '', rows: new Map() };
   let noteCache = new Map();
+  let overlays = {};
+  let overlayRevision = 0;
+  const overlayKeys = new WeakMap();
   let disposed = false;
   let opened = false;
   let appsSearch = '';
@@ -226,20 +244,150 @@ export function createLogViewer({
     record.terminalGutter?.refresh();
   }
 
+  function keyForEntry(entry) {
+    let key = overlayKeys.get(entry);
+    if (!key) {
+      key = overlayKey(entry.app, entry.message);
+      overlayKeys.set(entry, key);
+    }
+    return key;
+  }
+
   function noteFor(entry) {
     const old = noteCache.get(entry.seq);
-    if (old && old.revision === rulesRevision) return old.note;
+    if (old && old.revision === rulesRevision && old.overlayRevision === overlayRevision) return old.note;
     const matched = matchNote(entry, matcher);
-    const note = matched ? {
-      text: matched.text,
-      color: noteColorToCss(matched.color, getPalette()),
-      source: matched.sourceName || (matched.builtin ? 'Built-in' : noteState.activeSet || 'User set'),
-      ruleId: matched.ruleId,
-      user: matched.source === 'user',
+    const overlay = overlays[keyForEntry(entry)];
+    const parts = [];
+    if (matched) parts.push(matched.text);
+    if (overlay?.remark) parts.push(overlay.remark);
+    const full = parts.join('\n');
+    const note = (matched || overlay) ? {
+      text: full.split('\n')[0],
+      full,
+      color: matched ? noteColorToCss(matched.color, getPalette()) : '',
+      source: [
+        matched ? matched.sourceName || (matched.builtin ? 'Built-in' : noteState.activeSet || 'User set') : '',
+        overlay?.remark ? 'Remark' : '',
+      ].filter(Boolean).join(' + ') || 'Marked',
+      ruleId: matched?.ruleId || '',
+      user: matched?.source === 'user',
+      marked: overlay?.marked === true,
+      hasRemark: Boolean(overlay?.remark),
     } : null;
-    noteCache.set(entry.seq, { revision: rulesRevision, note });
+    noteCache.set(entry.seq, { revision: rulesRevision, overlayRevision, note });
     if (noteCache.size > 12000) noteCache.delete(noteCache.keys().next().value);
     return note;
+  }
+
+  async function editOverlay(operation) {
+    try {
+      const result = await window.harbor.logOverlayEdit(record.id, operation);
+      if (!result?.ok) throw new Error(result?.error || 'edit rejected');
+      overlays = result.overlays || {};
+      overlayRevision += 1;
+      noteCache.clear();
+      record.terminalGutter?.refresh();
+      return result;
+    } catch (error) {
+      if (!record.disposed) record.setLogStatus?.(`Overlay was not changed: ${error.message}`, true);
+      return { ok: false, error: error.message };
+    }
+  }
+
+  async function loadOverlays() {
+    if (!currentRecord()) return;
+    try {
+      const result = await window.harbor.logOverlayState(record.id);
+      if (result?.ok && currentRecord()) {
+        overlays = result.overlays || {};
+        overlayRevision += 1;
+        noteCache.clear();
+        record.terminalGutter?.refresh();
+      }
+    } catch (error) {
+      if (!record.disposed) record.setLogStatus?.(`Overlays could not be loaded: ${error.message}`, true);
+    }
+  }
+
+  function rowAtPoint(clientY) {
+    const screen = record.termHost?.querySelector('.xterm-screen');
+    const rect = screen?.getBoundingClientRect();
+    if (!rect?.height || clientY < rect.top || clientY >= rect.bottom || !term.rows) return null;
+    const buffer = term.buffer.normal;
+    return buffer.viewportY + Math.floor((clientY - rect.top) / (rect.height / term.rows));
+  }
+
+  function remarkDialog(entry, key, existing = '') {
+    const { dialog, form } = createDialog(existing ? 'Edit remark' : 'Add remark');
+    const preview = document.createElement('p');
+    preview.className = 'log-remark-preview';
+    preview.textContent = `${entry.app}: ${entry.message.slice(0, 160)}`;
+    form.appendChild(preview);
+    const input = document.createElement('textarea');
+    input.maxLength = 1000;
+    input.rows = 4;
+    input.value = existing;
+    input.placeholder = 'Your own remark, shown on top of the note. Line breaks are kept.';
+    input.setAttribute('aria-label', 'Remark text');
+    addField(form, 'Remark', input);
+    const error = document.createElement('small');
+    error.className = 'log-dialog-error';
+    error.hidden = true;
+    form.appendChild(error);
+    const buttons = document.createElement('div');
+    buttons.className = 'log-dialog-actions';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.textContent = 'Cancel';
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.textContent = existing ? 'Save remark' : 'Add remark';
+    buttons.append(cancel, save);
+    form.appendChild(buttons);
+    const close = () => { dialog.close(); dialog.remove(); };
+    cancel.addEventListener('click', close);
+    save.addEventListener('click', async () => {
+      save.disabled = true;
+      const result = await editOverlay({
+        op: 'remark', key, app: entry.app, message: entry.message,
+        remark: input.value.trim() ? input.value : null,
+      });
+      if (result?.ok) close();
+      else {
+        save.disabled = false;
+        error.textContent = result?.error || 'The remark was rejected.';
+        error.hidden = false;
+      }
+    });
+    dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(); });
+    dialog.showModal();
+    input.focus();
+  }
+
+  // Menu items for the row under a right-click, merged into the terminal
+  // context menu by app.js. Returns [] when the click missed all log rows.
+  function contextItems(clientY) {
+    const row = rowAtPoint(clientY);
+    const entry = row === null ? null : entryAtRow(row);
+    if (!entry || !currentRecord() || record.exited) return [];
+    const key = keyForEntry(entry);
+    const overlay = overlays[key] || {};
+    const target = { key, app: entry.app, message: entry.message };
+    const items = [{
+      label: overlay.marked ? 'Unmark line' : 'Mark line',
+      action: () => void editOverlay({ op: 'mark', ...target, marked: !overlay.marked }),
+    }, {
+      label: overlay.remark ? 'Edit remark…' : 'Add remark…',
+      action: () => remarkDialog(entry, key, overlay.remark || ''),
+    }];
+    if (overlay.remark) {
+      items.push({
+        label: 'Remove remark',
+        action: () => void editOverlay({ op: 'remark', ...target, remark: null }),
+      });
+    }
+    return items;
   }
 
   // Every rendered entry ends with a newline, so counting unwrapped rows back
@@ -275,10 +423,12 @@ export function createLogViewer({
         time: entry.time,
         seq: entry.seq,
         note: note?.text || '',
+        noteFull: note?.full || '',
         noteColor: note?.color || '',
         noteSource: note?.source || '',
         noteRuleId: note?.ruleId || '',
         noteUser: note?.user === true,
+        marked: note?.marked === true,
       };
     },
     entryAtRow,
@@ -739,9 +889,10 @@ export function createLogViewer({
     app.maxLength = 64;
     app.placeholder = 'Any application';
     app.value = editing?.app || entry?.app || '';
-    const note = document.createElement('input');
-    note.maxLength = 160;
-    note.placeholder = 'What is happening?';
+    const note = document.createElement('textarea');
+    note.maxLength = 500;
+    note.rows = 2;
+    note.placeholder = 'What is happening? Line breaks are kept.';
     note.value = editing?.note || '';
     const color = document.createElement('input');
     color.type = 'color';
@@ -835,15 +986,23 @@ export function createLogViewer({
   level.addEventListener('change', () => {
     void applyFilter({ level: level.value === '' ? undefined : Number(level.value) });
   });
-  text.addEventListener('input', () => {
-    clearTimeout(filterTimer);
-    filterTimer = setTimeout(() => {
-      filterTimer = null;
-      void applyFilter({ text: text.value || undefined });
-    }, 150);
-  });
-  text.addEventListener('blur', () => {
-    if (filterTimer === null) text.value = state.filter?.text || '';
+  let noteFilterTimer = null;
+  const armFilter = (input, key, getTimer, setTimer) => {
+    input.addEventListener('input', () => {
+      clearTimeout(getTimer());
+      setTimer(setTimeout(() => {
+        setTimer(null);
+        void applyFilter({ [key]: input.value || undefined });
+      }, 150));
+    });
+    input.addEventListener('blur', () => {
+      if (getTimer() === null) input.value = state.filter?.[key] || '';
+    });
+  };
+  armFilter(text, 'text', () => filterTimer, (v) => { filterTimer = v; });
+  armFilter(noteText, 'noteText', () => noteFilterTimer, (v) => { noteFilterTimer = v; });
+  markedToggle.addEventListener('click', () => {
+    void applyFilter({ marked: filterState.marked === true ? undefined : true });
   });
 
   const unsubs = [
@@ -852,10 +1011,16 @@ export function createLogViewer({
       state = { ...state, ...next };
       level.value = Number.isInteger(state.filter?.level) ? String(state.filter.level) : '';
       const textPending = filterTimer !== null || document.activeElement === text;
+      const noteTextPending = noteFilterTimer !== null || document.activeElement === noteText;
       const incomingFilter = { ...(state.filter || {}) };
       if (textPending) incomingFilter.text = text.value || undefined;
+      if (noteTextPending) incomingFilter.noteText = noteText.value || undefined;
       filterState = incomingFilter;
       if (!textPending) text.value = state.filter?.text || '';
+      if (!noteTextPending) noteText.value = state.filter?.noteText || '';
+      const markedOn = state.filter?.marked === true;
+      markedToggle.setAttribute('aria-pressed', String(markedOn));
+      markedToggle.classList.toggle('active', markedOn);
       pauseButton.textContent = state.paused ? 'Resume' : 'Pause';
       updateCount();
       if (!appsPopup.hidden) {
@@ -874,6 +1039,7 @@ export function createLogViewer({
   updateCount();
   return {
     element: root,
+    contextItems,
     get phase() { return phase; },
     lineProvider,
     refresh() {
@@ -905,6 +1071,7 @@ export function createLogViewer({
       state = { ...state, ...(result.state || {}) };
       updateCount();
       await loadNotes();
+      await loadOverlays();
       return result;
     },
     async reconnect() {
@@ -925,6 +1092,7 @@ export function createLogViewer({
     dispose() {
       disposed = true;
       clearTimeout(filterTimer);
+      clearTimeout(noteFilterTimer);
       for (const unsub of unsubs) { try { unsub(); } catch { /* gone */ } }
       clearRendered();
       root.remove();

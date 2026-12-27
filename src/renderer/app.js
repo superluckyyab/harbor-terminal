@@ -3806,12 +3806,17 @@ function showTerminalMenu(t, e) {
   const writable = !t.exited && t.sessionReady && !t.readOnly && !t.localMode;
   const keyword = hasSelection ? normalizePinnedSearchTerm(t.term.getSelection()) : null;
   const pinned = keyword !== null && pinnedSearches.has(keyword);
+  // Log Viewer rows add mark/remark items for the exact row under the
+  // pointer; the log viewer computes the row itself from the click position.
+  const logItems = t.kind === 'logs' && typeof t.logViewer?.contextItems === 'function'
+    ? t.logViewer.contextItems(e.clientY) : [];
   showPopupMenu(e.clientX, e.clientY, [
     { label: 'Copy', disabled: !hasSelection, action: () => void copyTerminalSelection(t) },
     { label: pinned ? 'Remove from Search' : 'Add to Search', disabled: keyword === null,
       action: () => (pinned ? removeSearchTerm(keyword) : addSelectionToSearch(t, keyword)) },
     { label: 'Paste…', disabled: !writable, action: () => void openPasteDialog(undefined, t, { quick: true }) },
     { label: 'Select All', action: () => { try { t.term.selectAll(); t.term.focus(); } catch { /* gone */ } } },
+    ...(logItems.length ? ['sep', ...logItems] : []),
     'sep',
     { label: 'Rename…', action: () => void renameTabRecord(t) },
     { label: 'Open Log Viewer', disabled: !canOpenLogViewer(t), action: () => openLogViewer(t) },
