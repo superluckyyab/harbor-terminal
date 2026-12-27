@@ -50,8 +50,11 @@ test('note sets and per-host active preferences persist with private atomic file
     assert.equal((await store.getState('ssh://bob@host-b:22')).set, null);
     const setFile = path.join(dir, 'custom.json');
     assert.deepEqual(await store.readSet('custom'), { version: 1, rules: [added.rule] });
-    assert.equal((await fsp.stat(setFile)).mode & 0o777, 0o600);
-    assert.equal((await fsp.stat(path.join(dir, 'index.v1.json'))).mode & 0o777, 0o600);
+    // Windows has no POSIX permission bits: every file reports 0o666 there,
+    // and the privacy of the note files rests on the user profile ACLs.
+    const expectedMode = process.platform === 'win32' ? 0o666 : 0o600;
+    assert.equal((await fsp.stat(setFile)).mode & 0o777, expectedMode);
+    assert.equal((await fsp.stat(path.join(dir, 'index.v1.json'))).mode & 0o777, expectedMode);
   });
 });
 
