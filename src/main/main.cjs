@@ -17,7 +17,7 @@ const { makeSearchUrl } = require('../core/workspace/online-search.cjs');
 const { asChildChannel } = require('../core/transport/ssh/transport.cjs');
 const { createRuntime, createSessionManager } = require('../core/session/index.cjs');
 const { createSshPasswordChoice } = require('../core/transport/ssh/password-choice.cjs');
-const { createPasswordVault, findPasswordBinding } = require('../core/storage/onekey-password.cjs');
+const { createPasswordVault, findPasswordBinding, findBoundEndpointUsers } = require('../core/storage/onekey-password.cjs');
 const { registerStorageIpc } = require('./ipc/storage.ipc.cjs');
 const { registerAgentIpc } = require('./ipc/agent.ipc.cjs');
 const { registerSessionIpc } = require('./ipc/session.ipc.cjs');
@@ -251,6 +251,23 @@ ipcMain.handle(IPC.SESSION_CREATE, async (event, id, request) => {
       jumpUser: remote.jump?.user || localSshUser, jumpPort: remote.jump?.port || '',
     };
   };
+  // The username field only feeds the SSH handshake, so a saved profile can
+  // carry no user at all. Without adoption the auth would start as the local
+  // account, the per-user password binding could never match, and every
+  // connect would prompt again despite Remember. When exactly one sign-in is
+  // remembered for the endpoint, connect as that user; an explicit username
+  // or ambiguous vault keeps the untouched flow.
+  if (descriptor.builtinSsh && descriptor.remote && !descriptor.remote.user) {
+    try {
+      const vaultSnapshot = await getOneKeyStore().snapshot();
+      if (sshAccess()) {
+        const boundUsers = findBoundEndpointUsers(vaultSnapshot, sshPasswordEndpoint(descriptor.remote, null));
+        if (boundUsers.length === 1) {
+          descriptor.remote = { ...descriptor.remote, user: boundUsers[0] };
+        }
+      }
+    } catch { /* an unreadable vault must not affect the connection */ }
+  }
   const runtime = await createRuntime({
     descriptor,
     request,

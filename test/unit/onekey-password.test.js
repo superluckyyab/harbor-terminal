@@ -9,7 +9,7 @@ const {
   emptyStore, sanitizeStore,
 } = require('../../src/core/storage/onekey-model.cjs');
 const {
-  createPasswordVault, findPasswordBinding, passwordFingerprint,
+  createPasswordVault, findPasswordBinding, findBoundEndpointUsers, passwordFingerprint,
   createPasswordChoiceAttempt,
 } = require('../../src/core/storage/onekey-password.cjs');
 const { createOneKeyStore } = require('../../src/core/storage/onekey.cjs');
@@ -101,6 +101,41 @@ test('deterministic endpoint bindings separate SSH user and jump, leaving Serial
   assert.equal(findPasswordBinding(snap, { ...ssh, jumpUser: 'other' }), jump);
   assert.equal(findPasswordBinding(snap, { protocol: 'serial', path: 'COM5' }), serial);
   assert.equal(serial, null);
+});
+
+test('saving again for the same endpoint refreshes the bound entry instead of duplicating it', async () => {
+  const vault = fakeVault();
+  const manager = createPasswordVault({ store: vault, owns: () => true });
+  const first = await manager.save(ssh, 'secret-one');
+  const again = await manager.save(ssh, 'secret-two');
+  const snap = await vault.snapshot();
+  assert.equal(again, first);
+  assert.equal(snap.store.entries.length, 1, 'no duplicate entry accumulates');
+  assert.equal(snap.store.entries[0].name, 'alice@host.example:22 via relay@jump.example:2222');
+  assert.equal(findPasswordBinding(snap, ssh), first);
+  assert.deepEqual(await vault.answers(first, 'alice', null), ['secret-two']);
+  // A credential for another user on the same host is a distinct endpoint and
+  // still gets its own entry.
+  const other = await manager.save({ ...ssh, user: 'bob' }, 'secret-bob');
+  assert.notEqual(other, first);
+  assert.equal((await vault.snapshot()).store.entries.length, 2);
+});
+
+test('bound endpoint users finds only sign-ins whose binding matches the host', async () => {
+  const vault = fakeVault();
+  const manager = createPasswordVault({ store: vault, owns: () => true });
+  await manager.save(ssh, 'secret');
+  const snap = await vault.snapshot();
+  // The lookup endpoint has no user yet — exactly what an empty username field produces.
+  const anonymous = { ...ssh, user: '' };
+  assert.deepEqual(findBoundEndpointUsers(snap, anonymous), ['alice']);
+  assert.deepEqual(findBoundEndpointUsers(snap, { ...anonymous, host: 'other.example' }), []);
+  assert.deepEqual(findBoundEndpointUsers(snap, { ...anonymous, port: 2222 }), []);
+  assert.deepEqual(findBoundEndpointUsers(snap, { ...anonymous, protocol: 'tcp' }), []);
+
+  // A second user on the same host makes the sign-in ambiguous.
+  await manager.save({ ...ssh, user: 'bob' }, 'secret-bob');
+  assert.deepEqual(findBoundEndpointUsers(await vault.snapshot(), anonymous).sort(), ['alice', 'bob']);
 });
 
 test('selected OneKey binds by ID without replacing its saved credential', async () => {

@@ -39,6 +39,24 @@ function findPasswordBinding(snapshot, endpoint) {
   return entry && credential?.hasPassword ? id : null;
 }
 
+// Distinct usernames with a bound, password-carrying SSH credential for this
+// endpoint, ignoring the endpoint's own user. Lets a connection that started
+// without a username adopt the only remembered sign-in for the host.
+function findBoundEndpointUsers(snapshot, endpoint) {
+  const store = snapshot?.store;
+  if (!store || endpoint.protocol !== 'ssh') return [];
+  const users = new Set();
+  for (const entry of store.entries) {
+    if (entry.kind !== 'ssh' || !entry.user) continue;
+    const credential = snapshot.credentials?.find((row) => row.id === entry.id);
+    if (!credential?.hasPassword) continue;
+    if (findBinding(store, passwordFingerprint({ ...endpoint, user: entry.user })) === entry.id) {
+      users.add(entry.user);
+    }
+  }
+  return [...users];
+}
+
 function createPasswordChoiceAttempt(onReady) {
   let choice = null;
   const clear = () => {
@@ -83,7 +101,15 @@ function createPasswordVault({ store, owns }) {
   async function save(endpoint, password) {
     if (endpoint.protocol !== 'ssh') return null;
     const snap = await store.snapshot();
-    if (!owns() || snap.store?.entries.length >= MAX_ENTRIES) return null;
+    if (!owns()) return null;
+    // A credential is already bound to this exact endpoint: refresh it in
+    // place rather than accumulating duplicate entries on every manual login.
+    const bound = findPasswordBinding(snap, endpoint);
+    if (bound) {
+      await store.save(snap.revision, snap.store, [{ id: bound, password }], owns);
+      return owns() ? bound : null;
+    }
+    if (snap.store?.entries.length >= MAX_ENTRIES) return null;
     const next = snap.store || emptyStore();
     const base = passwordProfileName(endpoint);
     const names = new Set(next.entries.map((row) => row.name.toLowerCase()));
@@ -103,6 +129,6 @@ function createPasswordVault({ store, owns }) {
 }
 
 module.exports = {
-  passwordProfileName, passwordFingerprint, findPasswordBinding,
+  passwordProfileName, passwordFingerprint, findPasswordBinding, findBoundEndpointUsers,
   createPasswordChoiceAttempt, createPasswordVault,
 };
