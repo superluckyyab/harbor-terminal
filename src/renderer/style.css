@@ -814,7 +814,7 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
   .log-text-filter { flex: 1 1 60px; width: 60px; }
 }
 @container log-toolbar (max-width: 300px) {
-  .log-toolbar > select, .log-text-filter, .log-add-note { display: none; }
+  .log-toolbar > select, .log-text-filter, .log-add-note, .log-marked-toggle { display: none; }
   .log-toolbar .log-sudo { padding-inline: 4px; font-size: 0; }
   .log-toolbar .log-sudo::after { content: 'sudo'; font-size: 11px; }
 }
