@@ -160,7 +160,7 @@ export function createLogViewer({
 
   const notesButton = document.createElement('button');
   notesButton.type = 'button';
-  notesButton.className = 'log-control';
+  notesButton.className = 'log-control log-notes-toggle';
   notesButton.textContent = 'Notes';
   const notesPopup = document.createElement('div');
   notesPopup.className = 'log-popup log-notes-popup';

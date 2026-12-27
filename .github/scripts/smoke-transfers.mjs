@@ -879,7 +879,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     logId = await openLogViewer();
     await waitFor('reopened Log Viewer controls', () => evaluate(
       `Boolean(document.querySelector('#terminal-area .pane.active .log-toolbar'))`));
-    await click('#terminal-area .pane.active .log-toolbar > button:nth-of-type(3)');
+    await click('#terminal-area .pane.active .log-notes-toggle');
     await waitFor('saved note set restored on reopen', () => evaluate(
       `document.querySelector('#terminal-area .pane.active .log-notes-popup select')?.value === 'smoke-notes'`));
     assert.equal(await logSession().then((row) => row?.sourceId), id);
