@@ -685,7 +685,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       const dialog = document.querySelector('.log-dialog[open]');
       const value = (name) => [...dialog.querySelectorAll('.log-field')]
         .find((field) => field.querySelector('span')?.textContent === name)
-        ?.querySelector('input')?.value;
+        ?.querySelector('input, textarea')?.value;
       return {
         title: dialog.querySelector('h3')?.textContent,
         pattern: value('Pattern'),
@@ -703,7 +703,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await evaluate(`(() => {
       const field = [...document.querySelectorAll('.log-dialog .log-field')]
         .find((item) => item.querySelector('span')?.textContent === 'Note')
-        ?.querySelector('input');
+        ?.querySelector('input, textarea');
       field.value = 'Edited fixture: $1';
       field.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
