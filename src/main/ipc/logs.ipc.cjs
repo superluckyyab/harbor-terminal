@@ -491,6 +491,20 @@ function registerLogsIpc({
     return result;
   });
 
+  ipcMainApi.handle(IPC.LOG_NOTES_RENAME_SET, async (event, id, name, newName) => {
+    const entry = logsForOwner(event, id);
+    if (!entry || locked()) throw new Error('Rejected sender');
+    const win = getMainWindow();
+    if (!win || win.isDestroyed() || win.webContents.id !== event.sender.id
+        || (!win.isFocused() && !event.sender.isFocused())) throw new Error('Window not focused');
+    const owns = () => !locked() && isOwnFrame(event) && sessions.get(id) === entry;
+    const { notes, endpoint } = await endpointState(entry);
+    if (!owns()) throw new Error('Log notes edit was revoked');
+    const result = await notes.renameSet(endpoint, name, newName, owns);
+    if (!owns()) throw new Error('Rejected sender');
+    return result;
+  });
+
   ipcMainApi.handle(IPC.LOG_NOTES_OPEN, async (event, id) => {
     const entry = logsForOwner(event, id);
     const win = getMainWindow();

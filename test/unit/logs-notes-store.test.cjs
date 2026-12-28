@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -33,6 +34,7 @@ test('set names are Unicode-safe and reject Windows reserved names', () => {
   assert.equal(validSetName('日志-一'), true);
   assert.equal(validSetName('CON'), false);
   assert.equal(validSetName('lpt9'), false);
+  assert.equal(validSetName(`overlay-${'a'.repeat(32)}`), false);
   assert.equal(validSetName('../escape'), false);
   assert.equal(validSetName(''), false);
 });
@@ -109,6 +111,108 @@ test('set deletion clears active selection for every saved endpoint', async () =
   });
 });
 
+test('renaming a shared set preserves host preferences, rules and exact bytes across reopen', async () => {
+  await withStore(async ({ dir, store }) => {
+    const first = 'ssh://alice@host-a:22';
+    const second = 'ssh://bob@host-b:22';
+    const unrelated = 'ssh://carol@host-c:22';
+    await store.createSet('shared');
+    await store.edit(first, { op: 'set-use', name: 'shared' });
+    await store.edit(first, { op: 'builtin', enabled: false });
+    await store.edit(second, { op: 'set-use', name: 'shared' });
+    await store.edit(second, { op: 'builtin', enabled: true });
+    const added = await store.edit(first, { op: 'note-add', rule: rule() });
+    const sourceFile = path.join(dir, 'shared.json');
+    const originalBytes = await fsp.readFile(sourceFile);
+
+    assert.deepEqual(await store.renameSet(first, 'shared', 'shared'), { ok: true, name: 'shared' });
+    assert.deepEqual(await store.renameSet(first, 'shared', 'renamed'), { ok: true, name: 'renamed' });
+    assert.deepEqual(await fsp.readFile(path.join(dir, 'renamed.json')), originalBytes);
+    const expectedMode = process.platform === 'win32' ? 0o666 : 0o600;
+    assert.equal((await fsp.stat(path.join(dir, 'renamed.json'))).mode & 0o777, expectedMode);
+    assert.equal(await fsp.readFile(sourceFile).then(() => true, () => false), false);
+    assert.deepEqual((await store.readSet('renamed')).rules, [added.rule]);
+    assert.deepEqual(await store.getState(first).then(({ set, builtin }) => ({ set, builtin })),
+      { set: 'renamed', builtin: false });
+    assert.deepEqual(await store.getState(second).then(({ set, builtin }) => ({ set, builtin })),
+      { set: 'renamed', builtin: true });
+    assert.deepEqual(await store.getState(unrelated).then(({ set, builtin }) => ({ set, builtin })),
+      { set: null, builtin: true });
+
+    store.close();
+    const reopened = createLogNotesStore({ dir });
+    try {
+      assert.deepEqual((await reopened.readSet('renamed')).rules, [added.rule]);
+      assert.equal((await reopened.getState(first)).set, 'renamed');
+      assert.equal((await reopened.getState(second)).set, 'renamed');
+      assert.equal((await reopened.getState(unrelated)).set, null);
+    } finally { reopened.close(); }
+  });
+});
+
+test('rename rejects invalid, stale, occupied and revoked operations without disturbing files', async () => {
+  await withStore(async ({ dir, store }) => {
+    const endpoint = 'rename-host';
+    await store.createSet('source');
+    await store.edit(endpoint, { op: 'set-use', name: 'source' });
+    await store.createSet('Taken');
+    await assert.rejects(store.createSet('taken'), /already exists/);
+    await store.createSet('corrupt');
+    await fsp.writeFile(path.join(dir, 'corrupt.json'), '{not json', { mode: 0o600 });
+    await store.list();
+    const sourceBytes = await fsp.readFile(path.join(dir, 'source.json'));
+    const takenBytes = await fsp.readFile(path.join(dir, 'Taken.json'));
+    const corruptBytes = await fsp.readFile(path.join(dir, 'corrupt.json'));
+
+    for (const destination of ['../escape', 'Taken', 'taken', 'corrupt']) {
+      await assert.rejects(store.renameSet(endpoint, 'source', destination));
+    }
+    await assert.rejects(store.renameSet(endpoint, 'corrupt', 'fresh-corrupt'), /corrupt/);
+    await assert.rejects(store.renameSet(endpoint, '../source', 'fresh'), /invalid note set name/);
+    await assert.rejects(store.renameSet('stale-host', 'source', 'fresh'), /no longer active/);
+    let ownsChecks = 0;
+    await assert.rejects(store.renameSet(endpoint, 'source', 'fresh', () => ++ownsChecks === 1),
+      /revoked/);
+    assert.equal(ownsChecks, 2, 'ownership is rechecked at the atomic index commit after staging');
+    assert.deepEqual(await fsp.readFile(path.join(dir, 'source.json')), sourceBytes);
+    assert.deepEqual(await fsp.readFile(path.join(dir, 'Taken.json')), takenBytes);
+    assert.deepEqual(await fsp.readFile(path.join(dir, 'corrupt.json')), corruptBytes);
+    assert.equal(await fsp.readFile(path.join(dir, 'fresh.json')).then(() => true, () => false), false);
+    assert.equal(await fsp.readFile(path.join(dir, 'fresh-corrupt.json')).then(() => true, () => false), false);
+    assert.equal((await store.getState(endpoint)).set, 'source');
+    let checks = 0;
+    const externalBytes = Buffer.concat([sourceBytes, Buffer.from('\nexternal edit')]);
+    await assert.rejects(store.renameSet(endpoint, 'source', 'external-edit', () => {
+      checks += 1;
+      if (checks === 2) fs.writeFileSync(path.join(dir, 'source.json'), externalBytes);
+      return true;
+    }), /changed during rename/);
+    assert.deepEqual(await fsp.readFile(path.join(dir, 'source.json')), externalBytes);
+    assert.equal(await fsp.readFile(path.join(dir, 'external-edit.json')).then(() => true, () => false), false);
+    assert.equal((await store.getState(endpoint)).set, 'source');
+  });
+});
+
+test('internal overlay files are ignored and cannot be a rename target while real warnings remain', async () => {
+  await withStore(async ({ dir, store }) => {
+    const endpoint = 'overlay-host';
+    const overlayName = `overlay-${'a'.repeat(32)}`;
+    const overlayFile = path.join(dir, `${overlayName}.json`);
+    const overlayBytes = JSON.stringify({ version: 1, entries: {} });
+    await fsp.writeFile(overlayFile, overlayBytes, { mode: 0o600 });
+    await fsp.writeFile(path.join(dir, 'broken.json'), '{bad notes');
+    await store.createSet('source');
+    await store.edit(endpoint, { op: 'set-use', name: 'source' });
+
+    const state = await store.list();
+    assert.equal(state.sets.some((set) => set.name === overlayName), false);
+    assert.equal(state.warnings.some((item) => item.name === overlayName), false);
+    assert.ok(state.warnings.some((item) => item.name === 'broken' && item.message));
+    await assert.rejects(store.renameSet(endpoint, 'source', overlayName), /invalid note set name/);
+    assert.equal(await fsp.readFile(overlayFile, 'utf8'), overlayBytes);
+  });
+});
+
 test('corrupt sets warn and refuse edits without overwriting source bytes', async () => {
   await withStore(async ({ dir, store }) => {
     const file = path.join(dir, 'default.json');
@@ -124,13 +228,20 @@ test('corrupt sets warn and refuse edits without overwriting source bytes', asyn
 
 test('corrupt index warns and blocks writes instead of replacing it', async () => {
   await withStore(async ({ dir, store }) => {
+    await store.createSet('active');
+    await store.edit('host', { op: 'set-use', name: 'active' });
+    const setFile = path.join(dir, 'active.json');
+    const setBytes = await fsp.readFile(setFile);
     const file = path.join(dir, 'index.v1.json');
     const original = '{"version":2}';
     await fsp.writeFile(file, original, { mode: 0o600 });
     const state = await store.getState('host');
     assert.ok(state.warnings.some((item) => item.name === 'index.v1'));
     await assert.rejects(store.edit('host', { op: 'builtin', enabled: false }), /index is corrupt/);
+    await assert.rejects(store.renameSet('host', 'active', 'renamed'), /index is corrupt/);
     assert.equal(await fsp.readFile(file, 'utf8'), original);
+    assert.deepEqual(await fsp.readFile(setFile), setBytes);
+    assert.equal(await fsp.readFile(path.join(dir, 'renamed.json')).then(() => true, () => false), false);
   });
 });
 
@@ -166,6 +277,9 @@ test('limits enforce the maximum number of sets, rules and serialized bytes', as
       await store.edit('host', { op: 'note-add', rule: rule({ note: `rule ${i}` }) });
     }
     await assert.rejects(store.edit('host', { op: 'note-add', rule: rule() }), /maximum of 200/);
+    assert.equal((await store.renameSet('host', 'set-0', 'renamed-0')).ok, true);
+    assert.equal((await store.list()).sets.length, MAX_SETS, 'renaming uses no extra set slot');
+    assert.equal((await store.readSet('renamed-0')).rules.length, MAX_RULES);
     assert.ok(MAX_BYTES >= 256 * 1024);
   });
 });

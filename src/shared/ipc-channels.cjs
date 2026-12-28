@@ -31,6 +31,7 @@ module.exports = Object.freeze({
   LOG_NOTES_EDIT: 'logs:notes-edit',
   LOG_NOTES_OPEN: 'logs:notes-open',
   LOG_NOTES_REMOVE_SET: 'logs:notes-remove-set',
+  LOG_NOTES_RENAME_SET: 'logs:notes-rename-set',
   LOG_OPEN_REQUEST: 'logs:open-request',
   LOG_BATCH: 'logs:batch',
   LOG_STATE: 'logs:state',

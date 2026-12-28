@@ -470,10 +470,29 @@ export function attachTerminalGutter(term, termHost, enabled = false, { lineProv
         note.dataset.row = String(row);
         const display = columns.notes && value ? (value.note || '') : '';
         note.textContent = '';
-        if (columns.notes && (display || value?.marked)) {
-          note.textContent = notesCompact
+        if (columns.notes && (display || value?.marked || value?.noteFind)) {
+          const noteText = notesCompact
             ? (value?.marked ? '★' : '●')
             : `${value?.marked ? '★ ' : ''}${display}`;
+          const noteFind = value?.noteFind;
+          if (noteFind) {
+            note.classList.add('note-find-hit');
+            let offset = 0;
+            for (const match of noteText.matchAll(noteFind)) {
+              const start = match.index;
+              if (start > offset) note.appendChild(document.createTextNode(noteText.slice(offset, start)));
+              const mark = document.createElement('mark');
+              mark.textContent = match[0];
+              note.appendChild(mark);
+              offset = start + match[0].length;
+            }
+            if (offset < noteText.length) {
+              note.appendChild(document.createTextNode(noteText.slice(offset)));
+            }
+            if (!note.childNodes.length) note.textContent = noteText;
+          } else {
+            note.textContent = noteText;
+          }
         }
         // Marks stay visible when the notes column is closed: the star rides
         // in front of the sequence number instead.
@@ -481,7 +500,7 @@ export function attachTerminalGutter(term, termHost, enabled = false, { lineProv
           number.textContent = `★${number.textContent}`;
           number.title = 'Marked line';
         }
-        if (columns.notes && (display || value?.marked)) {
+        if (columns.notes && (display || value?.marked || value?.noteFind)) {
           note.style.color = value.noteColor || '';
           // The full multi-line note/remark is only ever revealed on hover;
           // the column itself keeps its width and shows just the first line.

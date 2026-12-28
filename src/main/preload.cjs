@@ -68,6 +68,9 @@ contextBridge.exposeInMainWorld('harbor', {
   logNotesRemoveSet: (id, name) => navigator.userActivation?.isActive
     ? ipcRenderer.invoke(IPC.LOG_NOTES_REMOVE_SET, id, name)
     : Promise.reject(new Error('Deleting a note set requires a user gesture')),
+  logNotesRenameSet: (id, name, newName) => navigator.userActivation?.isActive
+    ? ipcRenderer.invoke(IPC.LOG_NOTES_RENAME_SET, id, name, newName)
+    : Promise.reject(new Error('Renaming a note set requires a user gesture')),
   logNotesOpen: (id) => navigator.userActivation?.isActive
     ? ipcRenderer.invoke(IPC.LOG_NOTES_OPEN, id)
     : Promise.reject(new Error('Opening notes requires a user gesture')),

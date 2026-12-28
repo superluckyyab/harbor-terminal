@@ -177,6 +177,44 @@ test('offline picker issues sender-bound one-use tokens and never grants takeove
   } finally { h.ipc.close(); }
 });
 
+test('note set rename is focused renderer-only IPC and respects ownership and screen lock', async (t) => {
+  const userData = await fsp.mkdtemp(path.join(os.tmpdir(), 'harbor-log-rename-ipc-'));
+  const h = harness({ userData });
+  t.after(async () => {
+    h.ipc.close();
+    await fsp.rm(userData, { recursive: true, force: true });
+  });
+  const opened = await h.handler(IPC.LOG_OPEN)(h.event, logId, sourceId);
+  assert.equal(opened.ok, true);
+  const entry = h.sessions.get(logId);
+  const edit = h.handler(IPC.LOG_NOTES_EDIT);
+  await edit(h.event, logId, { op: 'set-create', name: 'renderer-set' });
+  await edit(h.event, logId, { op: 'set-use', name: 'renderer-set' });
+  const rename = h.handler(IPC.LOG_NOTES_RENAME_SET);
+
+  await assert.rejects(rename({ sender: { id: ownerId + 1, isFocused: () => true } },
+    logId, 'renderer-set', 'renamed'), /Rejected sender/);
+  h.setFocused(false);
+  await assert.rejects(rename(h.event, logId, 'renderer-set', 'renamed'), /focused/);
+  h.setFocused(true);
+  h.setLocked(true);
+  await assert.rejects(rename(h.event, logId, 'renderer-set', 'renamed'), /Rejected/);
+  h.setLocked(false);
+  h.setOwned(false);
+  await assert.rejects(rename(h.event, logId, 'renderer-set', 'renamed'), /Rejected/);
+  h.setOwned(true);
+
+  await assert.rejects(h.ipc.agentNotesEdit(entry, {
+    op: 'set-rename', name: 'renderer-set', newName: 'agent-set',
+  }), /unsupported notes operation/);
+  const result = await rename(h.event, logId, 'renderer-set', 'renamed');
+  assert.deepEqual(result, { ok: true, name: 'renamed' });
+  const state = await h.handler(IPC.LOG_NOTES_STATE)(h.event, logId);
+  assert.equal(state.activeSet, 'renamed');
+  assert.equal(state.sets.some((set) => set.name === 'renderer-set'), false);
+  assert.equal(state.sets.some((set) => set.name === 'renamed'), true);
+});
+
 test('sudo logs require a focused owner and fixed source; never inherit a dsh ticket', async () => {
   const h = harness();
   try {

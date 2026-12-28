@@ -50,9 +50,10 @@ function noteColorToCss(color, palette = {}) {
   return typeof resolved === 'string' && /^#[\da-f]{6}$/i.test(resolved) ? resolved : '';
 }
 
-function createDialog(title) {
+function createDialog(title, sessionId) {
   const dialog = document.createElement('dialog');
   dialog.className = 'log-dialog';
+  dialog.dataset.logSession = sessionId;
   const form = document.createElement('form');
   form.method = 'dialog';
   const heading = document.createElement('h3');
@@ -156,6 +157,13 @@ export function createLogViewer({
   noteText.placeholder = 'Filter notes';
   noteText.setAttribute('aria-label', 'Filter notes and remarks');
 
+  const noteFind = document.createElement('input');
+  noteFind.type = 'search';
+  noteFind.maxLength = 200;
+  noteFind.className = 'log-control log-text-filter log-note-find';
+  noteFind.placeholder = 'Find notes';
+  noteFind.setAttribute('aria-label', 'Find text in visible notes');
+
   const markedToggle = document.createElement('button');
   markedToggle.type = 'button';
   markedToggle.className = 'log-control log-marked-toggle';
@@ -184,7 +192,7 @@ export function createLogViewer({
   const sourceStatus = document.createElement('span');
   sourceStatus.className = 'log-source-status';
 
-  root.append(appsButton, appsPopup, level, text, noteText, markedToggle, pauseButton, notesButton,
+  root.append(appsButton, appsPopup, level, text, noteText, noteFind, markedToggle, pauseButton, notesButton,
     notesPopup, count, sourceStatus);
   if (record.request.offline) {
     const importButton = document.createElement('button');
@@ -246,6 +254,8 @@ export function createLogViewer({
   let disposed = false;
   let opened = false;
   let appsSearch = '';
+  let noteFindPattern = null;
+  let renderedNotesSignature = null;
   let resetScrollPending = false;
   let renderedAppsSignature = '';
   let renderedFilterSignature = '';
@@ -306,6 +316,12 @@ export function createLogViewer({
     return note;
   }
 
+  function refreshNoteFind() {
+    const query = noteFind.value;
+    noteFindPattern = query ? new RegExp(escLiteral(query), 'giu') : null;
+    record.terminalGutter?.refresh();
+  }
+
   async function editOverlay(operation) {
     try {
       const result = await window.harbor.logOverlayEdit(record.id, operation);
@@ -345,7 +361,7 @@ export function createLogViewer({
   }
 
   function remarkDialog(entry, key, existing = '', ruleNote = '') {
-    const { dialog, form } = createDialog(existing ? 'Edit remark' : 'Add remark');
+    const { dialog, form } = createDialog(existing ? 'Edit remark' : 'Add remark', record.id);
     const preview = document.createElement('p');
     preview.className = 'log-remark-preview';
     preview.textContent = `${entry.app}: ${entry.message.slice(0, 160)}`;
@@ -467,6 +483,8 @@ export function createLogViewer({
         noteRuleId: note?.ruleId || '',
         noteUser: note?.user === true,
         marked: note?.marked === true,
+        noteFind: note?.full && noteFindPattern
+          && !note.full.matchAll(noteFindPattern).next().done ? noteFindPattern : null,
       };
     },
     entryAtRow,
@@ -826,6 +844,21 @@ export function createLogViewer({
     }
   }
 
+  function notesWarningText() {
+    return (noteState.warnings || []).map((item) =>
+      typeof item === 'string' ? item : item?.name && item?.message ? `${item.name}: ${item.message}` : '')
+      .filter(Boolean).join(' · ');
+  }
+
+  function notesPopupSignature() {
+    return JSON.stringify({
+      builtin: noteState.builtinEnabled !== false,
+      activeSet: noteState.activeSet || null,
+      sets: (noteState.sets || []).map(({ name, broken }) => [name, broken === true]),
+      warnings: notesWarningText(),
+    });
+  }
+
   async function editNotes(operation) {
     try {
       const result = await window.harbor.logNotesEdit(record.id, operation);
@@ -839,6 +872,9 @@ export function createLogViewer({
   }
 
   function renderNotesPopup() {
+    const signature = notesPopupSignature();
+    if (notesPopup.childElementCount && signature === renderedNotesSignature) return;
+    renderedNotesSignature = signature;
     notesPopup.replaceChildren();
     const builtins = document.createElement('label');
     builtins.className = 'log-notes-option';
@@ -874,11 +910,28 @@ export function createLogViewer({
     actions.className = 'log-popup-actions';
     const create = document.createElement('button');
     create.type = 'button';
-    create.textContent = 'New set…';
-    create.addEventListener('click', () => void createSetDialog());
+    create.textContent = 'New';
+    create.title = 'Create a note set';
+    create.setAttribute('aria-label', 'Create a note set');
+    create.addEventListener('click', () => void setDialog());
+    const rename = document.createElement('button');
+    rename.type = 'button';
+    rename.textContent = 'Rename';
+    rename.title = 'Rename the active note set';
+    rename.setAttribute('aria-label', 'Rename the active note set');
+    const activeSet = noteState.activeSet;
+    const activeValid = Boolean(activeSet && (noteState.sets || []).some((row) =>
+      row.name === activeSet && row.broken !== true));
+    rename.disabled = !activeValid;
+    rename.addEventListener('click', () => {
+      const originalName = noteState.activeSet;
+      if (originalName) void setDialog(originalName);
+    });
     const open = document.createElement('button');
     open.type = 'button';
-    open.textContent = 'Open file…';
+    open.textContent = 'Open';
+    open.title = 'Open the active note set file';
+    open.setAttribute('aria-label', 'Open the active note set file');
     open.addEventListener('click', async () => {
       try {
         const result = await window.harbor.logNotesOpen(record.id);
@@ -889,54 +942,94 @@ export function createLogViewer({
     });
     const remove = document.createElement('button');
     remove.type = 'button';
-    remove.textContent = 'Delete set…';
-    remove.disabled = !noteState.activeSet;
-    remove.addEventListener('click', () => void removeSetDialog());
-    actions.append(create, open, remove);
+    remove.textContent = 'Delete';
+    remove.title = 'Delete the active note set';
+    remove.setAttribute('aria-label', 'Delete the active note set');
+    remove.disabled = !activeValid;
+    remove.addEventListener('click', () => {
+      const originalName = noteState.activeSet;
+      if (originalName) void removeSetDialog(originalName);
+    });
+    actions.append(create, rename, open, remove);
     notesPopup.appendChild(actions);
     const warning = document.createElement('small');
     warning.className = 'log-notes-warning';
-    warning.textContent = (noteState.warnings || []).join(' · ');
+    warning.textContent = notesWarningText();
     if (warning.textContent) notesPopup.appendChild(warning);
   }
 
-  function createSetDialog() {
-    const { dialog, form } = createDialog('Create note set');
+  function setDialog(existingName = null) {
+    const renaming = existingName !== null;
+    const { dialog, form } = createDialog(renaming ? 'Rename note set' : 'Create note set', record.id);
+    form.noValidate = true;
     const name = document.createElement('input');
     name.maxLength = 48;
     name.required = true;
     name.autocomplete = 'off';
+    name.value = renaming ? existingName : '';
     addField(form, 'Name', name);
+    const error = document.createElement('small');
+    error.className = 'log-dialog-error';
+    error.hidden = true;
+    form.appendChild(error);
     const buttons = document.createElement('div');
     buttons.className = 'log-dialog-actions';
     const cancel = document.createElement('button');
     cancel.type = 'button';
     cancel.textContent = 'Cancel';
     const save = document.createElement('button');
-    save.type = 'button';
-    save.textContent = 'Create';
+    save.type = 'submit';
+    save.textContent = renaming ? 'Rename' : 'Create';
     buttons.append(cancel, save);
     form.appendChild(buttons);
     const close = () => { dialog.close(); dialog.remove(); };
     cancel.addEventListener('click', close);
-    save.addEventListener('click', async () => {
-      if (!name.value.trim()) return;
-      save.disabled = true;
-      if ((await editNotes({ op: 'set-create', name: name.value.trim() }))?.ok) {
-        await editNotes({ op: 'set-use', name: name.value.trim() });
+    let createdName = null;
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!event.isTrusted) return;
+      const nextName = name.value.trim();
+      if (!nextName) {
+        error.textContent = 'Name is required';
+        error.hidden = false;
+        return;
       }
-      close();
+      save.disabled = true;
+      error.hidden = true;
+      try {
+        if (renaming) {
+          const result = await window.harbor.logNotesRenameSet(record.id, existingName, nextName);
+          if (!result?.ok) throw new Error(result?.error || 'rename rejected');
+        } else if (createdName !== nextName) {
+          const result = await window.harbor.logNotesEdit(record.id, { op: 'set-create', name: nextName });
+          if (!result?.ok) throw new Error(result?.error || 'create rejected');
+          createdName = nextName;
+          name.disabled = true;
+        }
+        if (!renaming) {
+          const result = await window.harbor.logNotesEdit(record.id, { op: 'set-use', name: nextName });
+          if (!result?.ok) throw new Error(result?.error || 'select rejected');
+        }
+        await loadNotes();
+        close();
+      } catch (failure) {
+        error.textContent = failure.message || String(failure);
+        error.hidden = false;
+      } finally {
+        save.disabled = false;
+      }
     });
     dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(); });
     dialog.showModal();
     name.focus();
+    if (renaming) name.select();
   }
 
-  function removeSetDialog() {
-    if (!noteState.activeSet) return;
-    const { dialog, form } = createDialog('Delete note set');
+  function removeSetDialog(originalName) {
+    if (!originalName) return;
+    const { dialog, form } = createDialog('Delete note set', record.id);
     const message = document.createElement('p');
-    message.textContent = `Delete “${noteState.activeSet}” and its rules?`;
+    message.textContent = `Delete “${originalName}” and its rules?`;
     form.appendChild(message);
     const buttons = document.createElement('div');
     buttons.className = 'log-dialog-actions';
@@ -953,7 +1046,7 @@ export function createLogViewer({
     remove.addEventListener('click', async () => {
       remove.disabled = true;
       try {
-        const result = await window.harbor.logNotesRemoveSet(record.id, noteState.activeSet);
+        const result = await window.harbor.logNotesRemoveSet(record.id, originalName);
         if (!result?.ok) throw new Error(result?.error || 'delete rejected');
         await loadNotes();
       } catch (error) {
@@ -975,6 +1068,23 @@ export function createLogViewer({
     appsPopup.hidden = true;
     if (!notesPopup.hidden) void loadNotes();
   });
+  const onPopupPointerDown = (event) => {
+    const target = event.target;
+    if (!appsPopup.hidden && !appsPopup.contains(target) && !appsButton.contains(target)) {
+      appsPopup.hidden = true;
+    }
+    if (!notesPopup.hidden && !notesPopup.contains(target) && !notesButton.contains(target)) {
+      notesPopup.hidden = true;
+    }
+  };
+  const onPopupKeyDown = (event) => {
+    if (event.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+    appsPopup.hidden = true;
+    notesPopup.hidden = true;
+  };
+  document.addEventListener('pointerdown', onPopupPointerDown, true);
+  document.addEventListener('keydown', onPopupKeyDown, true);
+  noteFind.addEventListener('input', refreshNoteFind);
   pauseButton.addEventListener('click', async () => {
     try {
       const result = await window.harbor.logPause(record.id, !state.paused);
@@ -1099,6 +1209,8 @@ export function createLogViewer({
       disposed = true;
       clearTimeout(filterTimer);
       clearTimeout(noteFilterTimer);
+      document.removeEventListener('pointerdown', onPopupPointerDown, true);
+      document.removeEventListener('keydown', onPopupKeyDown, true);
       for (const unsub of unsubs) { try { unsub(); } catch { /* gone */ } }
       clearRendered();
       root.remove();

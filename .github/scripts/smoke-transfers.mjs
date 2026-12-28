@@ -546,6 +546,12 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
         && [...document.querySelectorAll('#terminal-area .pane.active .log-apps-popup .log-app-option')]
           .some((row) => row.textContent.includes('nginx'))
     `));
+    await click('#terminal-area .pane.active .log-text-filter');
+    await waitFor('Apps popup closes on an outside toolbar click', () => evaluate(
+      `document.querySelector('#terminal-area .pane.active .log-apps-popup')?.hidden === true`));
+    await click('#terminal-area .pane.active .log-toolbar > button:first-child');
+    await waitFor('Apps popup reopens after outside dismissal', () => evaluate(
+      `document.querySelector('#terminal-area .pane.active .log-apps-popup')?.hidden === false`));
     await capture('log-viewer-apps-popup');
     await click('#terminal-area .pane.active .log-apps-popup .log-app-layer input');
     await waitFor('layer heading toggles the Kernel layer', () => evaluate(`
@@ -698,7 +704,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     assert.deepEqual(await evaluate(`(() => {
       const note = document.querySelector(${JSON.stringify(noteSelector)});
       return {
-        dialog: Boolean(document.querySelector('.log-dialog[open]')),
+        dialog: Boolean(document.querySelector('.log-dialog[data-log-session="${logId}"][open]')),
         selected: note?.closest('.terminal-gutter-row')?.classList.contains('note-selected'),
         userSelect: note && getComputedStyle(note).userSelect,
       };
@@ -711,14 +717,14 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       return labels.includes('Copy note') && labels.includes('Add remark…');
     })()`));
     await clickText('.popup-menu button', 'Add remark…');
-    assert.match(await evaluate(`document.querySelector('.log-dialog[open] .log-remark-rule')?.textContent || ''`),
+    assert.match(await evaluate(`document.querySelector('.log-dialog[data-log-session="${logId}"][open] .log-remark-rule')?.textContent || ''`),
       /Fixture note: already in scrollback/);
     await evaluate(`(() => {
-      const field = document.querySelector('.log-dialog[open] textarea');
+      const field = document.querySelector('.log-dialog[data-log-session="${logId}"][open] textarea');
       field.value = 'Extra smoke remark';
       field.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
-    await clickText('.log-dialog[open] button', 'Add remark');
+    await clickText(`.log-dialog[data-log-session="${logId}"][open] button`, 'Add remark');
     await waitFor('extra remark updates the gutter note', () => evaluate(`
       [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-row')]
         .some((row) => row.children[2]?.textContent === 'Fixture note: already in scrollback | Extra smoke remark')
@@ -726,6 +732,100 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     const notes = await agentCli('log-notes', logId);
     assert.ok(notes.rules.some((rule) => rule.note === 'Fixture note: $1'),
       'adding a remark leaves the user rule unchanged');
+    const findInput = '#terminal-area .pane.active .log-note-find';
+    const findCount = await evaluate(`document.querySelector('#terminal-area .pane.active .log-count')?.textContent`);
+    const filterNotesValue = await evaluate(`document.querySelector('#terminal-area .pane.active .log-note-filter')?.value`);
+    const visibleNoteRows = await evaluate(`document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-row').length`);
+    await evaluate(`(() => {
+      const input = document.querySelector(${JSON.stringify(findInput)});
+      input.value = 'fixture note: already in scrollback';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await waitFor('Find notes highlights without filtering other notes or counts', () => evaluate(`
+      [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-note mark')]
+        .some((mark) => mark.textContent === 'Fixture note: already in scrollback')
+      && [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-note')]
+        .some((note) => note.textContent.includes('SSH 登录成功'))
+      && document.querySelector('#terminal-area .pane.active .log-count')?.textContent === ${JSON.stringify(findCount)}
+      && document.querySelector('#terminal-area .pane.active .log-note-filter')?.value === ${JSON.stringify(filterNotesValue)}
+    `));
+    await evaluate(`(() => {
+      const input = document.querySelector(${JSON.stringify(findInput)});
+      input.value = '[.*';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await waitFor('regex punctuation stays literal and does not filter rows', () => evaluate(`
+      document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-note mark').length === 0
+      && document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-row').length === ${visibleNoteRows}
+      && document.querySelector('#terminal-area .pane.active .log-count')?.textContent === ${JSON.stringify(findCount)}
+    `));
+    await evaluate(`(() => {
+      const input = document.querySelector(${JSON.stringify(findInput)});
+      input.value = 'EXTRA SMOKE REMARK';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await waitFor('Find notes highlights the extra remark case-insensitively', () => evaluate(`
+      [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-note mark')]
+        .some((mark) => mark.textContent === 'Extra smoke remark')
+    `));
+    await evaluate(`(() => {
+      const input = document.querySelector(${JSON.stringify(findInput)});
+      input.value = '';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await waitFor('clearing Find notes removes all note highlights', () => evaluate(`(() =>
+      document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-note mark').length === 0
+      && document.querySelector('#terminal-area .pane.active .log-count')?.textContent
+        === ${JSON.stringify(findCount)}
+      && document.querySelector('#terminal-area .pane.active .log-note-filter')?.value
+        === ${JSON.stringify(filterNotesValue)}
+      && [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-note')]
+        .some((note) => note.textContent.includes('SSH 登录成功'))
+    )()`));
+
+    const notesToggle = '#terminal-area .pane.active .log-notes-toggle';
+    await click(notesToggle);
+    await waitFor('compact Notes actions render', () => evaluate(`(() => {
+      const popup = document.querySelector('#terminal-area .pane.active .log-notes-popup');
+      const buttons = [...popup.querySelectorAll('.log-popup-actions button')];
+      return popup && !popup.hidden
+        && buttons.map((button) => button.textContent).join(',') === 'New,Rename,Open,Delete'
+        && !buttons.find((button) => button.textContent === 'Rename')?.disabled
+        && !buttons.find((button) => button.textContent === 'Delete')?.disabled;
+    })()`));
+    await click(findInput);
+    await waitFor('Notes popup closes on outside click', () => evaluate(
+      `document.querySelector('#terminal-area .pane.active .log-notes-popup')?.hidden === true`));
+    await click(notesToggle);
+    await waitFor('Notes popup reopens from its toggle', () => evaluate(
+      `document.querySelector('#terminal-area .pane.active .log-notes-popup')?.hidden === false`));
+    await clickText('#terminal-area .pane.active .log-notes-popup .log-popup-actions button', 'Rename');
+    await waitFor('Rename dialog captures the active set name', () => evaluate(`(() => {
+      const dialog = document.querySelector('.log-dialog[data-log-session="${logId}"][open]');
+      return dialog?.querySelector('h3')?.textContent === 'Rename note set'
+        && [...dialog.querySelectorAll('.log-field')]
+          .find((field) => field.querySelector('span')?.textContent === 'Name')
+          ?.querySelector('input')?.value === 'smoke-notes';
+    })()`));
+    await evaluate(`(() => {
+      const input = [...document.querySelectorAll('.log-dialog[data-log-session="${logId}"][open] .log-field')]
+        .find((field) => field.querySelector('span')?.textContent === 'Name')?.querySelector('input');
+      input.value = 'smoke-renamed';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await clickText(`.log-dialog[data-log-session="${logId}"][open] button`, 'Rename');
+    await waitFor('renamed set remains active with notes intact', () => evaluate(`(() => {
+      const popup = document.querySelector('#terminal-area .pane.active .log-notes-popup');
+      const note = [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-note')]
+        .find((cell) => cell.textContent.includes('Fixture note: already in scrollback'));
+      return popup?.querySelector('select')?.value === 'smoke-renamed'
+        && note?.textContent === 'Fixture note: already in scrollback | Extra smoke remark'
+        && !popup.textContent.includes('[object Object]')
+        && !popup.textContent.includes('overlay-');
+    })()`));
+    const renamedNotes = await agentCli('log-notes', logId);
+    assert.ok(renamedNotes.rules.some((rule) => rule.note === 'Fixture note: $1'),
+      'renaming preserves the original note rule');
     const builtInNoteColor = await evaluate(`(() => {
       const note = [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-note')]
         .find((cell) => cell.textContent.includes('SSH 登录成功'));
@@ -895,7 +995,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       `Boolean(document.querySelector('#terminal-area .pane.active .log-toolbar'))`));
     await click('#terminal-area .pane.active .log-notes-toggle');
     await waitFor('saved note set restored on reopen', () => evaluate(
-      `document.querySelector('#terminal-area .pane.active .log-notes-popup select')?.value === 'smoke-notes'`));
+      `document.querySelector('#terminal-area .pane.active .log-notes-popup select')?.value === 'smoke-renamed'`));
     assert.equal(await logSession().then((row) => row?.sourceId), id);
     await capture('log-viewer-reopened');
     await click(`#tabs li[data-sid="${logId}"] .close`);

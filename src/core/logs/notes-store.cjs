@@ -12,10 +12,16 @@ const MAX_RULES = 200;
 const MAX_BYTES = 256 * 1024;
 const SET_NAME_RE = /^[\p{L}\p{N}_-]{1,48}$/u;
 const RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const RESERVED_OVERLAY_NAME = /^overlay-[a-f0-9]{32}$/i;
 const MISSING = Symbol('missing');
 
 function validSetName(name) {
-  return typeof name === 'string' && SET_NAME_RE.test(name) && !RESERVED_NAMES.test(name);
+  return typeof name === 'string' && SET_NAME_RE.test(name) && !RESERVED_NAMES.test(name)
+    && !RESERVED_OVERLAY_NAME.test(name);
+}
+
+function setNameKey(name) {
+  return name.normalize('NFKC').toLowerCase();
 }
 
 function plainObject(value) {
@@ -273,7 +279,10 @@ function createLogNotesStore({ dir, onChanged = () => {} } = {}) {
 
   async function createSetNow(name, { use = false, endpoint = '', owns = () => true } = {}) {
     if (!validSetName(name)) throw new Error('invalid note set name');
-    if (sets.has(name) || broken.has(name)) throw new Error('note set already exists or is corrupt');
+    const key = setNameKey(name);
+    if ([...sets.keys(), ...broken].some((existing) => setNameKey(existing) === key)) {
+      throw new Error('note set already exists or is corrupt');
+    }
     await writeSet(name, [], owns);
     if (use) await saveHost(endpoint, { set: name }, owns);
     try { onChanged(); } catch { /* observer */ }
@@ -302,6 +311,69 @@ function createLogNotesStore({ dir, onChanged = () => {} } = {}) {
       await writeIndex({ version: 1, hosts });
       try { onChanged(); } catch { /* observer */ }
       return { ok: true, name };
+    });
+  }
+
+  async function renameSet(endpoint, name, newName, owns = () => true) {
+    return enqueue(async () => {
+      await load();
+      if (!validSetName(name) || !validSetName(newName)) throw new Error('invalid note set name');
+      if (indexBroken) throw new Error('notes index is corrupt; refusing edits');
+      if (broken.has(name)) throw new Error('note set is corrupt; refusing edits');
+      if (!sets.has(name)) throw new Error('unknown note set');
+      if (getHost(endpoint).set !== name) throw new Error('note set is no longer active');
+      if (name === newName) return { ok: true, name: newName };
+      const destination = setNameKey(newName);
+      if ([...sets.keys(), ...broken].some((existing) =>
+        setNameKey(existing) === destination)) {
+        throw new Error('note set already exists or is corrupt');
+      }
+
+      const sourceFile = setFile(name);
+      const destinationFile = setFile(newName);
+      const sourceStat = await fsp.stat(sourceFile);
+      const renamed = sets.get(name);
+      const previousIndex = index;
+      const nextIndex = {
+        version: 1,
+        hosts: Object.fromEntries(Object.entries(index.hosts).map(([key, row]) => [
+          key, row.set === name ? { ...row, set: newName } : { ...row },
+        ])),
+      };
+      let staged = false;
+      let indexCommitted = false;
+      try {
+        assertOwns(owns);
+        await fsp.copyFile(sourceFile, destinationFile, fs.constants.COPYFILE_EXCL);
+        staged = true;
+        try { await fsp.chmod(destinationFile, 0o600); } catch { /* platform may not support modes */ }
+        await writeIndex(nextIndex, owns);
+        indexCommitted = true;
+        try {
+          const currentStat = await fsp.stat(sourceFile);
+          if (currentStat.dev !== sourceStat.dev || currentStat.ino !== sourceStat.ino
+              || currentStat.size !== sourceStat.size || currentStat.mtimeMs !== sourceStat.mtimeMs
+              || currentStat.ctimeMs !== sourceStat.ctimeMs) {
+            throw new Error('note set changed during rename; refusing to remove the original');
+          }
+          await fsp.unlink(sourceFile);
+        } catch (unlinkError) {
+          try {
+            await writeIndex(previousIndex, () => true);
+            indexCommitted = false;
+          } catch (rollbackError) {
+            throw new Error(`Could not remove old note set: ${unlinkError.message}; could not restore index: ${rollbackError.message}`);
+          }
+          throw unlinkError;
+        }
+        sets.delete(name);
+        sets.set(newName, renamed);
+        try { onChanged(); } catch { /* observer */ }
+        return { ok: true, name: newName };
+      } catch (error) {
+        if (staged && !indexCommitted) await fsp.unlink(destinationFile).catch(() => {});
+        throw error;
+      }
     });
   }
 
@@ -438,6 +510,7 @@ function createLogNotesStore({ dir, onChanged = () => {} } = {}) {
     },
     createSet,
     removeSet,
+    renameSet,
     edit,
     watch,
     close,
