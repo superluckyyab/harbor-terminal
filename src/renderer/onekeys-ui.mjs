@@ -10,7 +10,7 @@ import {
   loadOneKeys,
   makeSshEntry, cleanEntryName, cleanOneKeyUser,
   cleanIdentityFile, cleanIdentityFiles, IDENTITY_SYSTEMS,
-  cleanPattern, entryKindFor,
+  cleanPattern, entryKindFor, entryCompatible,
   bindingFingerprint, findBinding, setBinding,
 } from './onekeys.mjs';
 
@@ -512,17 +512,20 @@ function renderSessionsEditor(right) {
   const checkedRows = () => profileRows().filter((r) => sessionChecked.has(r.name));
   const rebuildBulk = () => {
     const picked = checkedRows();
-    const kinds = new Set(picked.map((r) => r.kind));
     bulkSel.innerHTML = '';
     const none = el('option', null, 'None'); none.value = '';
     bulkSel.appendChild(none);
-    if (kinds.size === 1) {
-      for (const e of draft.entries.filter((e2) => e2.kind === [...kinds][0])) {
-        const o = el('option', null, e.name); o.value = e.id;
-        bulkSel.appendChild(o);
-      }
+    const includesSerial = picked.some((row) => row.proto === 'serial');
+    for (const entry of draft.entries.filter((item) =>
+      picked.length > 0 && picked.every((row) => entryCompatible(item, row.proto)))) {
+      const label = includesSerial
+        ? `${entry.name} (${entry.kind === 'ssh' ? 'SSH' : 'Account'})`
+        : entry.name;
+      const o = el('option', null, label);
+      o.value = entry.id;
+      bulkSel.appendChild(o);
     }
-    bulkSel.disabled = !canEdit() || picked.length === 0 || kinds.size > 1;
+    bulkSel.disabled = !canEdit() || picked.length === 0;
     bulkBtn.disabled = bulkSel.disabled;
   };
   const renderRows = () => {
@@ -546,15 +549,15 @@ function renderSessionsEditor(right) {
         rebuildBulk();
       });
       const label = el('span', 'okm-sname', `${row.name} (${row.proto} ${row.endpoint})`);
-      // Real compatible picker: only entries of the endpoint's OneKey kind,
-      // plus an explicit None option — kind mixing is impossible because the
-      // list is already filtered.
+      // Real compatible picker: only entries accepted by this protocol,
+      // plus an explicit None option.
       const sel = el('select', 'filter okm-sel');
       sel.setAttribute('aria-label', `OneKey for ${row.name}`);
       const none = el('option', null, 'None'); none.value = '';
       sel.appendChild(none);
-      for (const e of draft.entries.filter((e2) => e2.kind === row.kind)) {
-        const o = el('option', null, e.name); o.value = e.id;
+      for (const e of draft.entries.filter((entry) => entryCompatible(entry, row.proto))) {
+        const suffix = row.proto === 'serial' ? ` (${e.kind === 'ssh' ? 'SSH' : 'Account'})` : '';
+        const o = el('option', null, `${e.name}${suffix}`); o.value = e.id;
         sel.appendChild(o);
       }
       const bound = findBinding(draft, row.fp);
@@ -582,11 +585,12 @@ function renderSessionsEditor(right) {
   const bulkApply = () => {
     const picked = checkedRows();
     if (picked.length === 0) { okmError('Select one or more sessions first.'); return; }
-    const kinds = new Set(picked.map((r) => r.kind));
-    if (kinds.size > 1) { okmError('Selected sessions need different OneKey kinds — assign them separately.'); return; }
     const id = bulkSel.value;
     const entry = id ? draft.entries.find((e) => e.id === id) : null;
-    if (entry && entry.kind !== [...kinds][0]) { okmError('That OneKey kind does not match the selected sessions.'); return; }
+    if (entry && !picked.every((row) => entryCompatible(entry, row.proto))) {
+      okmError('That OneKey is not compatible with every selected session.');
+      return;
+    }
     for (const row of picked) {
       try { setBinding(draft, row.fp, id === '' ? null : id); }
       catch (err) { okmError(err.message); return; }

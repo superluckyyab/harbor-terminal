@@ -133,8 +133,10 @@ reference still differ; no pixel-equality claim is made.
   fingerprint (`path` serial-only, `jumpHost`/`jumpPort` SSH-only) — an
   edited profile detaches rather than migrating the assignment, and editing
   host/port/device/jump in New Session drops an auto-applied binding so it
-  cannot follow the endpoint. The New
-  Session dropdown selects for the next connection only.
+  cannot follow the endpoint. SSH OneKeys may be shared by independent SSH
+  and serial bindings. On serial, the selected id only preselects a saved
+  password after a password prompt; every send still needs user confirmation.
+  The New Session dropdown selects for the next connection only.
 - Session/Recent metadata storage: `userData/sessions.v1.json` — an
   independent atomic file (0o600 temporary file + rename, bounded size and
   entry counts, strict v1 shape) beside but never merged into the OneKey

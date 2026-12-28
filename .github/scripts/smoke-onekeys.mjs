@@ -89,6 +89,97 @@ export async function smokeOnekeys({ cdp, evaluate, waitFor, capture, fixture, p
   await waitFor('manager closed on cancel', () => evaluate(`!document.getElementById('onekey-manager').open`));
   assert.equal(await readFile(vaultPath, 'utf8'), before, 'Cancel keeps the vault untouched');
 
+  // ---- shared SSH OneKey bindings on a serial profile and an SSH profile ----
+  const serialProfileName = `Fixture Serial Share ${Date.now().toString(36)}`;
+  const sshProfileName = `Fixture SSH Share ${Date.now().toString(36)}`;
+  const oneKeySnapshot = await evaluate('window.harbor.readOneKeys()');
+  const fixtureOneKeyId = oneKeySnapshot.store.entries.find((entry) => entry.name === 'Fixture OneKey')?.id;
+  assert.ok(fixtureOneKeyId, 'fixture SSH OneKey id is available');
+  await evaluate(`${byId('btn-new-tab')}.click()`);
+  const serialSetup = await evaluate(`(() => {
+    const serial = document.querySelector('input[name="proto"][value="serial"]');
+    serial.checked = true;
+    serial.dispatchEvent(new Event('change', { bubbles: true }));
+    const device = ${byId('device')};
+    device.replaceChildren(...['COM10', 'COM11'].map((path) => {
+      const option = document.createElement('option');
+      option.value = path; option.textContent = path; return option;
+    }));
+    device.value = 'COM10';
+    device.dispatchEvent(new Event('change', { bubbles: true }));
+    const key = ${byId('f-onekey')};
+    key.value = ${JSON.stringify(fixtureOneKeyId)};
+    key.dispatchEvent(new Event('change', { bubbles: true }));
+    const selected = key.value;
+    const selectedLabel = [...key.options].find((option) => option.value === selected)?.textContent;
+    device.value = 'COM11';
+    device.dispatchEvent(new Event('change', { bubbles: true }));
+    const detached = key.value === '';
+    device.value = 'COM10';
+    device.dispatchEvent(new Event('change', { bubbles: true }));
+    const remainsDetached = key.value === '';
+    ${byId('profile-name')}.value = ${JSON.stringify(serialProfileName)};
+    ${byId('btn-profile-save')}.click();
+    const ssh = document.querySelector('input[name="proto"][value="ssh"]');
+    ssh.checked = true;
+    ssh.dispatchEvent(new Event('change', { bubbles: true }));
+    ${byId('host')}.value = '127.0.0.1';
+    ${byId('port')}.value = ${JSON.stringify(String(fixture.port))};
+    ${byId('user')}.value = ${JSON.stringify(FIXTURE_USER)};
+    ${byId('profile-name')}.value = ${JSON.stringify(sshProfileName)};
+    ${byId('btn-profile-save')}.click();
+    return { selected, selectedLabel, detached, remainsDetached, path: device.value };
+  })()`);
+  assert.deepEqual(serialSetup, {
+    selected: fixtureOneKeyId, selectedLabel: 'Fixture OneKey (SSH)', detached: true,
+    remainsDetached: true, path: 'COM10',
+  });
+
+  await evaluate(`${byId('btn-onekey-manager')}.click()`);
+  await waitFor('manager open for mixed session bindings', () => evaluate(
+    `${byId('onekey-manager')}.open && !${byId('okm-lock')}.disabled`));
+  await trustedClick('#okm-lock');
+  await evaluate(`document.querySelector('.okm-tab[data-okm="sessions"]').click()`);
+  const sshRowLabel = `OneKey for ${sshProfileName}`;
+  const serialRowLabel = `OneKey for ${serialProfileName}`;
+  await waitFor('serial and SSH profiles appear in Sessions', () => evaluate(`(() =>
+    Boolean([...document.querySelectorAll('.okm-sessions select[aria-label]')]
+      .find((sel) => sel.getAttribute('aria-label') === ${JSON.stringify(sshRowLabel)}))
+    && Boolean([...document.querySelectorAll('.okm-sessions select[aria-label]')]
+      .find((sel) => sel.getAttribute('aria-label') === ${JSON.stringify(serialRowLabel)}))
+  )()`));
+  assert.equal(await evaluate(`(() => [${JSON.stringify(sshRowLabel)}, ${JSON.stringify(serialRowLabel)}]
+    .every((label) => [...document.querySelectorAll('.okm-sessions select[aria-label="' + label + '"] option')]
+      .some((option) => option.value === ${JSON.stringify(fixtureOneKeyId)})))()`), true,
+  'the same SSH OneKey is selectable on both protocols');
+  const bulkState = await evaluate(`(() => {
+    for (const name of [${JSON.stringify(sshProfileName)}, ${JSON.stringify(serialProfileName)}]) {
+      document.querySelector('.okm-sessions input[aria-label="Select ' + name + '"]').click();
+    }
+    const select = document.querySelector('.okm-bulk select');
+    const option = [...select.options].find((item) => item.value === ${JSON.stringify(fixtureOneKeyId)});
+    select.value = option?.value || '';
+    return { sharedOption: Boolean(option), label: option?.textContent, enabled: !select.disabled };
+  })()`);
+  assert.deepEqual(bulkState, { sharedOption: true, label: 'Fixture OneKey (SSH)', enabled: true });
+  await evaluate(`document.querySelector('.okm-bulk button').click()`);
+  await waitFor('bulk assignment binds the shared SSH OneKey to both rows', () => evaluate(`(() =>
+    [${JSON.stringify(sshRowLabel)}, ${JSON.stringify(serialRowLabel)}]
+      .every((label) => document.querySelector('.okm-sessions select[aria-label="' + label + '"]').value
+        === ${JSON.stringify(fixtureOneKeyId)})
+  )()`));
+  await evaluate(`${byId('okm-ok')}.click()`);
+  await waitFor('mixed OneKey bindings saved', () => evaluate(`!${byId('onekey-manager')}.open`));
+  const boundSnapshot = await evaluate('window.harbor.readOneKeys()');
+  assert.equal(boundSnapshot.store.bindings.some((binding) => binding.entryId === fixtureOneKeyId
+    && binding.fp[0] === serialProfileName && binding.fp[1] === 'serial'), true);
+  assert.equal(boundSnapshot.store.bindings.some((binding) => binding.entryId === fixtureOneKeyId
+    && binding.fp[0] === sshProfileName && binding.fp[1] === 'ssh'), true);
+  assert.equal(JSON.stringify(boundSnapshot).includes(FIXTURE_PASSWORD), false,
+    'serial-sharing bindings expose no password in their snapshot');
+  await evaluate(`${byId('modal-close')}.click()`);
+  await waitFor('fixture New Session closed without serial I/O', () => evaluate(`!${byId('modal-overlay')}.open`));
+
   // ---- New Session: preset select → endpoint edit detaches; connect ----
   const expectedAuthentications = fixture.authentications + 1;
   await evaluate(`${byId('btn-new-tab')}.click()`);

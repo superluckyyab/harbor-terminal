@@ -313,6 +313,18 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     `document.querySelector('#terminal-area .pane.active').dataset.sessionId`);
   const highlightPane = `(() => [...document.querySelectorAll('#terminal-area .pane')]
     .find(p => p.dataset.sessionId === ${JSON.stringify(highlightPaneId)}))()`;
+  const selectionActions = await evaluate(`(() => {
+    const selection = [...document.querySelectorAll('.menu-label')]
+      .find(button => button.textContent === 'Selection');
+    selection.click();
+    const actions = [...selection.parentElement.querySelectorAll('.menu-drop button')]
+      .map(button => button.textContent.trim());
+    selection.click();
+    return actions;
+  })()`);
+  assert.deepEqual(selectionActions, ['Select All', 'Clear Selection']);
+  assert.equal(await evaluate(`Boolean(document.getElementById('btn-bookmark'))`), true,
+    'Outline retains its bookmark action');
   await evaluate(`(() => {
     const goto = [...document.querySelectorAll('.menu-label')].find(button => button.textContent === 'Goto');
     goto.click();

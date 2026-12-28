@@ -71,6 +71,46 @@ test('sanitizeStore: wrong version and non-objects return empty', () => {
   assert.equal(sanitizeStore(null).entries.length, 0);
 });
 
+test('SSH OneKey bindings share serial and SSH endpoints independently', () => {
+  const serial10 = bindingFingerprint('serial COM10', 'serial', { path: 'COM10' });
+  const serial11 = bindingFingerprint('serial COM11', 'serial', { path: 'COM11' });
+  const ssh = bindingFingerprint('ssh fixture', 'ssh', { host: '127.0.0.1', port: '2222' });
+  for (const serialFirst of [true, false]) {
+    const store = { ...emptyStore(), entries: [sshEntry, accEntry] };
+    const assignments = serialFirst
+      ? [[serial10, 'e1'], [ssh, 'e1']]
+      : [[ssh, 'e1'], [serial10, 'e1']];
+    for (const [fp, id] of assignments) setBinding(store, fp, id);
+    const roundTrip = sanitizeStore(store);
+    const storage = fakeStorage();
+    assert.equal(saveOneKeys(roundTrip, storage), true);
+    const persisted = loadOneKeys(storage);
+    assert.equal(findBinding(persisted, serial10), 'e1');
+    assert.equal(findBinding(persisted, ssh), 'e1');
+    assert.equal(findBinding(persisted, serial11), null, 'COM changes have distinct fingerprints');
+
+    setBinding(persisted, serial10, null);
+    assert.equal(findBinding(persisted, serial10), null);
+    assert.equal(findBinding(persisted, ssh), 'e1', 'clearing one endpoint preserves the other');
+    setBinding(persisted, serial10, 'e1');
+    assert.equal(findBinding(persisted, serial10), 'e1');
+
+    setBinding(persisted, serial11, 'e2');
+    assert.equal(findBinding(sanitizeStore(persisted), serial11), 'e2',
+      'legacy Account bindings remain valid on serial');
+    assert.throws(() => setBinding(persisted, tcpFp, 'e1'), /cannot bind/);
+    assert.throws(() => setBinding(persisted, ssh, 'e2'), /cannot bind/);
+    const rejected = sanitizeStore({
+      ...persisted,
+      bindings: [{ fp: tcpFp, entryId: 'e1' }, { fp: ssh, entryId: 'e2' }],
+    });
+    assert.equal(rejected.bindings.some((binding) => binding.entryId === 'e1'
+      && JSON.stringify(binding.fp) === JSON.stringify(tcpFp)), false);
+    assert.equal(rejected.bindings.some((binding) => binding.entryId === 'e2'
+      && JSON.stringify(binding.fp) === JSON.stringify(ssh)), false);
+  }
+});
+
 test('loadOneKeys: tampered/oversized raw storage falls back to empty', () => {
   assert.equal(loadOneKeys(fakeStorage({ [ONEKEYS_STORAGE_KEY]: '{bad json' })).entries.length, 0);
   assert.equal(loadOneKeys(fakeStorage({ [ONEKEYS_STORAGE_KEY]: 'x'.repeat(70 * 1024) })).entries.length, 0);

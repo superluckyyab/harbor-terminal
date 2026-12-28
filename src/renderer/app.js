@@ -440,7 +440,7 @@ function recordRecentSession(record) {
   if (!record || record.kind === 'local' || record.zone !== 'center') return;
   const prof = profileFromRequest(record.request);
   if (!prof) return;
-  const entryId = record.request?.oneKeyId || record.accountEntryId || null;
+  const entryId = record.request?.oneKeyId || record.serialOneKeyId || record.accountEntryId || null;
   const title = (record.nameSpan?.textContent || record.title || 'session').slice(0, 64);
   const key = profileConnectionKey(prof);
   const list = loadRecent().filter((r) => profileConnectionKey(r.prof) !== key);
@@ -614,31 +614,31 @@ function currentFormProfile() {
 }
 
 // Rebuild the New Session OneKey dropdown for the current protocol: SSH
-// endpoints list SSH presets, tcp/telnet/serial list Account presets,
-// everything else has no OneKey. Manual selection is for the next
+// endpoints list SSH presets; serial lists both kinds; tcp/telnet list
+// Account presets. Everything else has no OneKey. Manual selection is for the next
 // connection only; persistent bindings live in the Manager.
 function refreshOneKeySelect() {
   const sel = $('f-onekey');
-  const kind = entryKindFor(protocolEl.value);
+  const proto = protocolEl.value;
   const prev = sel.value;
   sel.innerHTML = '';
   const none = document.createElement('option');
   none.value = '';
   none.textContent = '(none)';
   sel.appendChild(none);
-  if (kind) {
-    for (const e of getOneKeys().entries) {
-      if (e.kind !== kind) continue;
-      const opt = document.createElement('option');
-      opt.value = e.id;
-      opt.textContent = e.name;
-      sel.appendChild(opt);
-    }
+  for (const e of getOneKeys().entries) {
+    if (!entryCompatible(e, proto)) continue;
+    const opt = document.createElement('option');
+    opt.value = e.id;
+    opt.textContent = proto === 'serial' ? `${e.name} (${e.kind === 'ssh' ? 'SSH' : 'Account'})` : e.name;
+    sel.appendChild(opt);
   }
   sel.value = prev;
   if (sel.selectedIndex < 0) sel.value = '';
-  sel.title = kind === 'ssh'
+  sel.title = proto === 'ssh'
     ? 'An SSH OneKey can auto-answer password and keyboard-interactive prompts for the built-in SSH client only.'
+    : proto === 'serial'
+      ? 'An SSH OneKey only preselects a saved password after a serial password prompt. Confirm each send.'
     : '';
 }
 
@@ -652,10 +652,13 @@ let manualOneKey = false;
 // any endpoint change must detach the preset before it can carry credentials.
 let sshOneKeyTarget = null;
 function sshOneKeyEndpoint() {
-  return JSON.stringify([hostInput.value.trim(), portInput.value.trim(),
-    userInput.value.trim(), $('jump-host').value.trim(),
-    $('jump-port').value.trim(), $('jump-user').value.trim(),
-    $('ssh-client').value]);
+  const proto = protocolEl.value;
+  return proto === 'serial'
+    ? JSON.stringify([proto, deviceEl.value.trim(), portInput.value.trim()])
+    : JSON.stringify([hostInput.value.trim(), portInput.value.trim(),
+      userInput.value.trim(), $('jump-host').value.trim(),
+      $('jump-port').value.trim(), $('jump-user').value.trim(),
+      $('ssh-client').value]);
 }
 
 function currentFingerprint(profileName) {
@@ -678,13 +681,14 @@ function applyBoundOneKey(profileName) {
   sshOneKeyTarget = $('f-onekey').value ? sshOneKeyEndpoint() : null;
 }
 
-// Endpoint edits (host/port/device/jump/protocol) detach an automatically
-// applied binding — a bound reply must never leak to a different endpoint.
-// A manually picked preset is untouched.
+// Endpoint edits detach automatic bindings; saved-credential SSH selections
+// also detach when manually selected so they cannot follow another endpoint.
 function syncAutoBinding() {
   // SSH presets may carry saved credentials — an endpoint change detaches
-  // even a manual selection rather than let it follow a different host.
-  if (protocolEl.value === 'ssh' && $('f-onekey').value
+  // even a manual selection rather than let it follow a different host/device.
+  const selected = getOneKeys().entries.find((entry) => entry.id === $('f-onekey').value);
+  if ((protocolEl.value === 'ssh' || protocolEl.value === 'serial')
+      && selected?.kind === 'ssh' && $('f-onekey').value
       && sshOneKeyTarget !== sshOneKeyEndpoint()) {
     $('f-onekey').value = '';
     autoBoundId = null;
@@ -1079,6 +1083,7 @@ async function refreshDevices() {
       deviceEl.appendChild(opt);
     }
     if ([...deviceEl.options].some((o) => o.value === previous)) deviceEl.value = previous;
+    if (protocolEl.value === 'serial') syncAutoBinding();
   } catch (err) {
     setStatus(`Serial enumeration failed: ${err.message}`, true);
   }
@@ -1129,7 +1134,11 @@ function buildRequest() {
       dataBits: $('ser-db').value, stopBits: $('ser-sb').value,
       parity: $('ser-par').value, flow: $('ser-flow').value, encoding, system };
     if (baudEl.value) request.baudRate = baudEl.value;
-    return { request, title: label || path, displayTitle, accountEntry, endpoint: ctxLabel(request, path) };
+    return {
+      request, title: label || path, displayTitle, accountEntry,
+      serialOneKeyId: onekey?.kind === 'ssh' ? onekey.id : null,
+      endpoint: ctxLabel(request, path),
+    };
   }
   if (proto === 'tmux') {
     const tmuxName = $('tmux-name').value.trim();
@@ -1208,12 +1217,15 @@ async function openProfileDirect(name, prof, entryId = null) {
     // A recent-session entry may carry the OneKey id it used — apply it as
     // a manual selection so stored credentials answer prompts on reconnect.
     if (entryId) {
+      autoBoundId = null;
+      $('f-onekey').value = '';
+      sshOneKeyTarget = null;
       const entry = getOneKeys().entries.find((e) => e.id === entryId
         && entryCompatible(e, prof.protocol || 'local'));
       if (entry) {
         $('f-onekey').value = entry.id;
         manualOneKey = true;
-        sshOneKeyTarget = prof.protocol === 'ssh' ? sshOneKeyEndpoint() : null;
+        sshOneKeyTarget = entry.kind === 'ssh' ? sshOneKeyEndpoint() : null;
       }
     }
     if (loadProfiles()[name]) {
@@ -1232,9 +1244,12 @@ async function openProfileDirect(name, prof, entryId = null) {
       void createTab(built.request, built.title, 'center', {
         displayTitle: built.displayTitle,
         account: { entryId: built.accountEntry.id, rules: built.accountEntry.rules, responses },
+        serialOneKeyId: built.serialOneKeyId,
       });
     } else {
-      void createTab(built.request, built.title, 'center', { displayTitle: built.displayTitle });
+      void createTab(built.request, built.title, 'center', {
+        displayTitle: built.displayTitle, serialOneKeyId: built.serialOneKeyId,
+      });
     }
     setStatus(`Opening "${name}"…`);
     // profileOpenBusy spans the asynchronous createTab startup; a short
@@ -1309,7 +1324,7 @@ async function saveSessionAsProfile(record) {
   // Decide the credential path before writing the profile: reuse the
   // session's own OneKey when it has one; otherwise offer to store a
   // password for SSH endpoints so reopening never prompts.
-  const knownEntryId = record.request?.oneKeyId || record.accountEntryId || null;
+  const knownEntryId = record.request?.oneKeyId || record.serialOneKeyId || record.accountEntryId || null;
   let password = '';
   if (!knownEntryId && (prof.protocol === 'ssh' || prof.protocol === 'sftp')) {
     const v = await promptDialog({
@@ -2427,6 +2442,7 @@ function reconnectTab(id) {
   disposeTab(id); // frees the slot so the bound is respected
   createTab(request, title, 'center', {
     displayTitle: t.displayTitle || t.title, duplicateBase: t.duplicateBase, color: t.color,
+    serialOneKeyId: t.serialOneKeyId,
   });
 }
 
@@ -2563,7 +2579,7 @@ async function offerSerialPassword(record, afterSave = false) {
     if (!current() || anyDialogOpen()) return;
     const saved = new Set(credentials.filter(c => c.hasPassword).map(c => c.id));
     const choices = (store?.entries ?? []).filter(e => saved.has(e.id))
-      .map(e => [e.id, e.user ? e.name + ' (' + e.user + ')' : e.name]);
+      .map(e => [e.id, `${e.name}${e.user ? ` (${e.user})` : ''} (SSH)`]);
     const device = record.request.path;
     if (!choices.length) {
       if (afterSave) return;
@@ -2576,7 +2592,9 @@ async function offerSerialPassword(record, afterSave = false) {
     const entryId = await promptDialog({
       title: 'Serial password · OneKeys',
       note: 'Send the selected password and Enter once to ' + device + '. Cancel to type manually.',
-      choices: [['', 'Choose a saved password…'], ...choices], okLabel: 'Send password',
+      choices: [['', 'Choose a saved password…'], ...choices],
+      prefill: choices.some(([id]) => id === record.serialOneKeyId) ? record.serialOneKeyId : '',
+      okLabel: 'Send password',
     });
     if (!entryId || !current()) return;
     const sent = await window.harbor.sendSerialPassword(record.id, token, revision, entryId);
@@ -2706,6 +2724,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     agentControl: initialAgentControl,
     takeoverActive: false,
   };
+  if (typeof uiOpts.serialOneKeyId === 'string') record.serialOneKeyId = uiOpts.serialOneKeyId;
   if (isLogs) {
     record.logTimeEnabled = logGutterPrefs.time;
     record.notesColumnEnabled = logGutterPrefs.notes;
@@ -4414,7 +4433,8 @@ function duplicateTabRecord(t) {
   }
   const base = t.duplicateBase || t.displayTitle || t.title;
   createTab({ ...t.request }, base, t.zone || 'center',
-    { duplicateBase: base, allocateDuplicateTitle: true, color: t.color });
+    { duplicateBase: base, allocateDuplicateTitle: true, color: t.color,
+      serialOneKeyId: t.serialOneKeyId });
 }
 
 function duplicateActiveTab() {
@@ -4824,7 +4844,6 @@ const menuActions = {
   searchOnline: () => openSearchDialog(),
   terminalMouse: () => openMouseDialog(),
   lockScreen: () => { if (!anyDialogOpen()) screenLockUI.open(); },
-  bookmark: () => addOutlineBookmark(),
   gotoTop: () => { const t = activeTerm(); if (t) t.term.scrollToTop(); },
   gotoBottom: () => { const t = activeTerm(); if (t) t.term.scrollToBottom(); },
   toggleLeft: () => {
@@ -4980,8 +4999,6 @@ const MENUS = [
     ['Search Online…', 'searchOnline'],
   ]],
   ['Selection', [
-    ['Bookmark Cursor Line', 'bookmark'],
-    ['sep'],
     ['Select All', 'selectAll'],
     ['Clear Selection', 'clearSelection'],
   ]],
@@ -5211,7 +5228,7 @@ $('connect-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   // Never submit through a stacked modal — guard duplicate/misrouted events.
   if ($('onekey-manager').open || $('account-dialog').open) return;
-  const { request, title, displayTitle, error, accountEntry, endpoint } = buildRequest();
+  const { request, title, displayTitle, error, accountEntry, endpoint, serialOneKeyId } = buildRequest();
   if (error) {
     showConnectError(error);
     setStatus(error, true);
@@ -5228,11 +5245,12 @@ $('connect-form').addEventListener('submit', async (e) => {
     createTab(request, title, 'center', {
       displayTitle,
       account: { entryId: accountEntry.id, rules: accountEntry.rules, responses },
+      serialOneKeyId,
     });
     return;
   }
   closeModal();
-  createTab(request, title, 'center', { displayTitle });
+  createTab(request, title, 'center', { displayTitle, serialOneKeyId });
 });
 
 $('profile-select').addEventListener('change', () => { /* selection only; Load applies */ });

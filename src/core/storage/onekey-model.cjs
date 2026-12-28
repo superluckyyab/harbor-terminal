@@ -129,7 +129,10 @@ function entryKindFor(protocol) {
 }
 
 function entryCompatible(entry, protocol) {
-  return entry && entryKindFor(protocol) === entry.kind;
+  if (!entry) return false;
+  if (entry.kind === 'ssh') return SSH_PROTOCOLS.has(protocol) || protocol === 'serial';
+  if (entry.kind === 'account') return ACCOUNT_PROTOCOLS.has(protocol);
+  return false;
 }
 
 // ---------- storage ----------

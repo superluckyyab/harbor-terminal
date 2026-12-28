@@ -70,7 +70,9 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   to run. Esc dismisses suggestions.
 - Hover over a 10-, 13-, 16- or 19-digit Unix timestamp to see local time and UTC offset.
 - At a serial password prompt, choose a saved OneKey password and confirm
-  to send it once to the displayed port. Cancel to enter it manually.
+  to send it once to the displayed port. Cancel to enter it manually. The same
+  SSH OneKey can be selected for SSH and serial, but serial only preselects a
+  password after a prompt and never sends it automatically.
 - Drop regular files onto an SSH terminal at an empty shell prompt.
   After confirmation, Harbor sends `rz` to that terminal and uploads to
   its current directory. Use Built-in SSH on Windows. Explicit SFTP
@@ -120,7 +122,10 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   sequential prompts + per-connection replies); bindings attach to exact
   profile+endpoint fingerprints (incl. serial path, SSH jump endpoint and
   the dialog's user/jump-user/client fields) via the Manager's Sessions
-  page. Key bytes are never stored; Account replies are never persisted
+  page. SSH OneKeys can bind independently to SSH and serial fingerprints;
+  a serial selection only preselects a saved password after a prompt, and
+  each send still requires confirmation. Key bytes are never stored; Account
+  replies are never persisted
 - Quick Bar (own row above the status strip, options menu ▸ Quick Commands…
   or Tool menu): named groups of send-text commands with labels, icon glyphs, a
   Send/Send Literal × ±Enter Type selector, system scope (Options popup),
@@ -218,9 +223,11 @@ This opens a new tab with no inherited dsh access and runs only that reader
 through `sudo -k -S`. If prompted, enter the remote sudo password in the
 masked dialog. Harbor does not save or replay it. Reopen after lock or SSH
 recovery. The host must permit that command without an interactive TTY.
-Browse by application layer, filter by app, severity, or literal text, and
-annotate entries with built-in protocol notes or per-host user rule sets. The
-left gutter shows time, sequence number and the coloured note; **Time** and
+Browse by application layer, filter by app, severity, literal text, or
+annotation using **Filter notes**. **Find notes** is separate: it highlights
+literal matches in annotations without filtering log rows or changing counts.
+Create, rename, open, and delete per-host note sets from **Notes**. The left
+gutter shows time, sequence number and the coloured note; **Time** and
 **Notes** in the context row toggle them, and narrow panes reduce a note to a
 dot with a tooltip. Rule sets are JSON files under `userData/log-notes/`. The
 viewer never writes to the SSH shell. dsh can query only this bounded log
