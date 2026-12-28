@@ -324,12 +324,33 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     : `printf '%s\\n' 'status=404'; printf '\\033[32m%s%s\\033[0m\\n' 'ER' 'ROR'; printf '%s%s\\n' 'ER' 'ROR'`;
   const highlightWrite = await evaluate(
     `window.harbor.write(${JSON.stringify(highlightPaneId)}, ${JSON.stringify(`${highlightCommand}\r`)})`);
+  // xterm can paint the text before the highlighter's next frame and decoration render.
+  const readHighlightRows = () => evaluate(`(() => {
+    const pane = ${highlightPane};
+    if (!pane) return null;
+    const rows = [...pane.querySelectorAll('.xterm-rows > div')];
+    const statusRow = rows.find(row => row.textContent.trim() === 'status=404');
+    const errors = rows.filter(row => row.textContent.trim() === 'ERROR');
+    if (!statusRow || errors.length !== 2) return null;
+    const decorations = [...pane.querySelectorAll('.xterm-decoration')]
+      .filter(decoration => decoration.style.pointerEvents === 'auto' && decoration.style.backgroundColor);
+    const onRow = row => decorations.filter(decoration =>
+      Math.abs(decoration.getBoundingClientRect().top - row.getBoundingClientRect().top) < 2);
+    const status = onRow(statusRow);
+    const plain = onRow(errors[1]);
+    if (!status.length || !plain.length) return null;
+    const r = status[0].getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    return {
+      status: status.length,
+      colored: onRow(errors[0]).length,
+      plain: plain.length,
+      hover: { x: r.left + r.width / 2, y: r.top + r.height / 2 },
+    };
+  })()`);
+  let highlightRows;
   try {
-    await waitFor('real log highlight output', () => evaluate(`(() => {
-      const pane = ${highlightPane};
-      const rows = [...pane.querySelectorAll('.xterm-rows > div')];
-      return ['status=404', 'ERROR'].every(text => rows.some(row => row.textContent.trim() === text));
-    })()`));
+    highlightRows = await waitFor('rendered status and plain ERROR highlights', readHighlightRows);
   } catch (err) {
     const diagnostic = await evaluate(`JSON.stringify({
       sessionId: ${JSON.stringify(highlightPaneId)},
@@ -343,27 +364,6 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     if (diagnostic) err.message = `${err.message}; log-highlight diagnostic ${diagnostic}`;
     throw err;
   }
-  const highlightRows = await evaluate(`(() => {
-    const pane = ${highlightPane};
-    const rows = [...pane.querySelectorAll('.xterm-rows > div')];
-    const matching = (text) => rows.filter(row => row.textContent.trim() === text);
-    const decorations = (row) => [...pane.querySelectorAll('.xterm-decoration')]
-      .filter(decoration => decoration.style.pointerEvents === 'auto'
-        && decoration.style.backgroundColor
-        && Math.abs(decoration.getBoundingClientRect().top - row.getBoundingClientRect().top) < 2);
-    const statusRow = matching('status=404')[0];
-    const errors = matching('ERROR');
-    const statusDecoration = decorations(statusRow)[0];
-    return {
-      status: decorations(statusRow).length,
-      colored: errors.length === 2 ? decorations(errors[0]).length : -1,
-      plain: errors.length === 2 ? decorations(errors[1]).length : -1,
-      hover: statusDecoration ? (() => {
-        const r = statusDecoration.getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-      })() : null,
-    };
-  })()`);
   assert.equal(highlightRows.status, 1, 'plain status=404 output is decorated');
   assert.equal(highlightRows.colored, 0, 'SGR-colored ERROR output is not decorated');
   assert.equal(highlightRows.plain, 1, 'plain ERROR output is decorated');
@@ -408,16 +408,7 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   assert.equal(rawErrorColors.length, 2);
   assert.notEqual(rawErrorColors[0], rawErrorColors[1], 'the first ERROR row is SGR colored');
   assert.equal(await toggleLogHighlighting(), true, 'View menu restores Log Highlighting');
-  await waitFor('log highlight decorations restored', () => evaluate(`(() => {
-    const pane = ${highlightPane};
-    const rows = [...pane.querySelectorAll('.xterm-rows > div')];
-    const status = rows.find(row => row.textContent.trim() === 'status=404');
-    const plainError = rows.filter(row => row.textContent.trim() === 'ERROR')[1];
-    const hasDecoration = row => [...pane.querySelectorAll('.xterm-decoration')].some(decoration =>
-      decoration.style.pointerEvents === 'auto' && decoration.style.backgroundColor
-        && Math.abs(decoration.getBoundingClientRect().top - row.getBoundingClientRect().top) < 2);
-    return status && plainError && hasDecoration(status) && hasDecoration(plainError);
-  })()`));
+  await waitFor('log highlight decorations restored', readHighlightRows);
 
   // ---- terminal right-click properties menu ----
   await trustedRightClick('#terminal-area .pane.active');
