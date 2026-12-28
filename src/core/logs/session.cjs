@@ -1,10 +1,14 @@
 'use strict';
 
 const { EventEmitter } = require('node:events');
-const { buildSourceCommand, createLineSplitter, parseJournalLine, parseSyslogLine, sanitizeLogText } = require('./journal.cjs');
+const {
+  buildSourceCommand, createLineSplitter, parseJournalLine, parseSyslogLine,
+  parseAutoLogLine, validCustomLogCommand, sanitizeLogText,
+} = require('./journal.cjs');
 
 const MAX_ENTRIES = 20000;
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+const MAX_OFFLINE_BYTES = 64 * 1024 * 1024;
 const MAX_APPS = 512;
 const MAX_RESET_ENTRIES = 10000;
 const MAX_BATCH_ENTRIES = 500;
@@ -104,6 +108,9 @@ function createLogSession({
   lines = 2000,
   commandFor = buildSourceCommand,
   sudo = null,
+  customCommand = null,
+  defaultApp = '',
+  offline = null,
   retryDelays = RETRY_DELAYS,
   flushInterval = FLUSH_INTERVAL_MS,
   stateInterval = STATE_INTERVAL_MS,
@@ -111,7 +118,10 @@ function createLogSession({
   onState = () => {},
   onExit = () => {},
 } = {}) {
-  if (typeof openExec !== 'function') throw new Error('openExec is required');
+  if (!offline && typeof openExec !== 'function') throw new Error('openExec is required');
+  if (customCommand !== null && !validCustomLogCommand(customCommand)) {
+    throw new Error('invalid custom log command');
+  }
   const events = new EventEmitter();
   const entries = [];
   const cursors = new Set();
@@ -364,7 +374,8 @@ function createLogSession({
     let current;
     try {
       current = await openExec(
-        sudo ? sudo.command : commandFor({ cursor: commandCursor, lines, resume, preferSyslog }),
+        customCommand !== null ? customCommand
+          : sudo ? sudo.command : commandFor({ cursor: commandCursor, lines, resume, preferSyslog }),
         abort.signal,
       );
     } catch {
@@ -374,7 +385,8 @@ function createLogSession({
       }
       if (attempt !== attachGeneration || killed) return;
       setStatus('Could not open a separate SSH channel for the log command.', true);
-      if (sudo) finish();
+      if (customCommand !== null) emitState(true);
+      else if (sudo) finish();
       else retry();
       return;
     }
@@ -390,6 +402,10 @@ function createLogSession({
     }
     if (forceReplay) forceHistory = false;
     channel = current;
+    if (customCommand !== null) {
+      source = 'command';
+      emitState();
+    }
     let sourceSeen = false;
     const attemptHadCursor = resume && commandCursor !== null;
     let attemptProducedEntry = false;
@@ -398,6 +414,14 @@ function createLogSession({
     const invalidJournal = 'journalctl did not return JSON log entries.';
     const splitter = createLineSplitter({
       onLine(line) {
+        if (customCommand !== null) {
+          const entry = parseAutoLogLine(line, now(), { defaultApp });
+          if (entry) {
+            attemptProducedEntry = true;
+            pushEntry(entry);
+          }
+          return;
+        }
         if (!sourceSeen) {
           const marker = /^HARBOR-LOG-SOURCE (journal|syslog|none)$/.exec(line.trim());
           if (!marker) return;
@@ -463,6 +487,15 @@ function createLogSession({
       updateDrops();
       channel = null;
       channelAbort = null;
+      if (customCommand !== null) {
+        flush(true);
+        if (!status) {
+          status = code === 0 ? (attemptProducedEntry ? 'completed' : 'completed (no output)')
+            : Number.isInteger(code) && code !== 0 ? `exited (code ${code})` : 'closed';
+        }
+        emitState(true);
+        return;
+      }
       if (sudo) {
         abort.abort();
         if (!attemptProducedEntry) {
@@ -495,7 +528,7 @@ function createLogSession({
     };
     const onError = () => {
       if (attempt !== attachGeneration || killed || channel !== current) return;
-      setStatus('The SSH log channel failed.', true);
+      setStatus('The SSH log channel failed.', customCommand === null);
       try { current.destroy?.(); } catch { /* channel closing */ }
       onClose();
     };
@@ -513,7 +546,88 @@ function createLogSession({
     current.on('data', onStdout);
   }
 
-  void attach();
+  async function attachOffline() {
+    const attempt = ++attachGeneration;
+    opening = true;
+    channelAbort = new AbortController();
+    const abort = channelAbort;
+    const name = sanitizeLogText(offline.name || 'file', 120);
+    source = 'offline';
+    status = `Loading ${name}…`;
+    emitState(true);
+    let stream;
+    let truncated;
+    try {
+      ({ stream, truncated = false } = await offline.openStream(abort.signal));
+    } catch (err) {
+      if (attempt !== attachGeneration || killed) return;
+      opening = false;
+      channelAbort = null;
+      status = sanitizeLogText(err?.message || 'Failed to read log file.', 240).trim()
+        || 'Failed to read log file.';
+      flush(true);
+      emitState(true);
+      return;
+    }
+    if (attempt !== attachGeneration || killed) {
+      try { stream?.destroy?.(); } catch { /* stale stream */ }
+      return;
+    }
+    opening = false;
+    channel = stream;
+    let skipFirstLine = truncated === true;
+    let attemptProducedEntry = false;
+    const splitter = createLineSplitter({
+      onLine(line) {
+        if (skipFirstLine) {
+          skipFirstLine = false;
+          return;
+        }
+        const entry = parseAutoLogLine(line, now(), { defaultApp: offline.defaultApp || defaultApp });
+        if (entry) {
+          attemptProducedEntry = true;
+          pushEntry(entry);
+        }
+      },
+    });
+    let lastDropped = 0;
+    const updateDrops = () => {
+      if (splitter.dropped <= lastDropped) return;
+      lineDrops += splitter.dropped - lastDropped;
+      lastDropped = splitter.dropped;
+      setStatus('Oversized log lines were dropped.', true);
+      emitState();
+    };
+    stream.on('data', (chunk) => {
+      if (channel !== stream || killed) return;
+      splitter.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      updateDrops();
+    });
+    stream.once('end', () => {
+      if (channel !== stream || killed) return;
+      splitter.end();
+      updateDrops();
+      channel = null;
+      channelAbort = null;
+      flush(true);
+      status = truncated ? `${name} (last 64 MiB)`
+        : !attemptProducedEntry ? `${name} (no entries)` : name;
+      emitState(true);
+    });
+    stream.once('error', (err) => {
+      if (channel !== stream || killed) return;
+      status = sanitizeLogText(err?.message || 'Failed to read log file.', 240).trim()
+        || 'Failed to read log file.';
+      channel = null;
+      channelAbort = null;
+      flush(true);
+      emitState(true);
+    });
+    if (unacked.size >= MAX_UNACKED_BATCHES) pauseChannel();
+  }
+
+  if (offline) void attachOffline();
+  else void attach();
 
   function setPaused(value) {
     if (typeof value !== 'boolean') throw new Error('paused must be a boolean');
@@ -573,11 +687,12 @@ function createLogSession({
     if (!unacked.delete(batchId)) return false;
     if (unacked.size < MAX_UNACKED_BATCHES) resumeChannel();
     pump();
+    if ((customCommand !== null || offline) && !channel && pending.length) flush(true);
     return true;
   }
 
   function sourceRecovered() {
-    if (sudo || killed || exited) return;
+    if (sudo || customCommand || offline || killed || exited) return;
     clearTimeout(retryTimer);
     retryTimer = null;
     reconnectCount = 0;
@@ -647,6 +762,7 @@ module.exports = {
   logEntryMatches: matches,
   MAX_ENTRIES,
   MAX_BUFFER_BYTES,
+  MAX_OFFLINE_BYTES,
   MAX_APPS,
   MAX_RESET_ENTRIES,
   MAX_BATCH_ENTRIES,

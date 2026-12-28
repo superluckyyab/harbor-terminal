@@ -51,6 +51,13 @@ contextBridge.exposeInMainWorld('harbor', {
   openSudoLogSession: (id, sourceId, source) => navigator.userActivation?.isActive
     ? ipcRenderer.invoke(IPC.LOG_OPEN_SUDO, id, sourceId, source)
     : Promise.reject(new Error('Opening sudo logs requires a user gesture')),
+  openCommandLogSession: (id, sourceId, command, defaultApp = '') => navigator.userActivation?.isActive
+    ? ipcRenderer.invoke(IPC.LOG_OPEN_COMMAND, id, sourceId, command, defaultApp)
+    : Promise.reject(new Error('Opening custom log command requires a user gesture')),
+  pickOfflineLog: () => navigator.userActivation?.isActive
+    ? ipcRenderer.invoke(IPC.LOG_PICK_OFFLINE)
+    : Promise.reject(new Error('Importing an offline log requires a user gesture')),
+  openOfflineLogSession: (id, token) => ipcRenderer.invoke(IPC.LOG_OPEN_OFFLINE, id, token),
   logAck: (id, batchId) => ipcRenderer.invoke(IPC.LOG_ACK, id, batchId),
   logFilter: (id, filter) => ipcRenderer.invoke(IPC.LOG_FILTER, id, filter),
   logPause: (id, paused) => ipcRenderer.invoke(IPC.LOG_PAUSE, id, paused),

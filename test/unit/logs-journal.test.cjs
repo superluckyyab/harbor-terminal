@@ -8,7 +8,52 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const {
   OUTPUT_FIELDS, buildSourceCommand, parseJournalLine, parseSyslogLine, createLineSplitter,
+  validCustomLogCommand, sanitizeDefaultApp, parseAutoLogLine,
 } = require('../../src/core/logs/journal.cjs');
+
+test('custom log commands accept bounded printable UTF-8 and reject controls', () => {
+  for (const value of ['tail -f /var/log/app.log | grep 错误', 'é'.repeat(2048), 'x'.repeat(4096)]) {
+    assert.equal(validCustomLogCommand(value), true);
+  }
+  for (const value of [null, '', '   ', 'echo\nnext', 'a\tb', 'a\u202eb', '\ud800',
+    'é'.repeat(2049), 'x'.repeat(4097), 'a\u2028b']) {
+    assert.equal(validCustomLogCommand(value), false);
+  }
+  assert.equal(sanitizeDefaultApp('  app\u202e  '), 'app');
+  assert.equal(sanitizeDefaultApp(null), '');
+});
+
+test('automatic parser recognizes journal, syslog, device, timestamped and plain lines', () => {
+  const now = new Date(2026, 11, 28, 3, 0, 0).getTime();
+  const options = { defaultApp: ' device ' };
+  const journal = parseAutoLogLine('{"MESSAGE":"journal","_TRANSPORT":"kernel"}', now, options);
+  assert.deepEqual([journal.app, journal.layer, journal.message], ['device', 'kernel', 'journal']);
+  assert.equal(parseAutoLogLine('{"MESSAGE":"ok","SYSLOG_IDENTIFIER":"named"}', now, options).app, 'named');
+  for (const [line, app] of [
+    ['2026-12-26T12:00:00Z host web[1]: request', 'web'],
+    ['Sat Dec 26 12:00:00 2026 daemon.info dnsmasq[2]: query', 'dnsmasq'],
+    ['Dec 26 12:00:00 host sshd[3]: login', 'sshd'],
+  ]) assert.equal(parseAutoLogLine(line, now, options).app, app);
+  const device = parseAutoLogLine('[02:54:37] 123 worker[42]: [WARN] started', now, options);
+  assert.deepEqual([device.app, device.pid, device.level, device.message],
+    ['worker', '42', 4, 'started']);
+  assert.equal(device.time, new Date(2026, 11, 28, 2, 54, 37).getTime());
+  const iso = parseAutoLogLine('2026-12-28 02:54:37.745 NOTE worker[7]: started', now, options);
+  assert.deepEqual([iso.app, iso.pid, iso.level, iso.message], ['worker', '7', 5, 'started']);
+  assert.equal(iso.time, Date.parse('2026-12-28T02:54:37.745'));
+  const embeddedText = '12-28 02:54:37.745 --ExecutePush-- payload';
+  const embedded = parseAutoLogLine(embeddedText, now, options);
+  assert.equal(embedded.time, new Date(2026, 11, 28, 2, 54, 37, 745).getTime());
+  assert.equal(embedded.app, 'device');
+  assert.equal(embedded.message, embeddedText);
+  const rollover = parseAutoLogLine('12-31 23:59:59.1 old', new Date(2026, 0, 1, 0, 1).getTime());
+  assert.equal(rollover.time, new Date(2025, 11, 31, 23, 59, 59, 100).getTime());
+  assert.deepEqual([parseAutoLogLine('plain text\r', now, options).app,
+    parseAutoLogLine('plain text\r', now, options).message], ['device', 'plain text']);
+  assert.equal(parseAutoLogLine('  ', now, options), null);
+  assert.equal(parseAutoLogLine(null, now, options), null);
+  assert.equal(parseAutoLogLine('{"unrelated":true}', now, options).message, '{"unrelated":true}');
+});
 
 test('journal parser accepts message strings, bytes and arrays and derives metadata', () => {
   const base = {

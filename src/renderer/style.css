@@ -709,8 +709,11 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 .terminal-gutter-time { color: var(--muted); text-align: left; }
 .terminal-gutter-number { color: var(--accent); text-align: right; }
 .terminal-gutter-note { overflow: hidden; text-overflow: ellipsis; color: var(--text); }
-.terminal-gutter.log-notes-visible .terminal-gutter-note { pointer-events: auto; cursor: help; }
-.terminal-gutter-note.user-note { cursor: pointer; }
+.terminal-gutter.log-notes-visible .terminal-gutter-note {
+  pointer-events: auto; user-select: text; -webkit-user-select: text; cursor: text;
+}
+.terminal-gutter-note.user-note { cursor: text; }
+.terminal-gutter-note::selection { background: var(--accent); color: var(--bg); }
 .terminal-gutter-resizer {
   position: absolute; z-index: 4; inset-block: 0; left: calc(var(--terminal-gutter-width) - 6px); width: 6px;
   pointer-events: auto; cursor: ew-resize; touch-action: none;
@@ -721,6 +724,7 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
   border-inline-end: 1px solid var(--border); opacity: .6;
 }
 .terminal-gutter-row.cursor { background: var(--tint-center); }
+.terminal-gutter-row.note-selected { background: var(--tint-center); }
 .terminal-gutter-row.cursor .terminal-gutter-time { color: var(--pink); }
 .terminal-gutter-row.cursor .terminal-gutter-number { color: var(--pink); font-weight: 700; }
 .terminal-gutter.measuring .terminal-gutter-time:not(:empty) { cursor: pointer; }
@@ -746,9 +750,14 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
 }
 .log-text-filter { width: min(190px, 24vw); }
 .log-note-filter { width: min(150px, 18vw); }
+.log-apps-toggle { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .log-marked-toggle[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
-.terminal-gutter-note.multiline-note { cursor: help; }
+.terminal-gutter-note.multiline-note { cursor: text; }
 .log-remark-preview { margin: 0 0 8px; font-size: 12px; opacity: 0.8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 420px; }
+.log-remark-rule {
+  margin: 0 0 8px; padding: 6px 8px; font-size: 12px; border-left: 2px solid var(--accent);
+  background: var(--bg); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 90px; overflow: auto;
+}
 .log-field textarea { font: inherit; resize: vertical; min-height: 4em; width: 100%; box-sizing: border-box; }
 .log-count { margin-left: auto; white-space: nowrap; color: var(--accent); }
 .log-source-status {
@@ -795,6 +804,9 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
   flex: 0 0 auto; min-height: 20px; padding: 0 5px; border: 1px solid var(--border);
   border-radius: 3px; color: var(--muted); background: var(--bg); font: inherit;
 }
+.log-apps-toggle.locked, .log-app-lock[aria-pressed="true"], .log-app-only.active {
+  color: var(--accent); border-color: var(--accent);
+}
 .log-dialog {
   width: min(390px, calc(100vw - 30px)); max-height: calc(100vh - 24px);
   padding: 12px; color: var(--text); background: var(--chrome, var(--bg));
@@ -814,7 +826,7 @@ body:not(.hide-left):not(.hide-right) #dock-left-lower {
   .log-text-filter { flex: 1 1 60px; width: 60px; }
 }
 @container log-toolbar (max-width: 300px) {
-  .log-toolbar > select, .log-text-filter, .log-add-note, .log-marked-toggle { display: none; }
+  .log-toolbar > select, .log-text-filter, .log-command, .log-import, .log-marked-toggle { display: none; }
   .log-toolbar .log-sudo { padding-inline: 4px; font-size: 0; }
   .log-toolbar .log-sudo::after { content: 'sudo'; font-size: 11px; }
 }

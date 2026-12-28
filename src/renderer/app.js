@@ -2178,6 +2178,16 @@ function copyContextSelectionOnKey(event) {
   if (!event.isTrusted || !(event.ctrlKey || event.metaKey)
     || typeof event.key !== 'string' || event.key.toLowerCase() !== 'c') return;
   const selection = window.getSelection();
+  if (selection && !selection.isCollapsed) {
+    const gutter = selection.anchorNode instanceof Element
+      ? selection.anchorNode.closest('.terminal-gutter')
+      : selection.anchorNode?.parentElement?.closest?.('.terminal-gutter');
+    if (gutter && gutter.contains(selection.focusNode)) {
+      event.preventDefault();
+      void copyContextText(selection.toString());
+      return;
+    }
+  }
   if (!selection || selection.isCollapsed || !ctxRail.contains(selection.anchorNode)
     || !ctxRail.contains(selection.focusNode)) return;
   event.preventDefault();
@@ -2188,6 +2198,7 @@ const DEFAULT_PORTS = { ssh: '22', sftp: '22', telnet: '23' };
 
 function ctxLabel(request, fallback) {
   if (!request) return fallback;
+  if (request.type === 'logs' && request.offline) return request.fileName || fallback;
   if (request.type === 'local' || request.type === 'tunnel' || request.type === 'tmux') return fallback;
   if (request.type === 'serial') {
     return request.baudRate ? `${request.path} @ ${request.baudRate}` : request.path;
@@ -2424,7 +2435,7 @@ function canOpenLogViewer(record) {
     && record.kind === 'ssh' && record.request?.sshClient === 'builtin');
 }
 
-function openLogViewer(source, ticket = null, sudoSource = null) {
+function openLogViewer(source, ticket = null, sudoSource = null, custom = null) {
   if (!canOpenLogViewer(source)) {
     setStatus('Open Log Viewer from a connected built-in SSH tab.', true);
     return null;
@@ -2437,9 +2448,85 @@ function openLogViewer(source, ticket = null, sudoSource = null) {
     user: source.request.user,
     port: source.request.port,
     sudoSource,
+    customCommand: custom?.command || null,
+    defaultApp: custom?.defaultApp || '',
   };
-  const title = sudoSource ? `Logs (sudo): ${host}` : `Logs: ${host}`;
+  const title = custom ? `Logs (cmd): ${host}` : sudoSource ? `Logs (sudo): ${host}` : `Logs: ${host}`;
   return createTab(request, title, 'center', { logTicket: ticket });
+}
+
+function openCommandLogViewer(target) {
+  const source = target?.kind === 'logs' ? centerTabs.get(target.request.sourceId) : target;
+  if (!canOpenLogViewer(source)) {
+    setStatus('Open custom command logs from a connected built-in SSH tab.', true);
+    return null;
+  }
+  if (anyDialogOpen()) return null;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'log-dialog';
+  const form = document.createElement('form');
+  form.method = 'dialog';
+  const title = document.createElement('h3');
+  title.textContent = 'Open logs from command';
+  const note = document.createElement('p');
+  note.textContent = `Run a custom log command on ${source.request.host}:${source.request.port || 22} using a separate SSH exec channel.`;
+  const cmdInput = document.createElement('input');
+  cmdInput.type = 'text';
+  cmdInput.required = true;
+  cmdInput.maxLength = 4096;
+  cmdInput.placeholder = 'tail -n 500 -F /var/log/app.log';
+  const appInput = document.createElement('input');
+  appInput.type = 'text';
+  appInput.maxLength = 64;
+  appInput.placeholder = 'Optional (auto from log line)';
+  const field = (label, input) => {
+    const wrapper = document.createElement('label');
+    wrapper.className = 'log-field';
+    const text = document.createElement('span');
+    text.textContent = label;
+    wrapper.append(text, input);
+    return wrapper;
+  };
+  const actions = document.createElement('div');
+  actions.className = 'log-dialog-actions';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.textContent = 'Cancel';
+  const open = document.createElement('button');
+  open.type = 'submit';
+  open.textContent = 'Open';
+  actions.append(cancel, open);
+  form.append(title, note, field('Command', cmdInput), field('Default app', appInput), actions);
+  dialog.appendChild(form);
+  document.body.appendChild(dialog);
+  const close = () => { dialog.close(); dialog.remove(); };
+  cancel.addEventListener('click', close);
+  dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(); });
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!event.isTrusted || !cmdInput.value.trim()) return;
+    const custom = { command: cmdInput.value.trim(), defaultApp: appInput.value.trim() };
+    close();
+    void openLogViewer(source, null, null, custom);
+  });
+  dialog.showModal();
+  cmdInput.focus();
+}
+
+async function importOfflineLog() {
+  if (anyDialogOpen() || document.body.classList.contains('screen-is-locked')) return null;
+  try {
+    const picked = await window.harbor.pickOfflineLog();
+    if (!picked?.ok) {
+      if (!picked?.canceled) setStatus(picked?.error || 'Offline log import failed.', true);
+      return null;
+    }
+    return createTab({ type: 'logs', offline: true, fileName: picked.name },
+      `Logs: ${picked.name}`, 'center', { offlineToken: picked.token });
+  } catch (error) {
+    setStatus(`Offline log import failed: ${error.message}`, true);
+    return null;
+  }
 }
 
 async function openSudoLogViewer(viewer) {
@@ -2627,6 +2714,9 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
       record, pane, term, getPalette: () => THEMES[currentTheme].term,
       onPhaseChange: rebuildExplorer,
       onOpenSudo: () => openSudoLogViewer(record),
+      onOpenCommand: () => openCommandLogViewer(record),
+      onImportOffline: () => importOfflineLog(),
+      onCopyText: (text) => copyContextText(text),
     });
     record.cleanupFns.push(() => record.logViewer.dispose());
   }
@@ -3123,7 +3213,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
   );
   async function startConnection() {
     const result = isLogs
-      ? await record.logViewer.open(uiOpts.logTicket || null)
+      ? await record.logViewer.open(uiOpts.logTicket || null, uiOpts.offlineToken || null)
       : await window.harbor.createSession(id, request);
     if (record.disposed) {
       window.harbor.close(id).catch(() => {});
@@ -3634,9 +3724,18 @@ const mousePrefs = (() => {
 })();
 let mouseCopyRecord = null; // {record, before:{start,end}|null} pinned at trusted left-mousedown
 
+function gutterSelectionText(record) {
+  const gutter = record?.termHost?.querySelector?.('.terminal-gutter');
+  if (!gutter) return '';
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed || !gutter.contains(selection.anchorNode)
+    || !gutter.contains(selection.focusNode)) return '';
+  return selection.toString();
+}
+
 async function copyTerminalSelection(t) {
   if (!t || t.disposed) return;
-  const sel = t.term.getSelection();
+  const sel = gutterSelectionText(t) || t.term.getSelection();
   if (!sel) return;
   try {
     await window.harbor.copySelection(sel);
@@ -3653,6 +3752,7 @@ function wireTerminalMouse(record) {
 
   host.addEventListener('mousedown', (e) => {
     if (e.isTrusted && e.button === 0 && !e.altKey && !e.ctrlKey && !e.metaKey
+      && !e.target?.closest?.('.terminal-gutter')
       && record.term.modes.mouseTrackingMode === 'none') {
       // Snapshot the pre-drag selection: a plain click that doesn't change
       // it must never re-copy stale text.
@@ -3801,17 +3901,21 @@ function showTerminalMenu(t, e) {
   if (t.term.modes.mouseTrackingMode !== 'none') return; // tmux/vim owns right-clicks
   e.preventDefault();
   e.stopImmediatePropagation();
-  let hasSelection = false;
-  try { hasSelection = t.term.hasSelection(); } catch { hasSelection = false; }
+  let termHasSelection = false;
+  try { termHasSelection = t.term.hasSelection(); } catch { termHasSelection = false; }
+  const gutterSel = gutterSelectionText(t);
+  const hasSelection = Boolean(gutterSel) || termHasSelection;
+  const selText = gutterSel || (termHasSelection ? t.term.getSelection() : '');
   const writable = !t.exited && t.sessionReady && !t.readOnly && !t.localMode;
-  const keyword = hasSelection ? normalizePinnedSearchTerm(t.term.getSelection()) : null;
+  const keyword = selText ? normalizePinnedSearchTerm(selText) : null;
   const pinned = keyword !== null && pinnedSearches.has(keyword);
   // Log Viewer rows add mark/remark items for the exact row under the
   // pointer; the log viewer computes the row itself from the click position.
   const logItems = t.kind === 'logs' && typeof t.logViewer?.contextItems === 'function'
-    ? t.logViewer.contextItems(e.clientY) : [];
+    ? t.logViewer.contextItems(e.clientY, e.target) : [];
   showPopupMenu(e.clientX, e.clientY, [
-    { label: 'Copy', disabled: !hasSelection, action: () => void copyTerminalSelection(t) },
+    { label: 'Copy', disabled: !hasSelection,
+      action: () => void (gutterSel ? copyContextText(gutterSel) : copyTerminalSelection(t)) },
     { label: pinned ? 'Remove from Search' : 'Add to Search', disabled: keyword === null,
       action: () => (pinned ? removeSearchTerm(keyword) : addSelectionToSearch(t, keyword)) },
     { label: 'Paste…', disabled: !writable, action: () => void openPasteDialog(undefined, t, { quick: true }) },
@@ -4432,6 +4536,8 @@ const PALETTE_ACTIONS = [
   ['New Session…', 'newSession', '⌘N'],
   ['New Local Tab', 'newLocalTab'],
   ['Open Log Viewer', 'openLogViewer'],
+  ['Open logs from command…', 'openCommandLogViewer'],
+  ['Import Offline Log…', 'importOfflineLog'],
   ['Find in Current Terminal', 'find'],
   ['Rename Active Tab…', 'renameTab'],
   ['Duplicate Active Tab', 'duplicateTab'],
@@ -4670,6 +4776,8 @@ const menuActions = {
   newSession: () => openModal(),
   newLocalTab: () => createTab({ type: 'local' }, 'local'),
   openLogViewer: () => openLogViewer(centerTabs.get(activeId)),
+  openCommandLogViewer: () => openCommandLogViewer(centerTabs.get(activeId)),
+  importOfflineLog: () => importOfflineLog(),
   splitColumns: () => setSplit(true, 'columns'),
   splitRows: () => setSplit(true, 'rows'),
   splitClose: () => setSplit(false),
@@ -4915,6 +5023,8 @@ const MENUS = [
     ['Refresh Serial Devices', 'refreshSerial'],
     ['sep'],
     ['Open Log Viewer', 'openLogViewer'],
+    ['Open logs from command…', 'openCommandLogViewer'],
+    ['Import Offline Log…', 'importOfflineLog'],
     ['sep'],
     ['Tunnels…', 'tunnels', '⌘⇧U'],
     ['Modem Transfer…', 'modemTransfer'],

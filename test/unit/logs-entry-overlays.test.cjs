@@ -16,6 +16,18 @@ function fixture(t) {
 const app = 'systemd';
 const message = 'Started D-Bus User Message Bus.';
 
+test('overlay targets accept messages up to the log message limit', async (t) => {
+  const store = createEntryOverlayStore({ file: fixture(t) });
+  const longMessage = 'x'.repeat(4000);
+  const key = overlayKey(app, longMessage);
+  const result = await store.edit({ op: 'mark', key, app, message: longMessage, marked: true });
+  assert.equal(result[key].marked, true);
+  const tooLong = `${longMessage}x`;
+  await assert.rejects(() => store.edit({
+    op: 'mark', key: overlayKey(app, tooLong), app, message: tooLong, marked: true,
+  }), /invalid overlay target/);
+});
+
 test('marks and remarks persist across store instances keyed by content', async (t) => {
   const file = fixture(t);
   const key = overlayKey(app, message);

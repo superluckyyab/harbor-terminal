@@ -29,6 +29,8 @@ function harness({ maxSessions = 10, userData = '/tmp/harbor-log-ipc-test' } = {
   let locked = false;
   let focused = true;
   let created = 0;
+  let offlinePath = null;
+  let offlineCreated = null;
   const win = {
     webContents: { id: ownerId, send: (...args) => sent.push(args) },
     isDestroyed: () => false,
@@ -76,7 +78,7 @@ function harness({ maxSessions = 10, userData = '/tmp/harbor-log-ipc-test' } = {
     agentEpoch: () => epoch,
     getEndpoint: () => 'fixture:test@fixture.example:22',
     createEntry: async (id, linkedSourceId, linkedSource, {
-      inheritedEpoch, sudoSource = null, sudoOwner = null,
+      inheritedEpoch, sudoSource = null, sudoOwner = null, customCommand = null, defaultApp = '',
     }) => {
       created += 1;
       const session = feed();
@@ -85,6 +87,18 @@ function harness({ maxSessions = 10, userData = '/tmp/harbor-log-ipc-test' } = {
         sourceId: linkedSourceId, remote: linkedSource.remote, pty: session, logSession: session,
         ...(inheritedEpoch === null ? {} : { agentInspectEpoch: inheritedEpoch }),
         ...(sudoSource !== null ? { sudoSource, sudoOwner } : {}),
+        ...(customCommand !== null ? { customCommand, defaultApp } : {}),
+      };
+      sessions.set(id, entry);
+      return entry;
+    },
+    pickOfflineFile: async () => offlinePath,
+    createOfflineEntry: async (id, details) => {
+      offlineCreated = details;
+      const session = feed();
+      const entry = {
+        id, webContentsId: ownerId, kind: 'logs', agentControl: 'logs',
+        sourceId: null, pty: session, logSession: session,
       };
       sessions.set(id, entry);
       return entry;
@@ -98,9 +112,70 @@ function harness({ maxSessions = 10, userData = '/tmp/harbor-log-ipc-test' } = {
     setOwned: (value) => { owned = value; },
     setLocked: (value) => { locked = value; },
     setFocused: (value) => { focused = value; },
+    setOfflinePath: (value) => { offlinePath = value; },
+    get offlineCreated() { return offlineCreated; },
     get created() { return created; },
   };
 }
+
+test('custom log commands require a focused owner and never inherit takeover', async () => {
+  const h = harness();
+  try {
+    const open = h.handler(IPC.LOG_OPEN_COMMAND);
+    h.setFocused(false);
+    await assert.rejects(open(h.event, logId, sourceId, 'tail app.log'), /focused/);
+    h.setFocused(true);
+    h.setLocked(true);
+    await assert.rejects(open(h.event, logId, sourceId, 'tail app.log'), /Rejected/);
+    h.setLocked(false);
+    h.setOwned(false);
+    await assert.rejects(open(h.event, logId, sourceId, 'tail app.log'), /Rejected/);
+    h.setOwned(true);
+    await assert.rejects(open(h.event, logId, sourceId, 'bad\ncommand'), /Invalid custom log command/);
+    await assert.rejects(open(h.event, logId, sourceId, 'x'.repeat(4097)), /Invalid custom log command/);
+    await assert.rejects(open(h.event, logId, sourceId, 'tail app.log', 'x'.repeat(65)),
+      /Invalid default application name/);
+    const result = await open(h.event, logId, sourceId, ' tail app.log | grep error ', ' app\u202e ');
+    assert.equal(result.takeover, false);
+    assert.equal(h.sessions.get(logId).customCommand, 'tail app.log | grep error');
+    assert.equal(h.sessions.get(logId).defaultApp, 'app');
+    assert.equal(h.sessions.get(logId).agentInspectEpoch, undefined);
+  } finally { h.ipc.close(); }
+});
+
+test('offline picker issues sender-bound one-use tokens and never grants takeover', async () => {
+  const h = harness();
+  try {
+    const pick = h.handler(IPC.LOG_PICK_OFFLINE);
+    const open = h.handler(IPC.LOG_OPEN_OFFLINE);
+    h.setFocused(false);
+    await assert.rejects(pick(h.event), /focused/);
+    h.setFocused(true);
+    h.setOwned(false);
+    await assert.rejects(pick(h.event), /Rejected/);
+    h.setOwned(true);
+    h.setLocked(true);
+    await assert.rejects(pick(h.event), /Rejected/);
+    h.setLocked(false);
+    assert.deepEqual(await pick(h.event), { ok: false, canceled: true });
+    h.setOfflinePath(path.join('/tmp', 'offline.log'));
+    const picked = await pick(h.event);
+    assert.equal(picked.name, 'offline.log');
+    assert.equal(picked.filePath, undefined);
+    await assert.rejects(open({ sender: { id: ownerId + 1 } }, logId, picked.token), /revoked or expired/);
+    await assert.rejects(open(h.event, logId, picked.token), /revoked or expired/);
+    const next = await pick(h.event);
+    h.setLocked(true);
+    await assert.rejects(open(h.event, logId, next.token), /Rejected/);
+    h.setLocked(false);
+    const result = await open(h.event, logId, next.token);
+    assert.equal(result.takeover, false);
+    assert.equal(result.sourceId, null);
+    assert.deepEqual(h.offlineCreated, { filePath: path.join('/tmp', 'offline.log'), name: 'offline.log' });
+    assert.equal(h.sessions.get(logId).agentInspectEpoch, undefined);
+    await assert.rejects(open(h.event, 'logscccccccccc', next.token), /revoked or expired/);
+  } finally { h.ipc.close(); }
+});
 
 test('sudo logs require a focused owner and fixed source; never inherit a dsh ticket', async () => {
   const h = harness();

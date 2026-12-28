@@ -51,6 +51,16 @@ function safeText(value, max = MESSAGE_LIMIT) {
     .slice(0, max);
 }
 
+function validCustomLogCommand(command) {
+  return typeof command === 'string' && command.isWellFormed() && /\S/.test(command)
+    && Buffer.byteLength(command, 'utf8') <= 4096
+    && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(command);
+}
+
+function sanitizeDefaultApp(value) {
+  return typeof value === 'string' ? safeText(value.trim(), APP_LIMIT) : '';
+}
+
 function asText(value, max = MESSAGE_LIMIT) {
   if (typeof value === 'string') return safeText(value, max);
   if (Array.isArray(value)) {
@@ -154,6 +164,7 @@ const SYSLOG_LEVELS = {
   emerg: 0, emergency: 0, alert: 1, crit: 2, critical: 2,
   err: 3, error: 3, warning: 4, warn: 4, notice: 5, info: 6, debug: 7,
 };
+const AUTO_LOG_LEVELS = { ...SYSLOG_LEVELS, note: 5 };
 
 function processDetails(value) {
   const parts = value.trim().split(/\s+/).filter(Boolean);
@@ -172,9 +183,7 @@ function processDetails(value) {
   };
 }
 
-function parseSyslogLine(line, now = Date.now()) {
-  if (typeof line !== 'string') return null;
-  const raw = line.replace(/\r$/, '');
+function parseRecognizedSyslogLine(raw, now) {
   const iso = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\s+\S+\s+([^:]+):\s?(.*)$/.exec(raw);
   const openWrt = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}:\d{2}:\d{2})\s+(\d{4})\s+([^:]+):\s?(.*)$/.exec(raw);
   const rfc3164 = /^(?:<(\d{1,3})>)?([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}:\d{2}:\d{2})\s+(\S+)\s+([^:]+):\s?(.*)$/.exec(raw);
@@ -196,10 +205,7 @@ function parseSyslogLine(line, now = Date.now()) {
     message = rfc3164[7];
     if (rfc3164[1] !== undefined) priority = Number(rfc3164[1]) % 8;
   } else {
-    return normalizeEntry({
-      time: now, app: 'unknown', unit: '', pid: '', level: null,
-      transport: '', message: raw, cursor: null,
-    }, now);
+    return null;
   }
   const app = details.app;
   if (app.toLowerCase() === 'kernel') message = message.replace(/^\[\s*\d+(?:\.\d+)?\]\s*/, '');
@@ -212,6 +218,88 @@ function parseSyslogLine(line, now = Date.now()) {
     transport: '',
     message,
     cursor: null,
+  }, now);
+}
+
+function parseSyslogLine(line, now = Date.now()) {
+  if (typeof line !== 'string') return null;
+  const raw = line.replace(/\r$/, '');
+  return parseRecognizedSyslogLine(raw, now) || normalizeEntry({
+    time: now, app: 'unknown', unit: '', pid: '', level: null,
+    transport: '', message: raw, cursor: null,
+  }, now);
+}
+
+function parseAutoLogLine(line, now = Date.now(), { defaultApp = '' } = {}) {
+  if (typeof line !== 'string') return null;
+  const raw = line.replace(/\r$/, '');
+  if (!raw.trim()) return null;
+  const fallbackApp = sanitizeDefaultApp(defaultApp) || 'unknown';
+  if (raw.trimStart().startsWith('{')) {
+    try {
+      const row = JSON.parse(raw);
+      if (row && typeof row === 'object' && !Array.isArray(row)
+          && ['MESSAGE', 'SYSLOG_IDENTIFIER', '_COMM', '_SYSTEMD_UNIT', '__REALTIME_TIMESTAMP']
+            .some((field) => Object.hasOwn(row, field))) {
+        const entry = parseJournalLine(row, now);
+        if (entry) {
+          if (entry.app === 'unknown' && fallbackApp !== 'unknown') {
+            return normalizeEntry({
+              ...entry, app: fallbackApp, userUnit: fieldText(row._SYSTEMD_USER_UNIT, UNIT_LIMIT),
+              transport: fieldText(row._TRANSPORT, 32),
+            }, now);
+          }
+          return entry;
+        }
+      }
+    } catch { /* not journal JSON */ }
+  }
+  const syslog = parseRecognizedSyslogLine(raw, now);
+  if (syslog) {
+    return syslog.app === 'unknown' && fallbackApp !== 'unknown'
+      ? normalizeEntry({ ...syslog, app: fallbackApp }, now) : syslog;
+  }
+  const device = /^(?:\[(\d{2}:\d{2}:\d{2})\]\s+)?(?:\d+\s+)?([A-Za-z0-9_@.-]{1,64})\[(\d{1,10})\]:?\s+(?:\[(EMERG|ALERT|CRIT|ERROR|WARN|NOTE|INFO|DEBUG)\]\s+)?(.*)$/.exec(raw);
+  if (device) {
+    let time = now;
+    if (device[1]) {
+      const date = new Date(now);
+      date.setHours(...device[1].split(':').map(Number), 0);
+      time = date.getTime();
+    }
+    return normalizeEntry({
+      time, app: device[2], unit: '', pid: device[3],
+      level: device[4] ? AUTO_LOG_LEVELS[device[4].toLowerCase()] : null,
+      transport: '', message: device[5], cursor: null,
+    }, now);
+  }
+  const iso = /^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+(?:\[?(EMERG|EMERGENCY|ALERT|CRIT|CRITICAL|ERR|ERROR|WARN|WARNING|NOTICE|NOTE|INFO|DEBUG)\]?\s+)?(.*)$/i.exec(raw);
+  if (iso) {
+    const process = /^([A-Za-z0-9_@.-]{1,64})\[(\d{1,10})\]:?\s+(.*)$/.exec(iso[3]);
+    return normalizeEntry({
+      time: Date.parse(iso[1].replace(' ', 'T')),
+      app: process?.[1] || fallbackApp, unit: '', pid: process?.[2] || '',
+      level: iso[2] ? AUTO_LOG_LEVELS[iso[2].toLowerCase()] : null,
+      transport: '', message: process ? process[3] : iso[3], cursor: null,
+    }, now);
+  }
+  const embedded = /^(\d{2})-(\d{2})\s+(\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?\s+/.exec(raw);
+  if (embedded && Number(embedded[1]) >= 1 && Number(embedded[1]) <= 12
+      && Number(embedded[2]) >= 1 && Number(embedded[2]) <= 31) {
+    const date = new Date(now);
+    const [hour, minute, second] = embedded[3].split(':').map(Number);
+    const ms = Number((embedded[4] || '').padEnd(3, '0').slice(0, 3));
+    const makeTime = (year) => new Date(year, Number(embedded[1]) - 1, Number(embedded[2]),
+      hour, minute, second, ms).getTime();
+    let time = makeTime(date.getFullYear());
+    if (time - now > 24 * 60 * 60 * 1000) time = makeTime(date.getFullYear() - 1);
+    if (now - time > 366 * 24 * 60 * 60 * 1000) time = now;
+    return normalizeEntry({
+      time, app: fallbackApp, unit: '', pid: '', level: null, transport: '', message: raw, cursor: null,
+    }, now);
+  }
+  return normalizeEntry({
+    time: now, app: fallbackApp, unit: '', pid: '', level: null, transport: '', message: raw, cursor: null,
   }, now);
 }
 
@@ -283,6 +371,9 @@ module.exports = {
   buildSourceCommand,
   parseJournalLine,
   parseSyslogLine,
+  parseAutoLogLine,
+  validCustomLogCommand,
+  sanitizeDefaultApp,
   createLineSplitter,
   sanitizeLogText: safeText,
 };

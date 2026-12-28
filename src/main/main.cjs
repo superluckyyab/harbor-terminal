@@ -25,7 +25,8 @@ const { registerTransferIpc } = require('./ipc/transfer.ipc.cjs');
 const { registerOutlineExportIpc } = require('./ipc/outline-export.ipc.cjs');
 const { registerHighlightIpc } = require('./ipc/highlight.ipc.cjs');
 const { registerLogsIpc } = require('./ipc/logs.ipc.cjs');
-const { createLogSession } = require('../core/logs/session.cjs');
+const { createLogSession, MAX_OFFLINE_BYTES } = require('../core/logs/session.cjs');
+const { sanitizeDefaultApp } = require('../core/logs/journal.cjs');
 const { createSudoLogRequest } = require('../core/logs/sudo.cjs');
 const { SerialPort } = require('serialport');
 const { createSerialPrompt, sendSerialPassword } = require('../core/terminal/serial-password.cjs');
@@ -796,6 +797,7 @@ const agentIpc = registerAgentIpc({
 });
 
 function logEndpoint(entry) {
+  if (typeof entry?.offlineEndpoint === 'string' && entry.offlineEndpoint) return entry.offlineEndpoint;
   const remote = entry?.remote;
   if (!remote || typeof remote.host !== 'string' || !remote.host) return entry?.sourceId || '';
   const host = remote.host.includes(':') ? `[${remote.host}]` : remote.host;
@@ -804,7 +806,7 @@ function logEndpoint(entry) {
 }
 
 async function createLogEntry(id, sourceId, sourceEntry, {
-  inheritedEpoch = null, sudoSource = null, sudoOwner = null,
+  inheritedEpoch = null, sudoSource = null, sudoOwner = null, customCommand = null, defaultApp = '',
 } = {}) {
   if (sessions.size >= MAX_SESSIONS || sessions.has(id)
       || sessions.get(sourceId) !== sourceEntry || sourceEntry.kind !== 'ssh'
@@ -830,6 +832,8 @@ async function createLogEntry(id, sourceId, sourceEntry, {
     extendMatch: logsIpc?.matchAnnotations(endpoint) || null,
     sourceAlive: () => sessions.get(sourceId) === sourceEntry,
     sudo,
+    customCommand,
+    defaultApp,
     onExit: (exitCode, signal) => {
       if (sessions.get(id) !== entry) return;
       const win = mainWindow;
@@ -847,7 +851,7 @@ async function createLogEntry(id, sourceId, sourceEntry, {
     logSession: feed,
     webContentsId: mainWindow.webContents.id,
     remote: sourceEntry.remote ? { ...sourceEntry.remote } : null,
-    label: `${sudo ? 'Logs (sudo)' : 'Logs'}: ${sourceEntry.label || endpoint || 'SSH'}`,
+    label: `${sudo ? 'Logs (sudo)' : customCommand ? 'Logs (cmd)' : 'Logs'}: ${sourceEntry.label || endpoint || 'SSH'}`,
     kind: 'logs',
     agentControl: 'logs',
     builtinSsh: false,
@@ -858,7 +862,70 @@ async function createLogEntry(id, sourceId, sourceEntry, {
     canModem: false,
     log: null,
   };
-  if (!sudo && inheritedEpoch !== null) entry.agentInspectEpoch = inheritedEpoch;
+  if (!sudo && !customCommand && inheritedEpoch !== null) entry.agentInspectEpoch = inheritedEpoch;
+  sessions.set(id, entry);
+  agentIpc.notifyChanged();
+  return entry;
+}
+
+async function pickOfflineLogFile(win) {
+  const res = await dialog.showOpenDialog(win, {
+    title: 'Import Offline Log',
+    properties: ['openFile'],
+    filters: [
+      { name: 'Log files', extensions: ['log', 'txt', 'json', 'jsonl', 'ndjson', 'out', 'syslog'] },
+      { name: 'All files', extensions: ['*'] },
+    ],
+  });
+  return res.canceled || !res.filePaths?.[0] ? null : res.filePaths[0];
+}
+
+async function createOfflineLogEntry(id, { filePath, name }) {
+  if (sessions.size >= MAX_SESSIONS || sessions.has(id)) throw new Error('Session limit reached or id already exists');
+  const endpoint = 'offline';
+  const defaultApp = sanitizeDefaultApp(path.parse(name).name);
+  let entry;
+  const feed = createLogSession({
+    offline: {
+      name,
+      defaultApp,
+      async openStream() {
+        const st = await fsp.stat(filePath);
+        if (!st.isFile()) throw new Error('Selected path is not a regular file');
+        const truncated = st.size > MAX_OFFLINE_BYTES;
+        const start = truncated ? st.size - MAX_OFFLINE_BYTES : 0;
+        return { stream: fs.createReadStream(filePath, { start }), truncated };
+      },
+    },
+    extendMatch: logsIpc?.matchAnnotations(endpoint) || null,
+    onExit: (exitCode, signal) => {
+      if (sessions.get(id) !== entry) return;
+      const win = mainWindow;
+      if (win && !win.isDestroyed() && win.webContents.id === entry.webContentsId) {
+        try { win.webContents.send(IPC.SESSION_EXIT, id, exitCode, signal); } catch { /* gone */ }
+      }
+      sessions.delete(id);
+      agentIpc.dropSession(id);
+      agentIpc.notifyChanged();
+    },
+  });
+  entry = {
+    id,
+    pty: feed,
+    logSession: feed,
+    webContentsId: mainWindow.webContents.id,
+    kind: 'logs',
+    agentControl: 'logs',
+    builtinSsh: false,
+    sourceId: null,
+    remote: null,
+    offlineEndpoint: endpoint,
+    label: `Logs: ${name}`,
+    sshStarting: false,
+    modem: null,
+    canModem: false,
+    log: null,
+  };
   sessions.set(id, entry);
   agentIpc.notifyChanged();
   return entry;
@@ -874,6 +941,8 @@ logsIpc = registerLogsIpc({
   isTakeover: (id, entry) => agentIpc.hasTakeover(id, entry),
   agentEpoch: () => agentIpc.epoch(),
   createEntry: createLogEntry,
+  pickOfflineFile: pickOfflineLogFile,
+  createOfflineEntry: createOfflineLogEntry,
   getEndpoint: logEndpoint,
 });
 

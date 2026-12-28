@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const {
-  createLogSession, MAX_ENTRIES, MAX_BUFFER_BYTES, MAX_BATCH_ENTRIES, MAX_UNACKED_BATCHES,
+  createLogSession, MAX_ENTRIES, MAX_BUFFER_BYTES, MAX_BATCH_ENTRIES, MAX_UNACKED_BATCHES, MAX_OFFLINE_BYTES,
 } = require('../../src/core/logs/session.cjs');
 const { createSudoLogRequest, validSudoSource } = require('../../src/core/logs/sudo.cjs');
 
@@ -54,6 +54,102 @@ function sudoFixture(t, ask, owns = () => true) {
   const token = commands[0].match(/HARBOR-SUDO-[a-f0-9]{32}/)[0];
   return { session, channel, commands, writes, token };
 }
+
+test('custom commands parse mixed output and remain filterable after exit without retry', async (t) => {
+  assert.throws(() => createLogSession({ openExec: async () => null, customCommand: 'bad\ncommand' }),
+    /invalid custom log command/);
+  for (const code of [0, 7]) {
+    const channel = new FakeChannel();
+    const commands = [];
+    const session = createLogSession({
+      customCommand: 'tail -f app.log | grep error',
+      defaultApp: 'fallback',
+      openExec: async (command, signal) => { commands.push({ command, signal }); return channel; },
+      retryDelays: [1],
+    });
+    t.after(() => session.kill());
+    await ready();
+    assert.equal(commands[0].command, 'tail -f app.log | grep error');
+    assert.equal(commands[0].signal.aborted, false);
+    assert.equal(session.state().source, 'command');
+    channel.output('{"MESSAGE":"json","SYSLOG_IDENTIFIER":"journal-app"}',
+      'Dec 26 12:00:00 host daemon[3]: syslog', 'plain line');
+    channel.close(code);
+    assert.equal(session.exited, false);
+    assert.equal(session.state().status, code === 0 ? 'completed' : 'exited (code 7)');
+    assert.deepEqual(session.query().map((entry) => entry.app), ['journal-app', 'daemon', 'fallback']);
+    session.setFilter({ apps: ['fallback'] });
+    assert.equal(session.state().shown, 1);
+    assert.equal(session.query({ apps: ['fallback'] })[0].message, 'plain line');
+    session.sourceRecovered();
+    await sleep(10);
+    assert.equal(commands.length, 1);
+  }
+});
+
+test('offline logs stream mixed formats, skip a truncated prefix and stay queryable', async (t) => {
+  assert.equal(MAX_OFFLINE_BYTES, 64 * 1024 * 1024);
+  assert.throws(() => createLogSession(), /openExec is required/);
+  for (const truncated of [false, true]) {
+    const stream = new FakeChannel();
+    let opens = 0;
+    const session = createLogSession({
+      defaultApp: 'outer',
+      offline: {
+        name: 'device.log', defaultApp: 'device',
+        openStream: async () => { opens += 1; return { stream, truncated }; },
+      },
+    });
+    t.after(() => session.kill());
+    await ready();
+    if (truncated) stream.output('partial prefix');
+    stream.output('{"MESSAGE":"journal","SYSLOG_IDENTIFIER":"journal-app"}',
+      'Dec 26 12:00:00 host daemon[3]: syslog', 'plain line');
+    stream.emit('end');
+    assert.equal(session.exited, false);
+    assert.equal(session.state().source, 'offline');
+    assert.equal(session.state().status, truncated ? 'device.log (last 64 MiB)' : 'device.log');
+    assert.deepEqual(session.query().map((entry) => entry.app), ['journal-app', 'daemon', 'device']);
+    session.setFilter({ apps: ['device'] });
+    assert.equal(session.state().shown, 1);
+    assert.equal(session.query({ apps: ['device'] })[0].message, 'plain line');
+    session.sourceRecovered();
+    await ready();
+    assert.equal(opens, 1);
+  }
+});
+
+test('one-shot readers retain empty and error states without exiting', async (t) => {
+  const commandChannel = new FakeChannel();
+  const command = createLogSession({
+    customCommand: 'true', openExec: async () => commandChannel,
+  });
+  t.after(() => command.kill());
+  await ready();
+  commandChannel.close(0);
+  assert.equal(command.state().status, 'completed (no output)');
+  assert.equal(command.exited, false);
+
+  const emptyStream = new FakeChannel();
+  const empty = createLogSession({
+    offline: { name: 'empty.log', openStream: async () => ({ stream: emptyStream }) },
+  });
+  t.after(() => empty.kill());
+  await ready();
+  emptyStream.emit('end');
+  assert.equal(empty.state().status, 'empty.log (no entries)');
+  assert.equal(empty.exited, false);
+
+  const failedStream = new FakeChannel();
+  const failed = createLogSession({
+    offline: { name: 'failed.log', openStream: async () => ({ stream: failedStream }) },
+  });
+  t.after(() => failed.kill());
+  await ready();
+  failedStream.emit('error', new Error('read\x1b failed'));
+  assert.equal(failed.state().status, 'read failed');
+  assert.equal(failed.exited, false);
+});
 
 test('sudo log sources are fixed readers only, never a privileged shell', () => {
   for (const source of ['journal', 'syslog', 'messages', 'logread']) {

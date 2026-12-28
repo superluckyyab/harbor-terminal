@@ -95,6 +95,16 @@ function logPresentation(state, exited) {
   }
   if (state.paused) return ['paused', 'Display paused', 'Click Resume to show incoming logs.'];
   if (!state.buffered) {
+    if (state.source === 'command') {
+      const finished = state.status && /^(?:completed|exited|closed)/.test(state.status);
+      return ['waiting', finished ? 'Command finished' : 'Waiting for command output',
+        state.status || 'No entries received yet.'];
+    }
+    if (state.source === 'offline') {
+      const loading = state.status?.startsWith('Loading ');
+      return ['waiting', loading ? 'Loading log file' : 'No log entries',
+        state.status || 'No entries received yet.'];
+    }
     const source = state.source === 'journal' ? 'journalctl' : 'syslog / logread';
     return ['waiting', `Waiting for ${source}`, state.status || 'No entries received yet. Check that this account can read the logs.'];
   }
@@ -104,7 +114,7 @@ function logPresentation(state, exited) {
 
 export function createLogViewer({
   record, pane, term, getPalette = () => ({}), onPhaseChange = () => {},
-  onOpenSudo = () => {},
+  onOpenSudo = () => {}, onOpenCommand = () => {}, onImportOffline = () => {}, onCopyText = () => {},
 }) {
   const root = document.createElement('div');
   root.className = 'log-toolbar';
@@ -112,7 +122,7 @@ export function createLogViewer({
 
   const appsButton = document.createElement('button');
   appsButton.type = 'button';
-  appsButton.className = 'log-control';
+  appsButton.className = 'log-control log-apps-toggle';
   appsButton.textContent = 'Apps';
   const appsPopup = document.createElement('div');
   appsPopup.className = 'log-popup log-apps-popup';
@@ -157,6 +167,7 @@ export function createLogViewer({
   pauseButton.type = 'button';
   pauseButton.className = 'log-control';
   pauseButton.textContent = 'Pause';
+  pauseButton.hidden = record.request.offline === true;
 
   const notesButton = document.createElement('button');
   notesButton.type = 'button';
@@ -166,11 +177,6 @@ export function createLogViewer({
   notesPopup.className = 'log-popup log-notes-popup';
   notesPopup.hidden = true;
 
-  const addNoteButton = document.createElement('button');
-  addNoteButton.type = 'button';
-  addNoteButton.className = 'log-control log-add-note';
-  addNoteButton.textContent = '+ Note';
-
   const count = document.createElement('span');
   count.className = 'log-count';
   count.textContent = '0 / 0';
@@ -179,8 +185,17 @@ export function createLogViewer({
   sourceStatus.className = 'log-source-status';
 
   root.append(appsButton, appsPopup, level, text, noteText, markedToggle, pauseButton, notesButton,
-    notesPopup, addNoteButton, count, sourceStatus);
-  if (!record.request.sudoSource) {
+    notesPopup, count, sourceStatus);
+  if (record.request.offline) {
+    const importButton = document.createElement('button');
+    importButton.type = 'button';
+    importButton.className = 'log-control log-import';
+    importButton.textContent = 'Import…';
+    importButton.addEventListener('click', (event) => {
+      if (event.isTrusted && currentRecord()) void onImportOffline();
+    });
+    root.insertBefore(importButton, count);
+  } else if (!record.request.sudoSource) {
     const sudoButton = document.createElement('button');
     sudoButton.type = 'button';
     sudoButton.className = 'log-control log-sudo';
@@ -191,6 +206,15 @@ export function createLogViewer({
       if (event.isTrusted && currentRecord()) void onOpenSudo();
     });
     root.insertBefore(sudoButton, count);
+    const commandButton = document.createElement('button');
+    commandButton.type = 'button';
+    commandButton.className = 'log-control log-command';
+    commandButton.textContent = 'Command…';
+    commandButton.title = 'Open a separate log viewer running a custom command on this SSH host';
+    commandButton.addEventListener('click', (event) => {
+      if (event.isTrusted && currentRecord()) void onOpenCommand();
+    });
+    root.insertBefore(commandButton, count);
   }
   pane.insertBefore(root, pane.firstChild);
 
@@ -258,13 +282,15 @@ export function createLogViewer({
     if (old && old.revision === rulesRevision && old.overlayRevision === overlayRevision) return old.note;
     const matched = matchNote(entry, matcher);
     const overlay = overlays[keyForEntry(entry)];
-    const parts = [];
-    if (matched) parts.push(matched.text);
-    if (overlay?.remark) parts.push(overlay.remark);
-    const full = parts.join('\n');
+    const ruleText = matched?.text || '';
+    const remarkText = overlay?.remark || '';
+    const full = [ruleText, remarkText].filter(Boolean).join('\n');
     const note = (matched || overlay) ? {
-      text: full.split('\n')[0],
+      text: ruleText && remarkText ? `${ruleText.split('\n')[0]} | ${remarkText.split('\n')[0]}`
+        : ruleText ? ruleText.split('\n')[0] : remarkText ? remarkText.split('\n')[0] : '',
       full,
+      ruleText,
+      remarkText,
       color: matched ? noteColorToCss(matched.color, getPalette()) : '',
       source: [
         matched ? matched.sourceName || (matched.builtin ? 'Built-in' : noteState.activeSet || 'User set') : '',
@@ -318,12 +344,18 @@ export function createLogViewer({
     return buffer.viewportY + Math.floor((clientY - rect.top) / (rect.height / term.rows));
   }
 
-  function remarkDialog(entry, key, existing = '') {
+  function remarkDialog(entry, key, existing = '', ruleNote = '') {
     const { dialog, form } = createDialog(existing ? 'Edit remark' : 'Add remark');
     const preview = document.createElement('p');
     preview.className = 'log-remark-preview';
     preview.textContent = `${entry.app}: ${entry.message.slice(0, 160)}`;
     form.appendChild(preview);
+    if (ruleNote) {
+      const rule = document.createElement('p');
+      rule.className = 'log-remark-rule';
+      rule.textContent = `Note: ${ruleNote}`;
+      form.appendChild(rule);
+    }
     const input = document.createElement('textarea');
     input.maxLength = 1000;
     input.rows = 4;
@@ -367,26 +399,32 @@ export function createLogViewer({
 
   // Menu items for the row under a right-click, merged into the terminal
   // context menu by app.js. Returns [] when the click missed all log rows.
-  function contextItems(clientY) {
-    const row = rowAtPoint(clientY);
+  function contextItems(clientY, target = null) {
+    const noteRow = target?.closest?.('.terminal-gutter-note[data-row]');
+    const selectedRow = noteRow ? Number(noteRow.dataset.row) : NaN;
+    const row = Number.isInteger(selectedRow) ? selectedRow : rowAtPoint(clientY);
     const entry = row === null ? null : entryAtRow(row);
     if (!entry || !currentRecord() || record.exited) return [];
     const key = keyForEntry(entry);
+    const note = noteFor(entry);
     const overlay = overlays[key] || {};
-    const target = { key, app: entry.app, message: entry.message };
-    const items = [{
-      label: overlay.marked ? 'Unmark line' : 'Mark line',
-      action: () => void editOverlay({ op: 'mark', ...target, marked: !overlay.marked }),
-    }, {
+    const targetObj = { key, app: entry.app, message: entry.message };
+    const items = [];
+    if (note?.full) items.push({ label: 'Copy note', action: () => void onCopyText(note.full) });
+    items.push({
       label: overlay.remark ? 'Edit remark…' : 'Add remark…',
-      action: () => remarkDialog(entry, key, overlay.remark || ''),
-    }];
+      action: () => remarkDialog(entry, key, overlay.remark || '', note?.ruleText || ''),
+    });
     if (overlay.remark) {
       items.push({
         label: 'Remove remark',
-        action: () => void editOverlay({ op: 'remark', ...target, remark: null }),
+        action: () => void editOverlay({ op: 'remark', ...targetObj, remark: null }),
       });
     }
+    items.push({
+      label: overlay.marked ? 'Unmark line' : 'Mark line',
+      action: () => void editOverlay({ op: 'mark', ...targetObj, marked: !overlay.marked }),
+    });
     return items;
   }
 
@@ -432,11 +470,6 @@ export function createLogViewer({
       };
     },
     entryAtRow,
-    noteClick(value) {
-      if (!value?.noteUser || !value.noteRuleId) return;
-      const rule = noteState.rules?.find((item) => item.id === value.noteRuleId);
-      if (rule) addNoteDialog({ rule, entry: value.entry });
-    },
     resizeNoteWidth(delta, persist = true) {
       noteWidth = Math.max(12, Math.min(512, noteWidth + delta));
       record.logNoteWidth = noteWidth;
@@ -502,7 +535,7 @@ export function createLogViewer({
         revision += 1;
       }
       writing = false;
-      record.terminalGutter?.refresh();
+      record.terminalGutter?.refreshLive();
       if (writeQueue.length) processQueue();
       else {
         if (resetScrollPending) {
@@ -532,8 +565,11 @@ export function createLogViewer({
     count.textContent = `${Number(state.shown || 0).toLocaleString()} / ${Number(state.buffered || 0).toLocaleString()}`;
     count.title = `${Number(state.total || 0).toLocaleString()} entries collected`;
     const source = record.exited ? 'disconnected'
-      : record.request.sudoSource ? `sudo: ${state.source}` : state.source;
-    sourceStatus.textContent = state.status ? `${source} · ${state.status}` : source;
+      : state.source === 'command' ? 'command'
+        : state.source === 'offline' ? 'offline'
+          : record.request.sudoSource ? `sudo: ${state.source}` : state.source;
+    sourceStatus.textContent = state.source === 'offline' && !record.exited
+      ? state.status || source : state.status ? `${source} · ${state.status}` : source;
     sourceStatus.title = sourceStatus.textContent;
     const [next, title, detail] = logPresentation(state, record.exited);
     if (next !== phase) {
@@ -552,6 +588,29 @@ export function createLogViewer({
     return new Set((state.apps || []).filter((item) =>
       (!layers || layers.has(item.layer))
       && (included ? included.has(item.app) : !excluded.has(item.app))).map((item) => item.app));
+  }
+
+  function isAppsLocked() {
+    return Array.isArray(filterState.apps);
+  }
+
+  function updateAppsButton() {
+    if (isAppsLocked()) {
+      appsButton.classList.add('locked');
+      appsButton.setAttribute('aria-pressed', 'true');
+      if (filterState.apps.length === 1) {
+        appsButton.textContent = `Apps: ${filterState.apps[0]}`;
+        appsButton.title = `Locked to ${filterState.apps[0]} — newly discovered apps stay hidden`;
+      } else {
+        appsButton.textContent = `Apps (${filterState.apps.length})`;
+        appsButton.title = `Locked to ${filterState.apps.length} app(s) — newly discovered apps stay hidden`;
+      }
+    } else {
+      appsButton.classList.remove('locked');
+      appsButton.setAttribute('aria-pressed', 'false');
+      appsButton.textContent = 'Apps';
+      appsButton.title = 'Filter applications';
+    }
   }
 
   function appSetSignature() {
@@ -585,7 +644,7 @@ export function createLogViewer({
     search.setAttribute('aria-label', 'Search applications');
     search.dataset.focusKey = 'search';
     search.addEventListener('input', () => {
-      appsSearch = search.value.toLocaleLowerCase();
+      appsSearch = search.value;
       renderAppsPopup({ preserve: true });
       const next = appsPopup.querySelector('[data-focus-key="search"]');
       next?.focus();
@@ -605,13 +664,33 @@ export function createLogViewer({
     none.addEventListener('click', () => void applyFilter({
       apps: [], excludeApps: undefined, layers: undefined,
     }));
-    actions.append(all, none);
-    appsPopup.append(search, actions);
     const selected = activeApps();
+    const lock = document.createElement('button');
+    lock.type = 'button';
+    lock.className = 'log-app-lock';
+    lock.textContent = isAppsLocked() ? 'Locked' : 'Lock';
+    lock.setAttribute('aria-pressed', String(isAppsLocked()));
+    lock.dataset.focusKey = 'lock';
+    lock.addEventListener('click', () => void applyFilter({
+      apps: isAppsLocked() ? undefined : [...selected], excludeApps: undefined, layers: undefined,
+    }));
+    actions.append(all, none, lock);
+    appsPopup.append(search, actions);
+    if (appsSearch.trim() && !(state.apps || []).some((row) =>
+      row.app.toLocaleLowerCase() === appsSearch.trim().toLocaleLowerCase())) {
+      const custom = document.createElement('button');
+      custom.type = 'button';
+      custom.className = 'log-app-lock-custom';
+      custom.textContent = `Lock "${search.value.trim()}"`;
+      custom.addEventListener('click', () => void applyFilter({
+        apps: [search.value.trim()], excludeApps: undefined, layers: undefined,
+      }));
+      appsPopup.appendChild(custom);
+    }
     const allLayers = Object.keys(LAYER_NAMES);
     const grouped = new Map(Object.keys(LAYER_NAMES).map((key) => [key, []]));
     for (const app of state.apps || []) {
-      if (!app.app.toLocaleLowerCase().includes(appsSearch)) continue;
+      if (!app.app.toLocaleLowerCase().includes(appsSearch.toLocaleLowerCase())) continue;
       (grouped.get(app.layer) || grouped.get('other')).push(app);
     }
     for (const [layer, rows] of grouped) {
@@ -620,10 +699,21 @@ export function createLogViewer({
       heading.className = 'log-app-layer';
       const layerInput = document.createElement('input');
       layerInput.type = 'checkbox';
-      layerInput.checked = !Array.isArray(filterState.layers) || filterState.layers.includes(layer);
+      layerInput.checked = isAppsLocked() && !Array.isArray(filterState.layers)
+        ? rows.some((row) => selected.has(row.app))
+        : !Array.isArray(filterState.layers) || filterState.layers.includes(layer);
       layerInput.setAttribute('aria-label', `Show ${LAYER_NAMES[layer]} layer`);
       layerInput.dataset.focusKey = `layer:${layer}`;
       layerInput.addEventListener('change', () => {
+        if (isAppsLocked() && !Array.isArray(filterState.layers)) {
+          const next = new Set(filterState.apps);
+          for (const row of rows) {
+            if (layerInput.checked) next.add(row.app);
+            else next.delete(row.app);
+          }
+          void applyFilter({ apps: [...next], excludeApps: undefined, layers: undefined });
+          return;
+        }
         const next = new Set(Array.isArray(filterState.layers) ? filterState.layers : allLayers);
         if (layerInput.checked) next.add(layer);
         else next.delete(layer);
@@ -650,13 +740,21 @@ export function createLogViewer({
             else next.delete(row.app);
             changes.apps = [...next];
             changes.excludeApps = undefined;
+            changes.layers = undefined;
           } else {
-            const next = new Set(filterState.excludeApps || []);
-            if (checkbox.checked) next.delete(row.app);
-            else next.add(row.app);
-            changes.excludeApps = next.size ? [...next] : undefined;
+            const remaining = [...selected].filter((name) => name !== row.app);
+            if (!checkbox.checked && remaining.length <= 1) {
+              changes.apps = remaining;
+              changes.excludeApps = undefined;
+              changes.layers = undefined;
+            } else {
+              const next = new Set(filterState.excludeApps || []);
+              if (checkbox.checked) next.delete(row.app);
+              else next.add(row.app);
+              changes.excludeApps = next.size ? [...next] : undefined;
+            }
           }
-          if (checkbox.checked && Array.isArray(filterState.layers)
+          if (!isAppsLocked() && checkbox.checked && Array.isArray(filterState.layers)
               && !filterState.layers.includes(row.layer)) {
             changes.layers = [...new Set([...filterState.layers, row.layer])];
           }
@@ -669,10 +767,12 @@ export function createLogViewer({
         const only = document.createElement('button');
         only.type = 'button';
         only.className = 'log-app-only';
-        only.textContent = 'Only';
+        const lockedHere = isAppsLocked() && filterState.apps.length === 1 && filterState.apps[0] === row.app;
+        only.textContent = lockedHere ? 'Locked' : 'Lock';
+        only.classList.toggle('active', lockedHere);
         only.dataset.focusKey = `only:${row.app}`;
         only.addEventListener('click', () => void applyFilter({
-          apps: [row.app], excludeApps: undefined, layers: [row.layer],
+          apps: [row.app], excludeApps: undefined, layers: undefined,
         }));
         label.append(checkbox, name, stat, only);
         appsPopup.appendChild(label);
@@ -702,11 +802,13 @@ export function createLogViewer({
     filterState = Object.fromEntries(Object.entries(next).map(([key, value]) => [
       key, Array.isArray(value) ? [...value] : value,
     ]));
+    updateAppsButton();
     try {
       const result = await window.harbor.logFilter(record.id, filterState);
       if (result?.ok === false) throw new Error(result.error || 'filter rejected');
     } catch (error) {
       filterState = { ...(state.filter || {}) };
+      updateAppsButton();
       if (!record.disposed) record.setLogStatus?.(`Filter was not changed: ${error.message}`, true);
     }
   }
@@ -863,107 +965,6 @@ export function createLogViewer({
     dialog.showModal();
   }
 
-  function addNoteDialog(existing = null) {
-    const selection = existing ? '' : (term.getSelection?.() || '').replace(/\r?\n/g, ' ').trim();
-    const position = existing ? null : term.getSelectionPosition?.();
-    const entry = existing?.entry || (position ? lineProvider.entryAtRow(position.start.y) : null);
-    let selectedText = selection.slice(0, 160);
-    if (!existing && entry && selectedText) {
-      const prefix = new RegExp(`^${escLiteral(entry.app)}(?:\\[${escLiteral(entry.pid || '')}\\])?\\s+(?:\\[(?:EMERG|ALERT|CRIT|ERROR|WARN|NOTE|INFO|DEBUG)\\]\\s+)?`);
-      selectedText = selectedText.replace(prefix, '');
-    }
-    const editing = existing?.rule || null;
-    const { dialog, form } = createDialog(editing ? 'Edit log note' : 'Add log note');
-    const match = document.createElement('select');
-    for (const [value, label] of [['text', 'Literal text'], ['regex', 'Regular expression']]) {
-      const option = document.createElement('option');
-      option.value = value;
-      option.textContent = label;
-      match.appendChild(option);
-    }
-    const pattern = document.createElement('input');
-    pattern.maxLength = 512;
-    match.value = editing ? 'regex' : 'text';
-    pattern.value = editing?.pattern || selectedText;
-    const app = document.createElement('input');
-    app.maxLength = 64;
-    app.placeholder = 'Any application';
-    app.value = editing?.app || entry?.app || '';
-    const note = document.createElement('textarea');
-    note.maxLength = 500;
-    note.rows = 2;
-    note.placeholder = 'What is happening? Line breaks are kept.';
-    note.value = editing?.note || '';
-    const color = document.createElement('input');
-    color.type = 'color';
-    color.value = noteColorToCss(editing?.color, getPalette()) || '#50fa7b';
-    addField(form, 'Match', match);
-    addField(form, 'Pattern', pattern);
-    addField(form, 'Application', app);
-    addField(form, 'Note', note);
-    addField(form, 'Color', color);
-    const error = document.createElement('small');
-    error.className = 'log-dialog-error';
-    error.hidden = true;
-    form.appendChild(error);
-    const buttons = document.createElement('div');
-    buttons.className = 'log-dialog-actions';
-    const cancel = document.createElement('button');
-    cancel.type = 'button';
-    cancel.textContent = 'Cancel';
-    const save = document.createElement('button');
-    save.type = 'button';
-    save.textContent = editing ? 'Save note' : 'Add note';
-    let remove = null;
-    if (editing) {
-      remove = document.createElement('button');
-      remove.type = 'button';
-      remove.textContent = 'Delete';
-      buttons.append(cancel, remove, save);
-    } else {
-      buttons.append(cancel, save);
-    }
-    form.appendChild(buttons);
-    const close = () => { dialog.close(); dialog.remove(); };
-    cancel.addEventListener('click', close);
-    save.addEventListener('click', async () => {
-      const fields = {
-        pattern: match.value === 'text' ? escLiteral(pattern.value) : pattern.value,
-        flags: editing ? editing.flags : 'iu',
-        note: note.value,
-        color: color.value,
-        priority: editing?.priority ?? 50,
-      };
-      if (app.value.trim()) fields.app = app.value.trim();
-      else if (editing) fields.app = undefined;
-      save.disabled = true;
-      const operation = editing
-        ? { op: 'note-update', ruleId: editing.id, fields }
-        : { op: 'note-add', rule: { enabled: true, ...fields } };
-      const result = await editNotes(operation);
-      if (result?.ok) close();
-      else {
-        save.disabled = false;
-        error.textContent = result?.error || 'The note was rejected.';
-        error.hidden = false;
-      }
-    });
-    remove?.addEventListener('click', async () => {
-      if (!window.confirm(`Delete this rule from “${noteState.activeSet}”?`)) return;
-      remove.disabled = true;
-      const result = await editNotes({ op: 'note-remove', ruleId: editing.id });
-      if (result?.ok) close();
-      else {
-        remove.disabled = false;
-        error.textContent = result?.error || 'The note was rejected.';
-        error.hidden = false;
-      }
-    });
-    dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(); });
-    dialog.showModal();
-    pattern.focus();
-  }
-
   appsButton.addEventListener('click', () => {
     appsPopup.hidden = !appsPopup.hidden;
     notesPopup.hidden = true;
@@ -974,7 +975,6 @@ export function createLogViewer({
     appsPopup.hidden = true;
     if (!notesPopup.hidden) void loadNotes();
   });
-  addNoteButton.addEventListener('click', addNoteDialog);
   pauseButton.addEventListener('click', async () => {
     try {
       const result = await window.harbor.logPause(record.id, !state.paused);
@@ -1016,6 +1016,7 @@ export function createLogViewer({
       if (textPending) incomingFilter.text = text.value || undefined;
       if (noteTextPending) incomingFilter.noteText = noteText.value || undefined;
       filterState = incomingFilter;
+      updateAppsButton();
       if (!textPending) text.value = state.filter?.text || '';
       if (!noteTextPending) noteText.value = state.filter?.noteText || '';
       const markedOn = state.filter?.marked === true;
@@ -1036,6 +1037,7 @@ export function createLogViewer({
     window.harbor.onLogsNotesChanged(record.id, () => void loadNotes()),
   ];
 
+  updateAppsButton();
   updateCount();
   return {
     element: root,
@@ -1050,7 +1052,7 @@ export function createLogViewer({
       noteCache.clear();
       record.terminalGutter?.refresh();
     },
-    async open(ticket = null) {
+    async open(ticket = null, offlineToken = null) {
       if (opened) {
         generation += 1;
         writeQueue = [];
@@ -1059,10 +1061,14 @@ export function createLogViewer({
         term.reset();
         record.terminalGutter?.reset();
       }
-      const { sourceId, sudoSource } = record.request;
-      const result = sudoSource
-        ? await window.harbor.openSudoLogSession(record.id, sourceId, sudoSource)
-        : await window.harbor.openLogSession(record.id, sourceId, ticket);
+      const { sourceId, sudoSource, customCommand, defaultApp } = record.request;
+      const result = record.request.offline
+        ? await window.harbor.openOfflineLogSession(record.id, offlineToken)
+        : customCommand
+          ? await window.harbor.openCommandLogSession(record.id, sourceId, customCommand, defaultApp)
+          : sudoSource
+            ? await window.harbor.openSudoLogSession(record.id, sourceId, sudoSource)
+            : await window.harbor.openLogSession(record.id, sourceId, ticket);
       if (!result?.ok) throw new Error(result?.error || 'Log Viewer could not be opened');
       if (!currentRecord() || record.exited) return result;
       opened = true;

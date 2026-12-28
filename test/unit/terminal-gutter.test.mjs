@@ -40,6 +40,7 @@ class FakeElement {
   appendChild(node) { this.children.push(node); node.parent = this; return node; }
   append(...nodes) { nodes.forEach((node) => this.appendChild(node)); }
   replaceChildren(...nodes) {
+    this.children.forEach((node) => { node.parent = null; });
     this.children = nodes.flatMap((node) => node.fragment ? node.children : [node]);
     this.children.forEach((node) => { node.parent = this; });
   }
@@ -54,7 +55,25 @@ class FakeElement {
   }
   get offsetWidth() { return 120; }
   get offsetHeight() { return 20; }
-  querySelector(selector) { return selector === '.xterm-screen' ? this.screen : null; }
+  contains(target) {
+    for (let node = target; node; node = node.parent) if (node === this) return true;
+    return false;
+  }
+  querySelectorAll(selector) {
+    const matches = [];
+    const name = selector.startsWith('.') ? selector.slice(1) : '';
+    const visit = (node) => {
+      for (const child of node.children) {
+        if (child.classes.has(name)) matches.push(child);
+        visit(child);
+      }
+    };
+    visit(this);
+    return matches;
+  }
+  querySelector(selector) {
+    return selector === '.xterm-screen' ? this.screen : this.querySelectorAll(selector)[0] || null;
+  }
 }
 
 function emitter() {
@@ -187,6 +206,63 @@ function rowsOf(gutter) {
     cursor: row.classList.contains('cursor'),
   }));
 }
+
+test('log notes select rows and preserve active DOM selection during background draws', async () => {
+  await withBrowserGlobals(({ flush }) => {
+    const h = terminalFixture();
+    const events = new Map();
+    let selection = { isCollapsed: true, toString: () => '' };
+    document.defaultView = {
+      getSelection: () => selection,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    document.addEventListener = (name, fn) => events.set(name, fn);
+    document.removeEventListener = (name) => events.delete(name);
+    h.host.ownerDocument = document;
+    let edits = 0;
+    const provider = {
+      columns: () => ({ time: true, notes: true }),
+      lookup: () => ({ time: Date.now(), seq: 1, note: 'rule note', noteUser: true }),
+      noteClick: () => { edits += 1; },
+    };
+    const control = attachTerminalGutter(h.term, h.host, true, { lineProvider: provider });
+    h.write('entry');
+    flush();
+    const gutter = h.host.children.find((node) => node.classes.has('terminal-gutter'));
+    const row = gutter.children[0];
+    const note = row.children[2];
+    assert.equal(note.dataset.row, '0');
+    gutter.dispatch('click', { target: note });
+    assert.equal(gutter.children[0], row);
+    assert.equal(row.classList.contains('note-selected'), true);
+    assert.equal(edits, 0);
+
+    selection = { isCollapsed: false, anchorNode: note, focusNode: note, toString: () => 'rule' };
+    h.write(' more');
+    flush();
+    assert.equal(gutter.children[0], row);
+    selection = { isCollapsed: true, toString: () => '' };
+    events.get('selectionchange')();
+    flush();
+    assert.notEqual(gutter.children[0], row);
+    assert.equal(gutter.children[0].classList.contains('note-selected'), true);
+
+    const nextRow = gutter.children[0];
+    const nextNote = nextRow.children[2];
+    selection = { isCollapsed: false, anchorNode: nextNote, focusNode: nextNote, toString: () => 'rule' };
+    h.write(' again');
+    flush();
+    assert.equal(gutter.children[0], nextRow);
+    control.refresh();
+    flush();
+    assert.notEqual(gutter.children[0], nextRow);
+    control.reset();
+    flush();
+    control.dispose();
+    assert.equal(events.has('selectionchange'), false);
+  });
+});
 
 test('log gutter maps entry timestamps, sequences, and lazy notes only to marker rows', async () => {
   await withBrowserGlobals(({ flush }) => {

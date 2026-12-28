@@ -26,7 +26,7 @@ function validKey(key) {
 
 function validContent(app, message) {
   return typeof app === 'string' && app.length > 0 && app.length <= 64
-    && typeof message === 'string' && message.length > 0 && message.length <= 2000;
+    && typeof message === 'string' && message.length > 0 && message.length <= 4000;
 }
 
 function sanitizeOverlay(raw) {

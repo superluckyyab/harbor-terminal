@@ -7,6 +7,7 @@ const IPC = require('../../shared/ipc-channels.cjs');
 const { createLogNotesStore } = require('../../core/logs/notes-store.cjs');
 const { compileLogNotes, matchNote } = require('../../core/logs/notes.cjs');
 const { validSudoSource } = require('../../core/logs/sudo.cjs');
+const { validCustomLogCommand, sanitizeDefaultApp } = require('../../core/logs/journal.cjs');
 const { createEntryOverlayStore, overlayKey } = require('../../core/logs/entry-overlays.cjs');
 
 const OPEN_TICKET_MS = 10000;
@@ -26,9 +27,12 @@ function registerLogsIpc({
   isTakeover,
   agentEpoch,
   createEntry,
+  pickOfflineFile = null,
+  createOfflineEntry = null,
   getEndpoint = (entry) => entry.remote?.host || entry.sourceId || '',
 }) {
   const tickets = new Map();
+  const offlineTokens = new Map();
   let notesStore = null;
   // Per-endpoint annotation state shared by the synchronous filter hook and
   // the renderer-facing overlay IPC: note rules and entry overlays are read
@@ -307,7 +311,7 @@ function registerLogsIpc({
     return response;
   }
 
-  async function open(event, id, sourceId, token = null, sudoSource = null) {
+  async function open(event, id, sourceId, token = null, sudoSource = null, custom = null) {
     validateSessionId(id);
     validateSessionId(sourceId);
     if (sessions.size >= maxSessions) throw new Error(`Session limit reached (${maxSessions})`);
@@ -326,6 +330,7 @@ function registerLogsIpc({
     const entry = await createEntry(id, sourceId, sourceEntry, {
       inheritedEpoch: ticket?.epoch ?? null,
       ...(sudoSource !== null ? { sudoSource, sudoOwner: event } : {}),
+      ...(custom ? { customCommand: custom.command, defaultApp: custom.defaultApp } : {}),
     });
     if (!isOwnFrame(event) || !entry || sessions.get(id) !== entry
         || sessions.get(sourceId) !== sourceEntry) {
@@ -355,6 +360,66 @@ function registerLogsIpc({
     if (!win || win.isDestroyed() || win.webContents.id !== event.sender.id
         || (!win.isFocused() && !event.sender.isFocused())) throw new Error('Window not focused');
     return open(event, id, sourceId, null, source);
+  });
+
+  ipcMainApi.handle(IPC.LOG_OPEN_COMMAND, async (event, id, sourceId, command, defaultApp = '') => {
+    if (!isOwnFrame(event) || locked()) throw new Error('Rejected sender');
+    const win = getMainWindow();
+    if (!win || win.isDestroyed() || win.webContents.id !== event.sender.id
+        || (!win.isFocused() && !event.sender.isFocused())) throw new Error('Window not focused');
+    if (!validCustomLogCommand(command)) throw new Error('Invalid custom log command');
+    if (defaultApp !== '' && (typeof defaultApp !== 'string' || defaultApp.length > 64)) {
+      throw new Error('Invalid default application name');
+    }
+    return open(event, id, sourceId, null, null, {
+      command: command.trim(), defaultApp: sanitizeDefaultApp(defaultApp),
+    });
+  });
+
+  ipcMainApi.handle(IPC.LOG_PICK_OFFLINE, async (event) => {
+    if (!isOwnFrame(event) || locked()) throw new Error('Rejected sender');
+    const win = getMainWindow();
+    if (!win || win.isDestroyed() || win.webContents.id !== event.sender.id
+        || (!win.isFocused() && !event.sender.isFocused())) throw new Error('Window not focused');
+    if (typeof pickOfflineFile !== 'function') throw new Error('Offline log import is unavailable');
+    for (const [key, item] of offlineTokens) {
+      if (item.expiresAt <= Date.now()) offlineTokens.delete(key);
+    }
+    if (offlineTokens.size >= MAX_OPEN_TICKETS) throw new Error('Offline log import limit reached');
+    const filePath = await pickOfflineFile(win);
+    if (!isOwnFrame(event)) throw new Error('Rejected sender');
+    if (!filePath) return { ok: false, canceled: true };
+    for (const [key, item] of offlineTokens) {
+      if (item.expiresAt <= Date.now()) offlineTokens.delete(key);
+    }
+    if (offlineTokens.size >= MAX_OPEN_TICKETS) throw new Error('Offline log import limit reached');
+    const token = crypto.randomBytes(24).toString('base64url');
+    const name = path.basename(filePath);
+    offlineTokens.set(token, { filePath, name, senderId: event.sender.id, expiresAt: Date.now() + 30000 });
+    return { ok: true, token, name };
+  });
+
+  ipcMainApi.handle(IPC.LOG_OPEN_OFFLINE, async (event, id, token) => {
+    if (!isOwnFrame(event) || locked()) throw new Error('Rejected sender');
+    validateSessionId(id);
+    if (sessions.size >= maxSessions) throw new Error(`Session limit reached (${maxSessions})`);
+    if (sessions.has(id)) throw new Error('Session id already exists');
+    if (typeof token !== 'string' || token.length < 32 || token.length > 128) {
+      throw new Error('Invalid offline log token');
+    }
+    const item = offlineTokens.get(token);
+    offlineTokens.delete(token);
+    if (!item || item.expiresAt <= Date.now() || item.senderId !== event.sender.id) {
+      throw new Error('Offline log token was revoked or expired');
+    }
+    if (typeof createOfflineEntry !== 'function') throw new Error('Offline log import is unavailable');
+    const entry = await createOfflineEntry(id, { filePath: item.filePath, name: item.name });
+    if (!isOwnFrame(event) || !entry || sessions.get(id) !== entry) {
+      try { entry?.pty?.kill?.(); } catch { /* gone */ }
+      throw new Error('Log Viewer session was not created');
+    }
+    attachEntry(entry);
+    return { ok: true, sourceId: null, takeover: false, state: entry.logSession.state() };
   });
 
   ipcMainApi.handle(IPC.LOG_ACK, (event, id, batchId) => {
@@ -471,6 +536,7 @@ function registerLogsIpc({
     notifyNotesChanged,
     close() {
       for (const token of tickets.keys()) tickets.delete(token);
+      offlineTokens.clear();
       notesStore?.close();
     },
   };

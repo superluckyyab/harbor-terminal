@@ -595,13 +595,23 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
         && !document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent.includes('nginx')
     `));
     await click('#terminal-area .pane.active .log-app-option[data-app="nginx"] .log-app-only');
-    await waitFor('per-app Only action', () => evaluate(`
+    await waitFor('per-app Lock action', () => evaluate(`
       document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('1 /')
         && document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent.includes('nginx')
     `));
+    fixture.emitLog({
+      app: 'locked-new-app', message: 'hidden while nginx is locked', level: 6,
+      unit: 'locked-new-app.service',
+    });
+    await waitFor('new apps stay hidden while locked to nginx', () => evaluate(`(() => {
+      const input = document.querySelector('#terminal-area .pane.active .log-app-option[data-app="locked-new-app"] input');
+      return input && !input.checked
+        && document.querySelector('#terminal-area .pane.active .log-apps-toggle')?.textContent === 'Apps: nginx'
+        && document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('1 /');
+    })()`));
     await clickText('#terminal-area .pane.active .log-apps-popup .log-popup-actions button', 'All');
     await waitFor('All restores newly discovered apps', () => evaluate(
-      `document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('47 /')`));
+      `document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('48 /')`));
     await evaluate(`(() => {
       const search = document.querySelector('#terminal-area .pane.active .log-apps-popup input[type="search"]');
       search.focus();
@@ -632,7 +642,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await waitFor('text filter keeps its pending edit during state pushes', () => evaluate(`
       document.querySelector('#terminal-area .pane.active .log-text-filter')?.value === 'new'
         && document.activeElement === document.querySelector('#terminal-area .pane.active .log-text-filter')
-        && document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('4 /')
+        && document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('5 /')
         && document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
           .includes('new text filter stays focused')
     `));
@@ -645,7 +655,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await evaluate(`document.querySelector('#terminal-area .pane.active .log-text-filter')?.blur()`);
     await agentCliStdin(['log-filter', logId, '--stdin'], {});
     await waitFor('text filter cleared after focus test', () => evaluate(`
-      document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('49 /')
+      document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('50 /')
         && document.querySelector('#terminal-area .pane.active .log-text-filter')?.value === ''
     `));
     await agentCli('log-pause', logId, 'on');
@@ -654,7 +664,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       unit: 'pause-fixture.service',
     });
     await waitFor('paused collection continues without display output', () => evaluate(`
-      document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('50 /')
+      document.querySelector('#terminal-area .pane.active .log-count')?.textContent.startsWith('51 /')
         && !document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
           .includes('collected while display is paused')
     `));
@@ -681,38 +691,41 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-row')]
         .some((row) => row.children[2]?.textContent === 'Fixture note: already in scrollback')
     `));
-    await click('#terminal-area .pane.active .terminal-gutter-note.user-note');
+    assert.equal(await evaluate(`Boolean(document.querySelector('#terminal-area .pane.active .log-add-note'))`), false);
+    assert.equal(await evaluate(`Boolean(document.querySelector('#terminal-area .pane.active .log-command'))`), true);
+    const noteSelector = '#terminal-area .pane.active .terminal-gutter-note.user-note';
+    await click(noteSelector);
     assert.deepEqual(await evaluate(`(() => {
-      const dialog = document.querySelector('.log-dialog[open]');
-      const value = (name) => [...dialog.querySelectorAll('.log-field')]
-        .find((field) => field.querySelector('span')?.textContent === name)
-        ?.querySelector('input, textarea')?.value;
+      const note = document.querySelector(${JSON.stringify(noteSelector)});
       return {
-        title: dialog.querySelector('h3')?.textContent,
-        pattern: value('Pattern'),
-        app: value('Application'),
-        note: value('Note'),
-        canDelete: [...dialog.querySelectorAll('button')].some((button) => button.textContent === 'Delete'),
+        dialog: Boolean(document.querySelector('.log-dialog[open]')),
+        selected: note?.closest('.terminal-gutter-row')?.classList.contains('note-selected'),
+        userSelect: note && getComputedStyle(note).userSelect,
       };
-    })()`), {
-      title: 'Edit log note',
-      pattern: 'fixture note (.+)',
-      app: 'fixture-daemon',
-      note: 'Fixture note: $1',
-      canDelete: true,
-    }, 'clicking a user-set note opens the editor for its rule');
+    })()`), { dialog: false, selected: true, userSelect: 'text' });
+    const notePoint = await point(noteSelector);
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', ...notePoint, button: 'right', clickCount: 1 });
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', ...notePoint, button: 'right', clickCount: 1 });
+    await waitFor('note context menu', () => evaluate(`(() => {
+      const labels = [...document.querySelectorAll('.popup-menu button')].map((button) => button.textContent.trim());
+      return labels.includes('Copy note') && labels.includes('Add remark…');
+    })()`));
+    await clickText('.popup-menu button', 'Add remark…');
+    assert.match(await evaluate(`document.querySelector('.log-dialog[open] .log-remark-rule')?.textContent || ''`),
+      /Fixture note: already in scrollback/);
     await evaluate(`(() => {
-      const field = [...document.querySelectorAll('.log-dialog .log-field')]
-        .find((item) => item.querySelector('span')?.textContent === 'Note')
-        ?.querySelector('input, textarea');
-      field.value = 'Edited fixture: $1';
+      const field = document.querySelector('.log-dialog[open] textarea');
+      field.value = 'Extra smoke remark';
       field.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
-    await clickText('.log-dialog button', 'Save note');
-    await waitFor('edited note updates existing rows', () => evaluate(`
+    await clickText('.log-dialog[open] button', 'Add remark');
+    await waitFor('extra remark updates the gutter note', () => evaluate(`
       [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-row')]
-        .some((row) => row.children[2]?.textContent === 'Edited fixture: already in scrollback')
+        .some((row) => row.children[2]?.textContent === 'Fixture note: already in scrollback | Extra smoke remark')
     `));
+    const notes = await agentCli('log-notes', logId);
+    assert.ok(notes.rules.some((rule) => rule.note === 'Fixture note: $1'),
+      'adding a remark leaves the user rule unchanged');
     const builtInNoteColor = await evaluate(`(() => {
       const note = [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-note')]
         .find((cell) => cell.textContent.includes('SSH 登录成功'));
@@ -742,7 +755,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
         .includes('fixture note live update')
         && [...document.querySelectorAll('#terminal-area .pane.active .terminal-gutter-row')]
-          .some((row) => row.children[2]?.textContent === 'Edited fixture: live update')
+          .some((row) => row.children[2]?.textContent === 'Fixture note: live update')
     `));
     await capture('log-viewer-notes-live');
     fixture.disconnectJournal();
@@ -767,7 +780,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     }
     await waitFor('10,000 performance entries collected', () => evaluate(`(() => {
       const count = document.querySelector('#terminal-area .pane.active .log-count')?.textContent || '';
-      return Number(count.split('/')[1]?.replace(/\\D/g, '')) >= 10048
+      return Number(count.split('/')[1]?.replace(/\\D/g, '')) >= 10049
         && document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
           .includes('perf marker 9999');
     })()`));
@@ -802,7 +815,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     await agentCliStdin(['log-filter', logId, '--stdin'], {});
     await waitFor('all buffered entries restored after performance reset', () => evaluate(`(() => {
       const count = document.querySelector('#terminal-area .pane.active .log-count')?.textContent || '';
-      return Number(count.split('/')[0]?.replace(/\\D/g, '')) >= 10048
+      return Number(count.split('/')[0]?.replace(/\\D/g, '')) >= 10049
         && document.querySelector('#terminal-area .pane.active .xterm-rows')?.textContent
           .includes('perf marker 9999');
     })()`));
