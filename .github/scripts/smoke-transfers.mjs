@@ -14,6 +14,7 @@ const payload = Buffer.from(Array.from({ length: 38_913 }, (_, i) => i & 0xff));
 const ascii = Buffer.from('transfer fixture\n');
 const downloadNames = ['from-sz.bin', 'from-sz.txt'];
 const resumeName = 'resume-large.bin';
+const CANCEL_UPLOAD_SIZE = 4 * 1024 * 1024;
 const RESUME_SIZE = 65 * 1024 * 1024 + 257;
 const execFileP = promisify(execFile);
 const pane = '.terminal-host[data-file-drop="pane"]';
@@ -115,7 +116,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
   };
   let resumeDigest = null;
   if (rz) {
-    const cancelPayload = Buffer.alloc(4 * 1024 * 1024);
+    const cancelPayload = Buffer.alloc(CANCEL_UPLOAD_SIZE);
     for (let i = 0; i < cancelPayload.length; i += 1) cancelPayload[i] = (i * 13) & 0xff;
     await Promise.all([
       writeFile(upload, payload),
@@ -945,7 +946,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     const activeUpload = await agentCli('inspect', id);
     assert.equal(activeUpload.upload.phase, 'running');
     assert.ok(activeUpload.upload.bytes > 0);
-    assert.equal(activeUpload.upload.totalBytes, cancelPayload.length);
+    assert.equal(activeUpload.upload.totalBytes, CANCEL_UPLOAD_SIZE);
     assert.equal(await transferCount(), 1);
     await drop(pane, [upload]);
     await waitFor('second upload refused while current upload is active',
