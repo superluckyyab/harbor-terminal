@@ -354,14 +354,33 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     }
     assert.equal(await evaluate(`window.getSelection().toString()`), '127.0.0.1',
       'double-click selects exactly the host without the port');
+    assert.equal(await evaluate(`document.activeElement?.id || ''`), 'ctx-target',
+      'double-click leaves the session address focused');
+    const copyModifier = process.platform === 'darwin' ? 4 : 2;
     await cdp('Input.dispatchKeyEvent', {
-      type: 'keyDown', key: 'c', code: 'KeyC', modifiers: 2, windowsVirtualKeyCode: 67,
+      type: 'keyDown', key: 'c', code: 'KeyC', modifiers: copyModifier,
+      nativeVirtualKeyCode: 67, windowsVirtualKeyCode: 67,
+    });
+    await cdp('Input.dispatchKeyEvent', {
+      type: 'keyUp', key: 'c', code: 'KeyC', modifiers: copyModifier,
+      nativeVirtualKeyCode: 67, windowsVirtualKeyCode: 67,
     });
     try {
       await waitFor('Ctrl+C copied selected host', () => evaluate(
-        `window.harbor.readPaste().then((r) => r.text === '127.0.0.1')`));
-    } finally {
-      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'c', code: 'KeyC' });
+        `document.getElementById('status')?.textContent === 'Copied selection.'`));
+    } catch (error) {
+      const diagnostics = await evaluate(`(() => {
+        const selection = window.getSelection();
+        const status = document.getElementById('status')?.textContent || '';
+        return {
+          activeElement: document.activeElement?.id || '',
+          documentHasFocus: document.hasFocus(),
+          userActivationActive: navigator.userActivation?.isActive === true,
+          hostSelectionExpected: selection?.toString() === '127.0.0.1',
+          copyErrorStatus: status === 'Copy requires a focused window and a user gesture.',
+        };
+      })()`);
+      throw new Error(`Ctrl+C copy status diagnostics: ${JSON.stringify(diagnostics)}`, { cause: error });
     }
     await cdp('Input.dispatchKeyEvent', {
       type: 'keyDown', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65,
@@ -375,6 +394,16 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
       ['Copy selection', 'Copy IP', 'Copy address'], 'address context menu keeps copy actions');
     await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
     await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape' });
+    await clickText('.menu-label', 'Edit');
+    await clickText('.menu-drop button', 'Paste…');
+    await waitFor('Paste dialog opened from Edit menu', () => evaluate(
+      `document.getElementById('paste-dialog')?.open === true`));
+    assert.equal(await evaluate(
+      `document.getElementById('paste-text')?.value === '127.0.0.1'`), true,
+    'Paste dialog reads the copied host clipboard text');
+    await click('#paste-cancel');
+    await waitFor('Paste dialog cancelled', () => evaluate(
+      `document.getElementById('paste-dialog')?.open !== true`));
     const sessionFromCli = async (sid) => (await agentCli('list')).sessions.find((s) => s.id === sid);
     // Takeover controls on the context row: off by default, Start grants,
     // Stop revokes. They are hidden until a built-in SSH pane is active.
