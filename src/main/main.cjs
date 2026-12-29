@@ -535,7 +535,7 @@ registerSessionIpc({
 });
 
 // Opt-in copy-on-select: own focused frame + bounded well-formed text.
-ipcMain.handle(IPC.CLIPBOARD_COPY_SELECTION, (event, text) => {
+ipcMain.handle(IPC.CLIPBOARD_COPY_SELECTION, async (event, text) => {
   if (!isOwnFrame(event) || (!mainWindow.isFocused() && !event.sender.isFocused())) {
     throw new Error('Rejected sender');
   }
@@ -543,20 +543,24 @@ ipcMain.handle(IPC.CLIPBOARD_COPY_SELECTION, (event, text) => {
     || Buffer.byteLength(text, 'utf8') > PASTE_CLIP_MAX_BYTES) {
     throw new Error('Invalid selection');
   }
-  clipboard.writeText(text);
+  await clipboard.writeText(text);
   return true;
 });
 
 // Bounded clipboard read for the Paste dialog: own focused frame only,
 // UTF-8 size prechecked before returning. Never persists clipboard data.
-ipcMain.handle(IPC.CLIPBOARD_READ_PASTE, (event) => {
+ipcMain.handle(IPC.CLIPBOARD_READ_PASTE, async (event) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   // The read must originate from our own *focused* window — OS focus or a
   // focused own webContents. There is no visibility-only shortcut.
   if (!mainWindow.isFocused() && !event.sender.isFocused()) {
     throw new Error('Window not focused');
   }
-  const text = clipboard.readText();
+  const text = await clipboard.readText();
+  // Clipboard access is async; a lock or focus change invalidates the read.
+  if (!isOwnFrame(event) || (!mainWindow.isFocused() && !event.sender.isFocused())) {
+    throw new Error('Clipboard access expired');
+  }
   if (typeof text !== 'string' || text.length === 0) return { text: '' };
   if (Buffer.byteLength(text, 'utf8') > PASTE_CLIP_MAX_BYTES) {
     return { tooLarge: true };
