@@ -182,3 +182,26 @@ test('injected sleep override is honored', async () => {
   assert.equal(n, 2);
   assert.deepEqual(res, { sent: 3 });
 });
+
+test('hex mode canonicalizes whitespace and sends exact bytes', () => {
+  const p = planSend({ text: ' 0a ff\n42 ', hex: true, mode: 'char', delay: 20 });
+  assert.deepEqual(p.units, ['0A', 'FF', '42']);
+  assert.equal(planSend({ text: '0a ff', hex: true, mode: 'all', appendEnter: true }).units[0], '0AFF0D');
+  assert.equal(planSend({ text: '', hex: true, mode: 'all', appendEnter: true }).units[0], '0D');
+});
+
+test('hex mode rejects malformed, odd-length, and control input before writes', () => {
+  for (const bad of ['0', 'zz', '0g00', '0A12-34', '0A\tff', '0A\x01ff']) {
+    assert.throws(() => planSend({ text: bad, hex: true, mode: 'all' }), /hex|Nothing/i, bad);
+  }
+  for (const mode of ['all', 'line', 'char']) {
+    for (const bad of ['0 A', 'A\nB']) {
+      assert.throws(() => planSend({ text: bad, hex: true, mode, delay: 100 }), /complete byte pairs/i, `${mode}:${bad}`);
+    }
+  }
+});
+
+test('hex line mode groups each line and append Enter only when absent', () => {
+  assert.deepEqual(planSend({ text: '01 02\n0d', hex: true, mode: 'line', delay: 100, appendEnter: true }).units, ['0102', '0D']);
+  assert.deepEqual(planSend({ text: '01 02\nff', hex: true, mode: 'line', delay: 100, appendEnter: true }).units, ['0102', 'FF0D']);
+});

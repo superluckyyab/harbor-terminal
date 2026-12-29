@@ -147,8 +147,8 @@
 </div>
 <div class="dock-bottom" id="dock-bottom">
   <header class="pane-head bottom-head">
-    <span class="sq sq-green"></span><button type="button" id="dock-tab-sender" class="dock-tab">Sender</button><button type="button" id="dock-tab-shell" class="dock-tab active">Shell</button>
-    <span class="pane-tools"><button type="button" class="pt-btn" id="btn-hide-bottom" title="Hide panel">–</button></span>
+    <span class="sq sq-pink" aria-hidden="true"></span><button type="button" id="dock-tab-shell" class="dock-tab active">Shell</button><span class="sq sq-violet" aria-hidden="true"></span><button type="button" id="dock-tab-sender" class="dock-tab">Sender</button>
+    <span class="pane-tools"><button type="button" class="pt-btn" id="sender-settings" title="Sender options" hidden aria-label="Sender options">⚙</button><button type="button" class="pt-btn" id="btn-hide-bottom" title="Hide panel">–</button></span>
   </header>
   <div id="bottom-shell-view">
     <nav class="tab-bar" aria-label="Shell sessions"><ul id="bottom-tabs" class="tabs" role="tablist"></ul><div class="tab-tools"><span id="bottom-takeover" class="ctx-takeover bottom-takeover" hidden><span class="takeover-dot"></span><span class="takeover-label">dsh control off</span></span><button type="button" id="btn-bottom-takeover" class="pt-btn" title="Start/stop dsh takeover" aria-label="Toggle dsh takeover" hidden>Start</button><button type="button" id="btn-bottom-new" class="pt-btn" title="New shell">+</button></div></nav>
@@ -156,22 +156,57 @@
   </div>
   <div id="sender-view" class="sender-view" hidden>
     <div class="sender-controls">
-      <label class="sender-target">Send to: <span id="sender-target">(no target)</span></label>
-      <select id="sender-mode" title="Pacing" aria-label="Send pacing">
-        <option value="all">All at once</option>
-        <option value="line">Line by line</option>
-        <option value="char">Character by character</option>
-      </select>
-      <label class="sender-int" title="Delay between units">ms <input id="sender-delay" type="number" min="20" max="5000" step="10" value="100" aria-label="Interval milliseconds"></label>
-      <label class="sender-enter"><input id="sender-enter" type="checkbox"> ⏎ append Enter</label>
-      <label class="sender-opt"><input id="sender-escapes" type="checkbox" title="Interpret strict backslash escapes (\n \xHH \cX …)"> \esc</label>
-      <button type="button" id="sender-schedule" class="pt-btn" title="Schedule this exact draft into the pinned target after a delay — one job per window, never persisted">Schedule…</button>
-      <span id="sender-status" class="sender-status" role="status" aria-live="polite"></span>
-      <span class="sender-spacer"></span>
-      <button type="button" id="sender-send" class="btn btn-primary" disabled>Send</button>
-      <button type="button" id="sender-cancel" class="btn" disabled>Cancel</button>
+      <button type="button" id="sender-send" class="sender-icon sender-play" title="Send" aria-label="Send" disabled>▶</button>
+      <button type="button" id="sender-cancel" class="sender-icon" title="Stop" aria-label="Stop" disabled>■</button>
+      <button type="button" id="sender-add" class="sender-icon" title="New draft" aria-label="New draft">+</button>
+      <button type="button" id="sender-remove" class="sender-icon" title="Remove draft" aria-label="Remove draft">−</button>
+      <button type="button" id="sender-clear" class="sender-icon" title="Clear draft" aria-label="Clear draft">×</button>
+      <span class="sender-vsep" aria-hidden="true"></span>
+      <span class="sender-radios" role="radiogroup" aria-label="Input format">
+        <label><input type="radio" name="sender-format" value="text" checked> Text</label>
+        <label><input type="radio" name="sender-format" value="hex"> Hex</label>
+      </span>
+      <span class="sender-radios" role="radiogroup" aria-label="Send units">By:
+        <label><input type="radio" name="sender-unit" value="line" checked> Line</label>
+        <label><input type="radio" name="sender-unit" value="char"> Char</label>
+      </span>
+      <label>Count: <input id="sender-count" type="number" min="1" max="100" step="1" value="1" aria-label="Repeat count"></label>
+      <label>Interval: <input id="sender-interval" type="number" min="1" max="86400" step="0.01" value="1.00" aria-label="Interval seconds"> s</label>
+      <label class="sender-scope-label">Targets: <select id="sender-scope" aria-label="Sender targets">
+        <option value="current">Current Session</option>
+        <option value="group">Sessions In Current Group</option>
+        <option value="window">Sessions In Current Window</option>
+        <option value="all-windows">Sessions In All Windows</option>
+        <option value="selected">Selected Sessions</option>
+      </select></label>
+      <button type="button" id="sender-after-toggle" class="sender-icon" title="Send after a delay" aria-label="Send after a delay" aria-pressed="false">◷</button>
+      <label id="sender-after-wrap" hidden>After: <input id="sender-after" type="number" min="1" max="86400" step="1" value="5" aria-label="After seconds"> s</label>
     </div>
-    <textarea id="sender-input" rows="3" maxlength="8192" placeholder="Text to send — Ctrl/Cmd+Enter sends, Enter inserts a newline" aria-label="Text to send" spellcheck="false"></textarea>
+    <div id="sender-options" class="sender-options" hidden>
+      <label><input id="sender-enter" type="checkbox"> append Enter</label>
+      <label><input id="sender-escapes" type="checkbox" title="Interpret strict backslash escapes"> escapes</label>
+      <label><input id="sender-all" type="checkbox"> All at once</label>
+      <label>unit ms <input id="sender-delay" type="number" min="20" max="5000" step="10" value="100" aria-label="Unit interval milliseconds"></label>
+    </div>
+    <div id="sender-selected" class="sender-selected" hidden></div>
+    <div class="sender-editor-wrap">
+      <div id="sender-gutter" class="sender-gutter" aria-hidden="true"></div>
+      <textarea id="sender-input" wrap="off" maxlength="8192" placeholder="Text to send — Ctrl/Cmd+Enter sends, Enter inserts a newline" aria-label="Text to send" spellcheck="false"></textarea>
+    </div>
+    <div class="sender-lower">
+      <div id="sender-drafts" class="sender-drafts" aria-label="Sender drafts"></div>
+      <span class="sender-target">Target: <span id="sender-target">(no target)</span></span>
+      <span id="sender-status" class="sender-status" role="status" aria-live="polite"></span>
+    </div>
+    <div id="sched-review" class="sched-review" hidden>
+      <span class="sched-title">Review exact send</span>
+      <div id="sched-target" class="sched-target">—</div>
+      <textarea id="sched-preview" rows="2" readonly spellcheck="false" aria-label="Exact payload to be sent"></textarea>
+      <span id="sched-timing" class="quiet"></span>
+      <span class="sender-spacer"></span>
+      <button type="button" id="sched-confirm" class="btn btn-primary">Start</button>
+      <button type="button" id="sched-cancel" class="btn">Cancel</button>
+    </div>
   </div>
   <div id="resize-bottom" class="dock-grip grip-bottom" role="separator" tabindex="0" aria-label="Resize bottom dock" aria-orientation="horizontal" aria-controls="dock-bottom"></div>
 </div>
@@ -547,45 +582,21 @@
   </div>
 </dialog>
 <dialog id="paste-dialog" class="modal pastemodal" aria-labelledby="paste-title">
-  <header class="modal-head"><span id="paste-title">Paste</span><button type="button" id="paste-close" class="pt-btn" aria-label="Close">×</button></header>
-  <div class="paste-meta"><span class="quiet" id="paste-count">0 characters</span><span id="paste-target" class="paste-target quiet"></span></div>
-  <textarea id="paste-text" class="paste-text" spellcheck="false" aria-label="Clipboard text to paste"></textarea>
+  <header class="modal-head paste-head"><span class="paste-title-sq" aria-hidden="true"></span><span id="paste-title">Paste</span><button type="button" id="paste-close" class="paste-x" aria-label="Close">×</button></header>
+  <div class="paste-count-line"><span class="quiet" id="paste-count">Text: 0 lines, 0 characters</span><span id="paste-target" class="visually-hidden"></span></div>
+  <textarea id="paste-text" class="paste-text" wrap="off" spellcheck="false" aria-label="Clipboard text to paste" aria-describedby="paste-target"></textarea>
   <div class="paste-opts">
-    <label><input type="checkbox" id="paste-tabs"> Convert tabs to</label>
-    <input type="number" id="paste-tabwidth" min="1" max="16" value="8" aria-label="Spaces per tab">
-    <span>spaces</span>
-    <label><input type="checkbox" id="paste-eol" checked> Convert CRLF/LF to CR</label>
+    <div class="paste-opt-row"><label><input type="checkbox" id="paste-tabs"> Convert tab to spaces:</label><input type="number" id="paste-tabwidth" min="1" max="16" value="4" aria-label="Spaces per tab"></div>
+    <label><input type="checkbox" id="paste-eol" checked> Convert CRLF and LF to CR</label>
   </div>
   <div id="paste-error" class="okm-error" role="alert" hidden></div>
   <div class="paste-foot">
-    <button type="button" id="paste-lines" class="btn" title="Stage into the Sender for line-by-line sending — never sends from here">Send Line by Line</button>
-    <span class="paste-spacer"></span>
-    <button type="button" id="paste-send" class="btn btn-primary">Paste</button>
+    <button type="button" id="paste-send" class="btn btn-primary" autofocus>Paste</button>
+    <button type="button" id="paste-lines" class="btn"><span class="paste-line-triangle" aria-hidden="true">▶</span> Send Line By Line</button>
     <button type="button" id="paste-cancel" class="btn">Cancel</button>
   </div>
 </dialog>
-<dialog id="sched-dialog" class="modal schedmodal" aria-labelledby="sched-title">
-  <header class="modal-head"><span id="sched-title">Schedule Send</span><button type="button" id="sched-close" class="pt-btn" aria-label="Close">×</button></header>
-  <div class="trig-body">
-    <p class="quiet trig-note">Types this exact payload into the pinned live session when it comes due — there is no undo. One scheduled job per window, never persisted; closing without confirming keeps nothing.</p>
-    <p class="quiet sched-target">Target: <span id="sched-target">—</span></p>
-    <label class="field"><span>Exact payload:</span>
-      <textarea id="sched-preview" rows="3" readonly spellcheck="false" aria-label="Exact payload to be sent"></textarea></label>
-    <div class="sched-grid">
-      <label class="field"><span>Send after (seconds)</span>
-        <input id="sched-after" type="number" min="1" max="86400" step="1" value="5"></label>
-      <label class="field"><span>Times</span>
-        <input id="sched-count" type="number" min="1" max="100" step="1" value="1"></label>
-      <label class="field"><span>Wait between sends (seconds)</span>
-        <input id="sched-interval" type="number" min="1" max="86400" step="1" value="5" disabled></label>
-    </div>
-    <div id="sched-error" class="okm-error" role="alert" hidden></div>
-  </div>
-  <div class="modal-foot">
-    <button type="button" id="sched-confirm" class="btn btn-primary">Schedule</button>
-    <button type="button" id="sched-cancel" class="btn">Cancel</button>
-  </div>
-</dialog>
+
 <dialog id="trigger-dialog" class="modal" aria-labelledby="trigger-title">
   <header class="modal-head"><span id="trigger-title">Send Text Trigger</span><button type="button" id="trigger-close" class="pt-btn" aria-label="Close">×</button></header>
   <div class="trig-body">

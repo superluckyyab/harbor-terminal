@@ -60,6 +60,28 @@ function registerSessionIpc({
     return entryTextWrite(entry, data);
   });
 
+  // Hex writes are exact bytes for raw-capable transports only. Validate
+  // the canonical string before allocating the output Buffer, and never
+  // tunnel through text encoding/fallback paths.
+  ipcMain.handle(IPC.SESSION_WRITE_HEX, (event, id, hex) => {
+    if (!isOwnFrame(event)) throw new Error('Rejected sender');
+    validateSessionId(id);
+    if (typeof hex !== 'string' || hex.length === 0 || hex.length % 2 !== 0
+      || hex.length / 2 > maxWriteBytes || !/^[0-9a-fA-F]+$/.test(hex)) {
+      throw new Error('Invalid hex write payload');
+    }
+    const entry = sessions.get(id);
+    if (!entry || entry.webContentsId !== event.sender.id) return false;
+    if (entry.modem || entry.sshStarting || entry.sshRecovering) return false;
+    const supported = entry.kind === 'serial' || entry.kind === 'tcp'
+      || (entry.kind === 'ssh' && entry.builtinSsh === true);
+    if (!supported || typeof entry.pty.writeRaw !== 'function') return false;
+    entry.serialPrompt?.reset();
+    const buf = Buffer.from(hex, 'hex');
+    try { return entry.pty.writeRaw(buf) !== false; }
+    catch { return false; }
+  });
+
   ipcMain.handle(IPC.SESSION_RESIZE, (event, id, cols, rows) => {
     if (!isOwnFrame(event)) throw new Error('Rejected sender');
     validateSessionId(id);

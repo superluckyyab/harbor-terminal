@@ -75,6 +75,7 @@ contextBridge.exposeInMainWorld('harbor', {
     ? ipcRenderer.invoke(IPC.LOG_NOTES_OPEN, id)
     : Promise.reject(new Error('Opening notes requires a user gesture')),
   write: (id, data) => ipcRenderer.invoke(IPC.SESSION_WRITE, id, data),
+  writeHex: (id, hex) => ipcRenderer.invoke(IPC.SESSION_WRITE_HEX, id, hex),
   scheduledWrite: (id, data) => ipcRenderer.invoke(IPC.SESSION_SCHEDULED_WRITE, id, data),
   // Local agent bridge: toggle + sanitized state; the connection token
   // never crosses this bridge. Review requires an active user gesture.

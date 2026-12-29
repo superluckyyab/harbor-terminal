@@ -194,3 +194,26 @@ test('previewPayload: escapes controls, preserves true content', () => {
   const lit = planOf('x\\ry\x01');
   assert.equal(previewPayload(lit), 'x\\\\ry\\x01');
 });
+
+test('planSchedule: explicit immediate and fractional repeat interval opt-in', () => {
+  const plan = planOf('x');
+  assert.deepEqual(
+    planSchedule({ afterSeconds: 0, count: 2, intervalSeconds: 1.25 }, plan,
+      { allowImmediate: true, fractionalInterval: true }),
+    { afterMs: 0, intervalMs: 1250, count: 2 });
+  assert.throws(() => planSchedule({ afterSeconds: 0, count: 1, intervalSeconds: 1 }, plan));
+  assert.throws(() => planSchedule({ afterSeconds: 1, count: 2, intervalSeconds: 1.25 }, plan));
+  assert.throws(() => planSchedule({ afterSeconds: 0, count: 2, intervalSeconds: 0.99 }, plan,
+    { allowImmediate: true, fractionalInterval: true }));
+  assert.doesNotThrow(() => planSchedule({ afterSeconds: 0, count: 2, intervalSeconds: 1.01 }, plan,
+    { allowImmediate: true, fractionalInterval: true }));
+});
+
+test('runScheduledSend: immediate starts without an initial waiting gap', async () => {
+  const h = harness();
+  const res = await runScheduledSend(planOf('x'),
+    { afterMs: 0, intervalMs: 1000, count: 2 }, { ...h });
+  assert.deepEqual(h.calls.writes, ['x', 'x']);
+  assert.deepEqual(h.calls.waits, [1000]);
+  assert.deepEqual(res, { rounds: 2, sent: 2 });
+});
