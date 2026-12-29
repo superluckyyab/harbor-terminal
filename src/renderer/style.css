@@ -121,6 +121,7 @@ body {
 }
 .pt-btn:hover { color: var(--text); background: var(--bar2); }
 .pt-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+#btn-organize-tabs svg { display: block; }
 .btn-danger:hover { color: var(--danger); }
 .filter {
   height: 20px; margin: 4px 6px; padding: 0 6px; font-size: 11px;
@@ -153,9 +154,20 @@ body {
 }
 .tabs {
   display: flex; list-style: none; margin: 0; padding: 0 4px; gap: 1px;
-  min-width: 0; overflow-x: auto; scrollbar-width: thin;
+  min-width: 0; overflow-x: auto; scrollbar-width: thin; position: relative;
 }
+#tabs { flex: 1 1 auto; }
 .tab-item { display: flex; align-items: stretch; flex: none; }
+#tabs .tab-item { position: relative; }
+#tabs .tab-item.tab-dragging .tab { background: var(--tint-center); color: var(--text); cursor: grabbing; }
+#tabs .tab-item.tab-insert-before::before,
+#tabs .tab-item.tab-insert-after::after {
+  content: ""; position: absolute; top: 3px; bottom: 3px; width: 3px; z-index: 4;
+  background: var(--accent); border-radius: 2px; pointer-events: none;
+}
+#tabs .tab-item.tab-insert-before::before { left: -2px; }
+#tabs .tab-item.tab-insert-after::after { right: -2px; }
+#tabs .tab { cursor: grab; touch-action: none; }
 .tab {
   display: flex; align-items: center; gap: 6px; border: none; font: inherit;
   padding: 4px 8px; background: transparent; color: var(--muted);
@@ -185,7 +197,9 @@ body {
 .ctx-chip.proto-local { color: var(--green); }
 .ctx-chip.proto-serial { color: var(--yellow); }
 .ctx-sep { color: var(--muted); }
-.ctx-target { color: var(--text); font-family: ui-monospace, Menlo, monospace; font-size: var(--ui-font-size); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ctx-target { color: var(--text); font-family: ui-monospace, Menlo, monospace; font-size: var(--ui-font-size); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: text; user-select: text; -webkit-user-select: text; }
+.ctx-target:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+.ctx-rail::selection, .ctx-rail ::selection { background: var(--accent); color: var(--accent-text); }
 .ctx-spacer { flex: 1; }
 .ctx-btn {
   border: 1px solid var(--border); background: var(--dock); color: var(--text);

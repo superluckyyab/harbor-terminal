@@ -35,6 +35,7 @@ import { wireTerminalHints } from './terminal-hints.mjs';
 import { createAgentSentView } from './agent-sent-view.mjs';
 import { createAgentResultView } from './agent-result-view.mjs';
 import { installDockResizers, fontShortcut, normalizeFontSize, DEFAULT_FONT_SIZE, TERMINAL_FONT_KEY, cleanDockTabs, DOCK_TAB_KEY, nextDuplicateTitle } from './workbench.mjs';
+import { installSessionTabs } from './session-tabs.mjs';
 import { createTransferDock } from './transfer-dock.mjs';
 import { finishAutoZProgress, isAutoZEventCurrent } from './auto-z-progress.mjs';
 import { MOUSE_PREFS_KEY, MOUSE_PREFS, parseMousePrefs } from './terminal-mouse.mjs';
@@ -209,6 +210,7 @@ const MAX_TABS = 16;
 const PROTOCOLS = new Set(Object.keys(PROFILE_FIELDS_BY_PROTOCOL));
 let quickBar = null; // assigned at init; read by sender/quickbar hooks
 let dockResizers = null; // dock-edge grips; cancel() discards a live drag
+let cancelSessionTabDrag = null; // center-tab pointer drag; cancel() discards it without reordering
 let agentDock = null;    // Agent review dock; assigned at init, reset() on lock
 // One terminal font size for every pane (existing + new), persisted.
 let terminalFontSize = (() => {
@@ -2171,7 +2173,7 @@ function contextCopyMenu(event) {
   const t = centerTabs.get(activeId);
   const selection = window.getSelection();
   const selected = selection && ctxRail.contains(selection.anchorNode)
-    ? ctxRailSelectionText(selection) : '';
+    && ctxRail.contains(selection.focusNode) ? ctxRailSelectionText(selection) : '';
   const host = copyHostValue(t?.request?.host);
   const address = t && !t.disposed ? ctxLabel(t.request, t.nameSpan.textContent) : '';
   showPopupMenu(event.clientX, event.clientY, [
@@ -2205,8 +2207,38 @@ function copyContextSelectionOnKey(event) {
   }
   if (!selection || selection.isCollapsed || !ctxRail.contains(selection.anchorNode)
     || !ctxRail.contains(selection.focusNode)) return;
+  const target = event.target instanceof Element ? event.target : null;
+  const editableKeyTarget = target?.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])');
+  if (editableKeyTarget || anyDialogOpen() || document.body.classList.contains('screen-is-locked')
+    || document.body.classList.contains('lock-loading')) return;
   event.preventDefault();
+  event.stopPropagation();
   void copyContextText(ctxRailSelectionText(selection));
+}
+
+function selectCtxTargetRange(start, end) {
+  const textNode = ctxTarget.firstChild;
+  if (!textNode || textNode.nodeType !== Node.TEXT_NODE) return;
+  const selection = window.getSelection();
+  selection.setBaseAndExtent(textNode, start, textNode, end);
+}
+
+function selectCtxTargetHost() {
+  const text = ctxTarget.textContent;
+  if (!text || text === 'no session') return;
+  const request = centerTabs.get(activeId)?.request;
+  const networkAddress = request && !['local', 'tunnel', 'tmux', 'serial'].includes(request.type)
+    && !(request.type === 'logs' && request.offline);
+  const host = networkAddress ? copyHostValue(request.host) : '';
+  if (host) {
+    const displayHost = host.includes(':') ? `[${host}]` : host;
+    if (text.startsWith(displayHost) && (text.length === displayHost.length || text[displayHost.length] === ':')) {
+      const start = displayHost.startsWith('[') ? 1 : 0;
+      selectCtxTargetRange(start, start + host.length);
+      return;
+    }
+  }
+  selectCtxTargetRange(0, text.length);
 }
 
 const DEFAULT_PORTS = { ssh: '22', sftp: '22', telnet: '23' };
@@ -2386,6 +2418,7 @@ function selectTab(id, { asSecondary = false } = {}) {
 }
 
 function disposeTab(id, zone = 'center') {
+  if (zone === 'center') cancelSessionTabDrag?.(id);
   cancelSenderJobFor(id);
   const dying = centerTabs.get(id) ?? bottomTabs.get(id);
   if (dying) cancelSendTrigger(dying, { silent: true });
@@ -4666,7 +4699,7 @@ async function closeTabsRight() {
   if (!anchor || anchor.disposed) { setStatus('No active center tab.', true); return; }
   const order = [...centerTabs.keys()];
   const idx = order.indexOf(anchorId);
-  // Snapshot the original right-of-active tabs in insertion order.
+  // Snapshot the original right-of-active tabs in the current Map/visual order.
   const victims = order.slice(idx + 1)
     .map((id) => ({ id, t: centerTabs.get(id) }))
     .filter(({ t }) => t && !t.disposed);
@@ -5315,7 +5348,7 @@ modalOverlay.addEventListener('click', (e) => { if (e.target === modalOverlay) c
 for (const b of document.querySelectorAll('.ns-navbtn')) {
   b.addEventListener('click', () => switchNsPage(b.dataset.nspage));
 }
-for (const id of ['btn-new-tab', 'btn-new-session-dock', 'btn-empty-new', 'btn-ctx-new']) {
+for (const id of ['btn-new-session-dock', 'btn-empty-new', 'btn-ctx-new']) {
   $(id).addEventListener('click', (e) => openModal(e.currentTarget));
 }
 
@@ -5776,6 +5809,19 @@ sessionFilter.addEventListener('input', renderSessionDock);
 outlineFilter.addEventListener('input', rebuildOutline);
 ctxChip.addEventListener('contextmenu', contextCopyMenu);
 ctxTarget.addEventListener('contextmenu', contextCopyMenu);
+ctxTarget.addEventListener('dblclick', (event) => {
+  if (!event.isTrusted) return;
+  event.preventDefault();
+  ctxTarget.focus({ preventScroll: true });
+  selectCtxTargetHost();
+});
+ctxTarget.addEventListener('keydown', (event) => {
+  if (!event.isTrusted || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey
+    || typeof event.key !== 'string' || event.key.toLowerCase() !== 'a') return;
+  event.preventDefault();
+  event.stopPropagation();
+  selectCtxTargetRange(0, ctxTarget.textContent.length);
+});
 document.addEventListener('keydown', copyContextSelectionOnKey, true);
 ctxTimeGutter.addEventListener('change', () => {
   const active = centerTabs.get(activeId);
@@ -6421,6 +6467,7 @@ const screenLockUI = initScreenLockUI({
     quickBar?.suspend();
     { const qbo = $('qb-options'); if (qbo) qbo.open = false; }
     dockResizers?.cancel();
+    cancelSessionTabDrag?.();
     transferDock.reset();
     dropHoverClear();
     clearAutoZBar();
@@ -6535,10 +6582,18 @@ initDockTabs();
 quickBar.setVisible(
   (() => { try { return localStorage.getItem('harbor.quickbar.visible') !== '0'; } catch { return true; } })(),
   { announce: false });
+const chromeInputBlocked = () => document.body.classList.contains('screen-is-locked')
+  || document.body.classList.contains('lock-loading') || anyDialogOpen();
 dockResizers = installDockResizers({
   $,
-  blocked: () => document.body.classList.contains('screen-is-locked')
-    || document.body.classList.contains('lock-loading') || anyDialogOpen(),
+  blocked: chromeInputBlocked,
+});
+cancelSessionTabDrag = installSessionTabs({
+  list: tabsEl,
+  tabs: centerTabs,
+  organize: $('btn-organize-tabs'),
+  blocked: chromeInputBlocked,
+  onReorder: () => { rebuildExplorer(); syncAgentSessions(); },
 });
 $('acc-close').addEventListener('click', () => { if ($('account-dialog').open) $('account-dialog').close(); });
 buildMenus();

@@ -288,7 +288,7 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     const strip = '#ctx-takeover';
     const stripBtn = '#btn-takeover';
     const openConnection = () => evaluate(`(() => {
-      ${byId('btn-new-tab')}.click();
+      ${byId('btn-ctx-new')}.click();
       ${byId('host')}.value = '127.0.0.1';
       ${byId('port')}.value = ${JSON.stringify(String(fixture.port))};
       ${byId('user')}.value = ${JSON.stringify(FIXTURE_USER)};
@@ -335,6 +335,46 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     const id = await waitFor('connected built-in SSH pane', () => evaluate(`document.querySelector(${JSON.stringify(pane)})?.dataset.dropSession`));
     const write = (s) => evaluate(`window.harbor.write(${JSON.stringify(id)}, ${JSON.stringify(s)})`);
     assert.equal(fixture.authentications, 1);
+
+    // The session address is ordinary selectable text: a drag selects a
+    // partial substring, double-click selects only the host (not the port),
+    // and trusted Ctrl+C routes through the clipboard without terminal input.
+    await dragBy('#ctx-target', -18);
+    assert.equal(await evaluate(`(() => {
+      const sel = window.getSelection();
+      const text = sel ? sel.toString() : '';
+      const full = document.getElementById('ctx-target').textContent;
+      return text.length > 0 && text.length < full.length
+        && document.getElementById('ctx-target').contains(sel.anchorNode);
+    })()`), true, 'dragging the address selects a partial substring');
+    const targetAt = await point('#ctx-target');
+    for (const clickCount of [1, 2]) {
+      await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', ...targetAt, button: 'left', clickCount });
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', ...targetAt, button: 'left', clickCount });
+    }
+    assert.equal(await evaluate(`window.getSelection().toString()`), '127.0.0.1',
+      'double-click selects exactly the host without the port');
+    await cdp('Input.dispatchKeyEvent', {
+      type: 'keyDown', key: 'c', code: 'KeyC', modifiers: 2, windowsVirtualKeyCode: 67,
+    });
+    try {
+      await waitFor('Ctrl+C copied selected host', () => evaluate(
+        `window.harbor.readPaste().then((r) => r.text === '127.0.0.1')`));
+    } finally {
+      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'c', code: 'KeyC' });
+    }
+    await cdp('Input.dispatchKeyEvent', {
+      type: 'keyDown', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65,
+    });
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', modifiers: 2, windowsVirtualKeyCode: 65 });
+    assert.equal(await evaluate(`window.getSelection().toString()`), `127.0.0.1:${fixture.port}`,
+      'Ctrl/Cmd+A selects the full focused address including its port');
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', ...targetAt, button: 'right', clickCount: 1 });
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', ...targetAt, button: 'right', clickCount: 1 });
+    assert.deepEqual(await evaluate(`[...document.querySelectorAll('.popup-menu button')].map((b) => b.textContent)`),
+      ['Copy selection', 'Copy IP', 'Copy address'], 'address context menu keeps copy actions');
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape' });
     const sessionFromCli = async (sid) => (await agentCli('list')).sessions.find((s) => s.id === sid);
     // Takeover controls on the context row: off by default, Start grants,
     // Stop revokes. They are hidden until a built-in SSH pane is active.
@@ -396,6 +436,59 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     assert.equal(await evaluate(`document.querySelector('#terminal-area .pane.active .log-empty')?.hidden`), true,
       'journal entries are visible without dsh on either tab');
     console.log('Manual Log Viewer rendered journal entries with both dsh grants off.');
+
+    // Group-by-IP is a one-shot visual ordering operation. A temporary local
+    // tab is independent because it has no network host, while the live SSH
+    // tab and its Log Viewer share 127.0.0.1 even across the drag scramble.
+    await evaluate(`(() => {
+      document.getElementById('btn-ctx-new').click();
+      document.querySelector('input[name="proto"][value="local"]').click();
+      document.getElementById('connect-form').requestSubmit();
+    })()`);
+    const localId = await waitFor('temporary local tab active', () => evaluate(`(() => {
+      const active = document.querySelector('#terminal-area .pane.active');
+      const sid = active?.dataset.sessionId;
+      return active?.querySelector('.xterm') && sid !== ${JSON.stringify(logId)} && sid !== ${JSON.stringify(id)}
+        ? sid : null;
+    })()`));
+    assert.ok(localId && localId !== id, 'temporary local tab has a distinct center id');
+    await click(`#tabs li[data-sid="${logId}"] .tab`);
+    await waitFor('log selected before tab grouping', () => evaluate(
+      `document.querySelector('#terminal-area .pane.active')?.dataset.sessionId === ${JSON.stringify(logId)}`));
+    const beforeGroup = await evaluate(`(() => ({
+      active: document.querySelector('#terminal-area .pane.active')?.dataset.sessionId || null,
+      split: document.querySelector('#terminal-area .pane.split-secondary')?.dataset.sessionId || null,
+      order: [...document.querySelectorAll('#tabs li[data-sid]')].map((li) => li.dataset.sid),
+    }))()`);
+    assert.deepEqual(beforeGroup.order, [id, logId, localId], 'new local tab starts after SSH and log');
+    const dragDelta = await evaluate(`(() => {
+      const ssh = document.querySelector('#tabs li[data-sid="' + ${JSON.stringify(id)} + '"]').getBoundingClientRect();
+      const local = document.querySelector('#tabs li[data-sid="' + ${JSON.stringify(localId)} + '"] .tab').getBoundingClientRect();
+      return ssh.left + ssh.width * 0.75 - (local.left + local.width / 2);
+    })()`);
+    await dragBy(`#tabs li[data-sid="${localId}"] .tab`, dragDelta);
+    await waitFor('local tab dragged between SSH and log', () => evaluate(
+      `[...document.querySelectorAll('#tabs li[data-sid]')].map((li) => li.dataset.sid).join(',')`
+        + ` === ${JSON.stringify([id, localId, logId].join(','))}`));
+    assert.equal(await evaluate(`document.querySelector('#terminal-area .pane.active')?.dataset.sessionId`), logId,
+      'dragging preserves the active Log Viewer');
+    await click('#btn-organize-tabs');
+    await waitFor('tabs grouped by IP', () => evaluate(
+      `[...document.querySelectorAll('#tabs li[data-sid]')].map((li) => li.dataset.sid).join(',')`
+        + ` === ${JSON.stringify([id, logId, localId].join(','))}`));
+    const afterGroup = await evaluate(`(() => ({
+      active: document.querySelector('#terminal-area .pane.active')?.dataset.sessionId || null,
+      split: document.querySelector('#terminal-area .pane.split-secondary')?.dataset.sessionId || null,
+      modal: Boolean(document.querySelector('#modal-overlay[open]')),
+    }))()`);
+    assert.equal(afterGroup.active, logId, 'grouping preserves the active Log Viewer');
+    assert.equal(afterGroup.split, beforeGroup.split, 'grouping preserves split state');
+    assert.equal(afterGroup.modal, false, 'grouping does not open New Session');
+    await click(`#tabs li[data-sid="${localId}"] .close`);
+    await waitFor('temporary local tab closed', () => evaluate(
+      `!document.querySelector('#tabs li[data-sid="${localId}"]')`));
+    assert.equal(await evaluate(`document.querySelector('#terminal-area .pane.active')?.dataset.sessionId`), logId,
+      'closing temporary local leaves the Log Viewer active');
     const splitWasEnabled = await evaluate(
       `document.querySelector('#btn-split')?.getAttribute('aria-pressed') === 'true'`);
     await click('#terminal-area .pane.active .log-sudo');

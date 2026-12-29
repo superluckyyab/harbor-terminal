@@ -82,7 +82,10 @@
       <nav class="tab-bar" aria-label="Terminal sessions">
         <ul id="tabs" class="tabs" role="tablist"></ul>
         <div class="tab-tools">
-          <button type="button" id="btn-new-tab" class="pt-btn" title="New Session">+</button>
+          <button type="button" id="btn-organize-tabs" class="pt-btn" title="Group tabs by IP" aria-label="Group tabs by IP"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+            <path d="M2 3.5h8M2 7.5h6M2 11.5h4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            <path d="M12 3.5v8m0 0 2.4-2.4M12 11.5 9.6 9.1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg></button>
         </div>
       </nav>
       <div class="ctx-row">
@@ -93,7 +96,7 @@
         <span class="ctx-rail">
           <span id="ctx-chip" class="ctx-chip">—</span>
           <span class="ctx-sep">▸</span>
-          <span id="ctx-target" class="ctx-target">no session</span>
+          <span id="ctx-target" class="ctx-target" tabindex="0" role="textbox" aria-readonly="true" aria-label="Session address" title="Session address — drag to select, double-click for host">no session</span>
           <span class="ctx-spacer"></span>
           <span id="ctx-takeover" class="ctx-takeover" hidden>
             <span class="takeover-dot"></span>

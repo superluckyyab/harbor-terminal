@@ -188,12 +188,12 @@ try {
   // Visual evidence of the rendered dialogs — only when a capture dir is
   // set, so the smoke does not wiggle UI needlessly otherwise.
   if (typeof captureDir === 'string' && path.isAbsolute(captureDir)) {
-    await evaluate(`document.getElementById('btn-new-tab').click()`);
+    await evaluate(`document.getElementById('btn-ctx-new').click()`);
     await capture('new-session');
     await evaluate(`document.getElementById('btn-modal-cancel').click()`);
     await evaluate(`(() => {
       const $ = (id) => document.getElementById(id);
-      $('btn-new-tab').click(); $('btn-onekey-manager').click();
+      $('btn-ctx-new').click(); $('btn-onekey-manager').click();
     })()`);
     await capture('onekeys');
     await evaluate(`(() => {
@@ -203,7 +203,7 @@ try {
   }
   assert.deepEqual(await evaluate(`[...document.querySelectorAll('dialog')].filter(d => d.getClientRects().length).map(d => d.id)`), []);
   assert.equal(await evaluate(`(async () => {
-    document.getElementById('btn-new-tab').click();
+    document.getElementById('btn-ctx-new').click();
     const form = document.getElementById('modal-overlay');
     const open = form.open;
     document.getElementById('btn-modal-cancel').click();
@@ -211,7 +211,7 @@ try {
   })()`), true, 'New Session opens and cancels in the package');
   assert.equal(await evaluate(`(async () => {
     const $ = (id) => document.getElementById(id);
-    $('btn-new-tab').click();
+    $('btn-ctx-new').click();
     $('btn-onekey-manager').click();
     const mgr = $('onekey-manager');
     const pages = [...mgr.querySelectorAll('[data-okm]')].map((n) => n.textContent.trim());

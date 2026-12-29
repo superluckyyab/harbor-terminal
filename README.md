@@ -7,7 +7,11 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   sidebar (Explorer above; Session, Outline, and Agent below with the
   selected tab remembered), Sender + Shell bottom dock,
   context row, and an unclipped status strip
-- Multiple terminal tabs (create, switch, close) plus a two-column split view
+- Multiple terminal tabs (create, switch, close) plus a two-column split view.
+  Drag center tabs horizontally to reorder them; the compact top-right icon
+  groups them once by endpoint IP/host. The session address under the tabs is
+  selectable text: drag for any substring, double-click for just the host/IP,
+  then copy with the context menu or Ctrl/Cmd+C.
 - Local interactive shell (system default shell per platform)
 - SSH via a built-in SSH2 client (agent, key files, password and
   keyboard-interactive auth; its own host-key trust prompt/store) — the

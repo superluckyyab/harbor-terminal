@@ -124,20 +124,100 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   // ---- two local sessions + split, font zoom ----
   const openLocal = async () => {
     await evaluate(`(() => {
-      document.getElementById('btn-new-tab').click();
+      document.getElementById('btn-ctx-new').click();
       document.querySelector('input[name="proto"][value="local"]').click();
       document.getElementById('connect-form').requestSubmit();
     })()`);
   };
-  await openLocal();
-  await waitFor('first local tab live', () => evaluate(
-    `document.querySelectorAll('#terminal-area .pane .xterm').length >= 1`));
-  await openLocal();
-  await waitFor('second local tab live', () => evaluate(
-    `document.querySelectorAll('#tabs .tab').length >= 2`));
+  const openLocalTab = async (index) => {
+    await openLocal();
+    await waitFor(`local tab ${index} active`, () => evaluate(`(() => {
+      const item = document.querySelectorAll('#tabs li[data-sid]')[${index} - 1];
+      const active = document.querySelector('#terminal-area .pane.active');
+      return item?.querySelector('.tab')?.getAttribute('aria-selected') === 'true'
+        && active?.dataset.sessionId === item.dataset.sid
+        && Boolean(active.querySelector('.xterm'));
+    })()`));
+  };
+  await openLocalTab(1);
+  await openLocalTab(2);
+  const localIds = await evaluate(
+    `[...document.querySelectorAll('#tabs li[data-sid]')].map((li) => li.dataset.sid)`);
+  assert.equal(localIds.length, 2, 'two live local center tabs');
   await evaluate(`${byId('btn-split')}.click()`);
-  await waitFor('split panes', () => evaluate(
-    `document.querySelectorAll('#terminal-area .pane .xterm').length >= 2`));
+  await waitFor('split panes for both local sessions', () => evaluate(`(() => {
+    const wanted = new Set(${JSON.stringify(localIds)});
+    const active = document.querySelector('#terminal-area .pane.active');
+    const split = document.querySelector('#terminal-area .pane.split-secondary');
+    return active?.querySelector('.xterm') && split?.querySelector('.xterm')
+      && wanted.has(active.dataset.sessionId) && wanted.has(split.dataset.sessionId)
+      && active.dataset.sessionId !== split.dataset.sessionId;
+  })()`));
+
+  {
+    // Center tabs are directly reorderable without changing either displayed
+    // pane. Drag the inactive tab beyond the other tab's midpoint, then back.
+    const tabSnapshot = () => evaluate(`(() => ({
+      order: [...document.querySelectorAll('#tabs li[data-sid]')].map((li) => li.dataset.sid),
+      active: document.querySelector('#terminal-area .pane.active')?.dataset.sessionId || null,
+      split: document.querySelector('#terminal-area .pane.split-secondary')?.dataset.sessionId || null,
+      bottom: [...document.querySelectorAll('#bottom-tabs li[data-sid]')].map((li) => li.dataset.sid),
+    }))()`);
+    const beforeReorder = await tabSnapshot();
+    assert.equal(beforeReorder.order.length, 2, 'two center tab ids available for reorder');
+    assert.notEqual(beforeReorder.order[0], beforeReorder.order[1]);
+    const inactiveSid = beforeReorder.order.find((sid) => sid !== beforeReorder.active);
+    assert.ok(inactiveSid, 'inactive center tab found');
+    const inactiveTab = `#tabs li[data-sid="${inactiveSid}"] .tab`;
+    const oppositeTabSelector = `#tabs li[data-sid="${beforeReorder.order.find((sid) => sid !== inactiveSid)}"] .tab`;
+    const firstIsInactive = beforeReorder.order[0] === inactiveSid;
+    const dragDelta = async (right) => evaluate(`(() => {
+      const source = document.querySelector(${JSON.stringify(inactiveTab)}).getBoundingClientRect();
+      const opposite = document.querySelector(${JSON.stringify(oppositeTabSelector)})
+        .closest('.tab-item').getBoundingClientRect();
+      const targetX = opposite.left + opposite.width * (${right} ? 0.75 : 0.25);
+      return Math.round(targetX - (source.left + source.width / 2));
+    })()`);
+    const reversedOrder = [...beforeReorder.order].reverse();
+    for (const [right, expectedOrder, label] of [
+      [firstIsInactive, reversedOrder, 'across'],
+      [!firstIsInactive, beforeReorder.order, 'back'],
+    ]) {
+      await drag(inactiveTab, await dragDelta(right), 0);
+      await waitFor(`center tab dragged ${label}`, async () => {
+        const now = await tabSnapshot();
+        return now.order.join(',') === expectedOrder.join(',');
+      });
+      const nowReorder = await tabSnapshot();
+      assert.equal(nowReorder.active, beforeReorder.active, `drag ${label} preserves active pane`);
+      assert.equal(nowReorder.split, beforeReorder.split, `drag ${label} preserves split pane`);
+      assert.deepEqual(nowReorder.bottom, beforeReorder.bottom, `drag ${label} leaves bottom shell untouched`);
+    }
+
+    // Escape cancels a real in-progress drag without committing it or letting
+    // the release activate another tab.
+    const cancelAt = await point(inactiveTab);
+    assert.ok(cancelAt, 'inactive tab hit-testable for cancel drag');
+    const cancelDx = await dragDelta(firstIsInactive);
+    const cancelEnd = { x: cancelAt.x + cancelDx, y: cancelAt.y };
+    await cdp('Input.dispatchMouseEvent', {
+      type: 'mousePressed', ...cancelAt, button: 'left', clickCount: 1 });
+    await cdp('Input.dispatchMouseEvent', {
+      type: 'mouseMoved', ...cancelEnd, button: 'left', buttons: 1 });
+    await waitFor('tab drag feedback before cancel', () => evaluate(
+      `Boolean(document.querySelector('#tabs .tab-dragging'))
+        && Boolean(document.querySelector('#tabs .tab-insert-before, #tabs .tab-insert-after'))`));
+    await cdp('Input.dispatchKeyEvent', {
+      type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape' });
+    await cdp('Input.dispatchMouseEvent', {
+      type: 'mouseReleased', ...cancelEnd, button: 'left', clickCount: 1 });
+    await waitFor('tab drag feedback removed after cancel', () => evaluate(
+      `!document.querySelector('#tabs .tab-dragging')
+        && !document.querySelector('#tabs .tab-insert-before, #tabs .tab-insert-after')`));
+    assert.deepEqual(await tabSnapshot(), beforeReorder, 'Escape-cancelled drag leaves all tab state unchanged');
+  }
+
   const fontSizes = () => evaluate(
     `[...document.querySelectorAll('.xterm-rows')].map(e => getComputedStyle(e).fontSize)`);
   const keyEv = async (k, code, mods) => {
@@ -525,7 +605,7 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   // refresh icon on the Session page, a Serial tree with Protocol and
   // X/Y/Z Modem leaves, and a modem leaf gated by the framing fields.
   await evaluate(`(() => {
-    document.getElementById('btn-new-tab').click();
+    document.getElementById('btn-ctx-new').click();
     document.querySelector('input[name="proto"][value="serial"]').click();
   })()`);
   await waitFor('serial session page rendered', () => evaluate(`(() => {
