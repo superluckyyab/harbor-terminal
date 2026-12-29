@@ -653,14 +653,36 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   assert.equal(await evaluate(`document.getElementById('status').textContent.includes('Pasted')`), false,
     'opening Paste never sends clipboard text by itself');
   await evaluate(`${byId('paste-text')}.value = '\\n'; ${byId('paste-text')}.dispatchEvent(new Event('input'))`);
-  await cdp('Input.dispatchKeyEvent', {
-    type: 'keyDown', key: 'Enter', code: 'Enter', nativeVirtualKeyCode: 13, windowsVirtualKeyCode: 13,
-  });
-  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
-  await waitFor('paste dialog closes after native Enter activation', () => evaluate(
-    `!document.getElementById('paste-dialog').open`));
-  await waitFor('single newline paste status', () => evaluate(
-    `document.getElementById('status').textContent.startsWith('Pasted 1 char(s)')`));
+  await evaluate(`(() => {
+    window.__pasteSendClicks = 0;
+    window.__pasteSendClickCount = () => { window.__pasteSendClicks += 1; };
+    document.getElementById('paste-send').addEventListener('click', window.__pasteSendClickCount);
+  })()`);
+  try {
+    assert.equal(await evaluate(`document.activeElement.id`), 'paste-send',
+      'Paste button remains focused immediately before Enter');
+    await cdp('Input.dispatchKeyEvent', {
+      type: 'keyDown', key: 'Enter', code: 'Enter', nativeVirtualKeyCode: 13, windowsVirtualKeyCode: 13,
+    });
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
+    await waitFor('paste Enter produces close or validation error', () => evaluate(
+      `!document.getElementById('paste-dialog').open || !document.getElementById('paste-error').hidden`));
+    const pasteFailure = await evaluate(`document.getElementById('paste-error').hidden
+      ? '' : document.getElementById('paste-error').textContent`);
+    assert.equal(pasteFailure, '', `Paste Enter validation error: ${pasteFailure}`);
+    assert.equal(await evaluate(`Boolean(document.getElementById('paste-dialog').open)`), false,
+      'paste dialog closes after Enter activation');
+    assert.equal(await evaluate(`window.__pasteSendClicks`), 1,
+      'Enter activates the Paste button exactly once');
+    await waitFor('single newline paste status', () => evaluate(
+      `document.getElementById('status').textContent.startsWith('Pasted 1 char(s)')`));
+  } finally {
+    await evaluate(`(() => {
+      document.getElementById('paste-send')?.removeEventListener('click', window.__pasteSendClickCount);
+      delete window.__pasteSendClickCount;
+      delete window.__pasteSendClicks;
+    })()`);
+  }
 
   // ---- Sender drafts switch and restore without leaking options ----
   assert.equal(await evaluate(`document.querySelectorAll('#sender-drafts .sender-draft').length === 2

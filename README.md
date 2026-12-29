@@ -57,7 +57,7 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   with focus, Stop cancels, and nothing is persisted. Hex writes are raw
   bytes only for built-in SSH, TCP, and serial sessions. The Paste dialog
   previews clipboard text without sending it, focuses its Paste button, and
-  a native Enter on that button sends the reviewed payload once
+  Enter on that button sends the reviewed payload once
 - Agent dock (left sidebar, lower group): optional local CLI bridge for a
   same-machine agent (e.g. DeepSeek Harness). A trusted Start control on a
   built-in SSH or Windows PowerShell pane grants exact-session takeover for

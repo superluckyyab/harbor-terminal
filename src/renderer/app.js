@@ -4040,6 +4040,16 @@ function writePaste(target, out) {
   });
 }
 
+// CDP/browser Enter key events do not always produce native button activation;
+// handle only focused Paste-button Enter and suppress the native duplicate.
+$('paste-send').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey
+    || !e.isTrusted || e.isComposing) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (!e.repeat) e.currentTarget.click();
+});
+
 $('paste-send').addEventListener('click', () => {
   if (!pasteDlg.open || pasteBusy) return;
   const target = pasteTarget;
