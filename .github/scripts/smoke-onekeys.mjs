@@ -95,7 +95,7 @@ export async function smokeOnekeys({ cdp, evaluate, waitFor, capture, fixture, p
   const oneKeySnapshot = await evaluate('window.harbor.readOneKeys()');
   const fixtureOneKeyId = oneKeySnapshot.store.entries.find((entry) => entry.name === 'Fixture OneKey')?.id;
   assert.ok(fixtureOneKeyId, 'fixture SSH OneKey id is available');
-  await evaluate(`${byId('btn-new-tab')}.click()`);
+  await evaluate(`${byId('btn-ctx-new')}.click()`);
   const serialSetup = await evaluate(`(() => {
     const serial = document.querySelector('input[name="proto"][value="serial"]');
     serial.checked = true;
@@ -182,7 +182,7 @@ export async function smokeOnekeys({ cdp, evaluate, waitFor, capture, fixture, p
 
   // ---- New Session: preset select → endpoint edit detaches; connect ----
   const expectedAuthentications = fixture.authentications + 1;
-  await evaluate(`${byId('btn-new-tab')}.click()`);
+  await evaluate(`${byId('btn-ctx-new')}.click()`);
   await evaluate(`(() => {
     const sel = ${byId('f-onekey')};
     const opt = [...sel.options].find(o => o.textContent === 'Fixture OneKey');

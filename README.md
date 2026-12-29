@@ -7,7 +7,11 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   sidebar (Explorer above; Session, Outline, and Agent below with the
   selected tab remembered), Sender + Shell bottom dock,
   context row, and an unclipped status strip
-- Multiple terminal tabs (create, switch, close) plus a two-column split view
+- Multiple terminal tabs (create, switch, close) plus a two-column split view.
+  Drag center tabs horizontally to reorder them; the compact top-right icon
+  groups them once by endpoint IP/host. The session address under the tabs is
+  selectable text: drag for any substring, double-click for just the host/IP,
+  then copy with the context menu or Ctrl/Cmd+C.
 - Local interactive shell (system default shell per platform)
 - SSH via a built-in SSH2 client (agent, key files, password and
   keyboard-interactive auth; its own host-key trust prompt/store) — the
@@ -44,11 +48,16 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   click quick-paste (single-line only, no Enter, review dialog for
   controls/multi-line), hide pointer while typing. Normal right-click opens
   the exact terminal's action/properties menu
-- Sender panel: sends explicit typed text to the active terminal (optional
-  Enter suffix), disabled with no live target. Schedule… arms one delayed
-  job per window from a compact dialog that pins the exact target and
-  payload (1–100 rounds, second-resolution waits, 24h cap) — cancelable
-  with the same Cancel, never persisted
+- Sender panel: memory-only numbered drafts send explicit text or strict
+  hexadecimal bytes to pinned live terminal targets. Text/hex, line/character-or-byte
+  pacing, repeat count and interval, an inline After delay, target scope,
+  optional Enter, escapes, and all-at-once sending stay in the bottom dock;
+  multi-target, repeated, or delayed sends show an inline exact-payload
+  review before starting. One job runs at a time, targets never retarget
+  with focus, Stop cancels, and nothing is persisted. Hex writes are raw
+  bytes only for built-in SSH, TCP, and serial sessions. The Paste dialog
+  previews clipboard text without sending it, focuses its Paste button, and
+  Enter on that button sends the reviewed payload once
 - Agent dock (left sidebar, lower group): optional local CLI bridge for a
   same-machine agent (e.g. DeepSeek Harness). A trusted Start control on a
   built-in SSH or Windows PowerShell pane grants exact-session takeover for

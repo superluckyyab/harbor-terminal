@@ -179,7 +179,7 @@ try {
     || document.getElementById('sender-history') || document.getElementById('sender-hclear'))`), false,
     'Sender suggest/history controls are absent');
   await first.evaluate(`(() => {
-    document.getElementById('btn-new-tab').click();
+    document.getElementById('btn-ctx-new').click();
     document.querySelector('input[name="proto"][value="local"]').click();
     document.getElementById('connect-form').requestSubmit();
   })()`);

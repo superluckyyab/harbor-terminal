@@ -51,40 +51,83 @@ function charUnits(text) {
   return units;
 }
 
+
+// Strict hexadecimal input: spaces and line breaks may separate byte pairs,
+// but the payload must otherwise be complete two-digit bytes.
+export function parseHexInput(text) {
+  if (typeof text !== 'string') throw new Error('Hex to send must be text');
+  if (text.length > SENDER_MAX_TEXT) {
+    throw new Error(`Text is limited to ${SENDER_MAX_TEXT} characters`);
+  }
+  if (/[^0-9a-fA-F \r\n]/.test(text)) throw new Error('Hex input may contain only hexadecimal digits, spaces, and line breaks.');
+  const tokens = text.trim() ? text.trim().split(/[ \r\n]+/) : [];
+  if (tokens.some((token) => token.length % 2 !== 0)) {
+    throw new Error('Hex input must contain complete byte pairs.');
+  }
+  return tokens.join('').toUpperCase();
+}
+
+function hexLineUnits(text) {
+  const units = [];
+  for (const line of text.split(/\r\n|\r|\n/)) {
+    const compact = parseHexInput(line);
+    if (compact) units.push(compact);
+  }
+  return units;
+}
+
 // Plan a send. Returns { units, delay, mode } or throws with a
 // user-presentable message. `escapes` opts into strict backslash
 // interpretation (validated even for mode 'all').
-export function planSend({ text, mode = 'all', delay = 0, appendEnter = false, escapes = false }) {
+export function planSend({ text, mode = 'all', delay = 0, appendEnter = false, escapes = false, hex = false }) {
   if (typeof text !== 'string') throw new Error('Text to send must be text');
   if (!SENDER_MODES.includes(mode)) throw new Error(`Unknown send mode: ${mode}`);
   if (text.length > SENDER_MAX_TEXT) {
     throw new Error(`Text is limited to ${SENDER_MAX_TEXT} characters`);
   }
-  let body = text;
-  if (escapes && text.length > 0) body = interpretEscapes(text); // throws
   const d = Math.round(Number(delay));
   if (!Number.isFinite(d) || d < SENDER_MIN_DELAY[mode] || d > SENDER_MAX_DELAY_MS) {
     throw new Error(`Interval must be ${SENDER_MIN_DELAY[mode]}–${SENDER_MAX_DELAY_MS} ms`);
   }
   let units;
-  if (mode === 'all') {
-    units = [body + (appendEnter ? '\r' : '')];
+  if (hex) {
+    if (mode === 'all') {
+      const compact = parseHexInput(text);
+      units = (compact || appendEnter) ? [compact + (appendEnter && !compact.endsWith('0D') ? '0D' : '')] : [];
+    } else if (mode === 'line') {
+      units = hexLineUnits(text);
+      if (appendEnter) {
+        if (!units.length) units = ['0D'];
+        else if (!units[units.length - 1].endsWith('0D')) units[units.length - 1] += '0D';
+      }
+    } else {
+      const compact = parseHexInput(text);
+      units = compact.match(/../g) || [];
+      if (appendEnter && units[units.length - 1] !== '0D') units.push('0D');
+    }
+    if (units.some((unit) => unit.length % 2 !== 0)) throw new Error('Hex input must contain complete byte pairs.');
   } else {
-    units = mode === 'line' ? lineUnits(body) : charUnits(body);
-    if (appendEnter && units.length === 0) {
-      units = ['\r']; // Enter alone still sends in every mode
-    } else if (appendEnter && units.length > 0) {
-      if (mode === 'char') {
-        // Char pacing: Enter is its own timed unit, appended only when the
-        // text didn't already end in a terminator.
-        const last = units[units.length - 1];
-        if (!last.endsWith('\r') && !last.endsWith('\n')) units.push('\r');
-      } else {
-        // Line pacing: a bare final segment gets its own terminator; a text
-        // already ending in a line break needs no extra Enter.
-        const last = units[units.length - 1];
-        if (!last.endsWith('\r') && !last.endsWith('\n')) {
-          units[units.length - 1] = `${last}\r`;
+    let body = text;
+    if (escapes && text.length > 0) body = interpretEscapes(text); // throws
+    if (mode === 'all') {
+      units = [body + (appendEnter ? '\r' : '')];
+    } else {
+      units = mode === 'line' ? lineUnits(body) : charUnits(body);
+      if (appendEnter && units.length === 0) {
+        units = ['\r']; // Enter alone still sends in every mode
+      } else if (appendEnter && units.length > 0) {
+        if (mode === 'char') {
+          // Char pacing: Enter is its own timed unit, appended only when the
+          // text didn't already end in a terminator.
+          const last = units[units.length - 1];
+          if (!last.endsWith('\r') && !last.endsWith('\n')) units.push('\r');
+        } else {
+          // Line pacing: a bare final segment gets its own terminator; a text
+          // already ending in a line break needs no extra Enter.
+          const last = units[units.length - 1];
+          if (!last.endsWith('\r') && !last.endsWith('\n')) {
+            units[units.length - 1] = `${last}\r`;
+          }
         }
       }
     }

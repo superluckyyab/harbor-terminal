@@ -15,6 +15,7 @@ import { createPinnedSearches, normalizePinnedSearchTerm, searchDecorationsForSw
 import { planSend, runSend, preparePaste, bracketWrap,
   SENDER_MAX_TEXT } from './sender-text.mjs';
 import { planSchedule, runScheduledSend, previewPayload } from './scheduled-send.mjs';
+import { installSenderEditor, resolveSenderTargets, writeSenderTargetsSequential } from './sender-ui.mjs';
 import { initAgentDock } from './agent-ui.mjs';
 import { needsSendReview, interpretEscapes } from './terminal-text.mjs';
 import { createSendTrigger, validateTriggerPattern, TRIGGER_REPLY_MAX } from './send-trigger.mjs';
@@ -35,6 +36,7 @@ import { wireTerminalHints } from './terminal-hints.mjs';
 import { createAgentSentView } from './agent-sent-view.mjs';
 import { createAgentResultView } from './agent-result-view.mjs';
 import { installDockResizers, fontShortcut, normalizeFontSize, DEFAULT_FONT_SIZE, TERMINAL_FONT_KEY, cleanDockTabs, DOCK_TAB_KEY, nextDuplicateTitle } from './workbench.mjs';
+import { installSessionTabs } from './session-tabs.mjs';
 import { createTransferDock } from './transfer-dock.mjs';
 import { finishAutoZProgress, isAutoZEventCurrent } from './auto-z-progress.mjs';
 import { MOUSE_PREFS_KEY, MOUSE_PREFS, parseMousePrefs } from './terminal-mouse.mjs';
@@ -175,10 +177,8 @@ const outlineOptions = $('outline-options');
 try { outlineTime.checked = readOutlineTimePreference(localStorage); }
 catch { outlineTime.checked = false; }
 const senderInput = $('sender-input');
-const senderEnter = $('sender-enter');
 const senderSend = $('sender-send');
 const senderTarget = $('sender-target');
-const senderScheduleBtn = $('sender-schedule');
 const senderStatusEl = $('sender-status');
 
 const centerTabs = new Map(); // center sessions
@@ -209,6 +209,7 @@ const MAX_TABS = 16;
 const PROTOCOLS = new Set(Object.keys(PROFILE_FIELDS_BY_PROTOCOL));
 let quickBar = null; // assigned at init; read by sender/quickbar hooks
 let dockResizers = null; // dock-edge grips; cancel() discards a live drag
+let cancelSessionTabDrag = null; // center-tab pointer drag; cancel() discards it without reordering
 let agentDock = null;    // Agent review dock; assigned at init, reset() on lock
 // One terminal font size for every pane (existing + new), persisted.
 let terminalFontSize = (() => {
@@ -1245,10 +1246,12 @@ async function openProfileDirect(name, prof, entryId = null) {
         displayTitle: built.displayTitle,
         account: { entryId: built.accountEntry.id, rules: built.accountEntry.rules, responses },
         serialOneKeyId: built.serialOneKeyId,
+        group: prof.group || null,
       });
     } else {
       void createTab(built.request, built.title, 'center', {
         displayTitle: built.displayTitle, serialOneKeyId: built.serialOneKeyId,
+        group: prof.group || null,
       });
     }
     setStatus(`Opening "${name}"…`);
@@ -2171,7 +2174,7 @@ function contextCopyMenu(event) {
   const t = centerTabs.get(activeId);
   const selection = window.getSelection();
   const selected = selection && ctxRail.contains(selection.anchorNode)
-    ? ctxRailSelectionText(selection) : '';
+    && ctxRail.contains(selection.focusNode) ? ctxRailSelectionText(selection) : '';
   const host = copyHostValue(t?.request?.host);
   const address = t && !t.disposed ? ctxLabel(t.request, t.nameSpan.textContent) : '';
   showPopupMenu(event.clientX, event.clientY, [
@@ -2205,8 +2208,38 @@ function copyContextSelectionOnKey(event) {
   }
   if (!selection || selection.isCollapsed || !ctxRail.contains(selection.anchorNode)
     || !ctxRail.contains(selection.focusNode)) return;
+  const target = event.target instanceof Element ? event.target : null;
+  const editableKeyTarget = target?.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])');
+  if (editableKeyTarget || anyDialogOpen() || document.body.classList.contains('screen-is-locked')
+    || document.body.classList.contains('lock-loading')) return;
   event.preventDefault();
+  event.stopPropagation();
   void copyContextText(ctxRailSelectionText(selection));
+}
+
+function selectCtxTargetRange(start, end) {
+  const textNode = ctxTarget.firstChild;
+  if (!textNode || textNode.nodeType !== Node.TEXT_NODE) return;
+  const selection = window.getSelection();
+  selection.setBaseAndExtent(textNode, start, textNode, end);
+}
+
+function selectCtxTargetHost() {
+  const text = ctxTarget.textContent;
+  if (!text || text === 'no session') return;
+  const request = centerTabs.get(activeId)?.request;
+  const networkAddress = request && !['local', 'tunnel', 'tmux', 'serial'].includes(request.type)
+    && !(request.type === 'logs' && request.offline);
+  const host = networkAddress ? copyHostValue(request.host) : '';
+  if (host) {
+    const displayHost = host.includes(':') ? `[${host}]` : host;
+    if (text.startsWith(displayHost) && (text.length === displayHost.length || text[displayHost.length] === ':')) {
+      const start = displayHost.startsWith('[') ? 1 : 0;
+      selectCtxTargetRange(start, start + host.length);
+      return;
+    }
+  }
+  selectCtxTargetRange(0, text.length);
 }
 
 const DEFAULT_PORTS = { ssh: '22', sftp: '22', telnet: '23' };
@@ -2229,7 +2262,15 @@ function ctxLabel(request, fallback) {
   return port ? `${host}:${port}` : host;
 }
 
+let senderReview = null; // immutable inline Sender review, if armed
+
 function updateSenderTarget() {
+  if ($('sender-scope')?.value === 'selected') renderSenderSelected();
+  if (senderReview?.targets.some((t) => recordById(t.id) !== t || !schedEligible(t))) {
+    senderReview = null;
+    reviewEl.hidden = true;
+    $('sched-preview').value = '';
+  }
   const target = senderTargetRecord();
   if (stagedSender) {
     const pinned = centerTabs.get(stagedSender.targetId) ?? bottomTabs.get(stagedSender.targetId);
@@ -2237,13 +2278,19 @@ function updateSenderTarget() {
       ? `${pinned.nameSpan.textContent} (staged)`
       : '(staged draft — target gone)';
     senderSend.disabled = !pinned || pinned.disposed || pinned.exited
-      || !pinned.sessionReady || pinned.localMode || pinned.readOnly || !!senderJob;
+      || !pinned.sessionReady || pinned.localMode || pinned.readOnly || !!senderJob || !!senderReview;
   } else {
     senderTarget.textContent = target ? target.nameSpan.textContent : '(focus a terminal to choose)';
-    senderSend.disabled = !target || target.disposed || target.exited
-      || !target.sessionReady || target.localMode || target.readOnly || !!senderJob;
+    const scope = $('sender-scope')?.value || 'current';
+    const targetBad = !target || target.disposed || target.exited
+      || !target.sessionReady || target.localMode || target.readOnly;
+    const poolBad = ![...centerTabs.values(), ...bottomTabs.values()]
+      .some((t) => t && !t.disposed && !t.exited && t.sessionReady
+        && t.kind !== 'tunnel' && !t.localMode && !t.readOnly);
+    const selectedBad = scope === 'selected'
+      && !$('sender-selected')?.querySelector('input:checked');
+    senderSend.disabled = ((scope === 'current' || scope === 'group') ? targetBad : poolBad || selectedBad) || !!senderJob || !!senderReview;
   }
-  senderScheduleBtn.disabled = senderSend.disabled;
   if (quickBar) quickBar.updateTarget();
 }
 
@@ -2386,6 +2433,7 @@ function selectTab(id, { asSecondary = false } = {}) {
 }
 
 function disposeTab(id, zone = 'center') {
+  if (zone === 'center') cancelSessionTabDrag?.(id);
   cancelSenderJobFor(id);
   const dying = centerTabs.get(id) ?? bottomTabs.get(id);
   if (dying) cancelSendTrigger(dying, { silent: true });
@@ -2442,7 +2490,7 @@ function reconnectTab(id) {
   disposeTab(id); // frees the slot so the bound is respected
   createTab(request, title, 'center', {
     displayTitle: t.displayTitle || t.title, duplicateBase: t.duplicateBase, color: t.color,
-    serialOneKeyId: t.serialOneKeyId,
+    serialOneKeyId: t.serialOneKeyId, group: t.group || null,
   });
 }
 
@@ -2725,6 +2773,7 @@ async function createTab(request, title, zone = 'center', uiOpts = {}) {
     takeoverActive: false,
   };
   if (typeof uiOpts.serialOneKeyId === 'string') record.serialOneKeyId = uiOpts.serialOneKeyId;
+  if (typeof uiOpts.group === 'string' && uiOpts.group) record.group = uiOpts.group;
   if (isLogs) {
     record.logTimeEnabled = logGutterPrefs.time;
     record.notesColumnEnabled = logGutterPrefs.notes;
@@ -3619,12 +3668,11 @@ function setLocalMode(record, on) {
 
 // ---------- paced Sender job (one per window, snapshot target) ----------
 
-let senderJob = null; // { abort: AbortController, targetId }
+let senderJob = null; // { abort: AbortController, targetIds: Set<string>, scheduled?: boolean }
 let stagedSender = null; // { targetId, text, normalized } — pinned staged paste draft
-let senderFromPaste = false; // draft came from the paste path
 
 function cancelSenderJobFor(targetId) {
-  if (senderJob && senderJob.targetId === targetId) senderJob.abort.abort();
+  if (senderJob && senderJob.targetIds?.has(targetId)) senderJob.abort.abort();
 }
 function cancelSenderJob() {
   if (!senderJob) return;
@@ -3650,8 +3698,7 @@ function pasteErr(msg) {
 function pasteCount() {
   const v = pasteText.value;
   const lines = v === '' ? 0 : v.split(/\r\n|\r|\n/).length;
-  $('paste-count').textContent =
-    `${v.length} characters, ${new TextEncoder().encode(v).length} bytes, ${lines} line(s)`;
+  $('paste-count').textContent = `Text: ${lines} lines, ${v.length} characters`;
 }
 
 // Returns the payload to send, honoring "unchanged raw" passthrough when
@@ -3663,7 +3710,7 @@ function pasteCount() {
 // original CRLF survives (the textarea DOM normalizes it to LF).
 function pastePayload() {
   const convertTabs = $('paste-tabs').checked;
-  const tabWidth = Number($('paste-tabwidth').value) || 8;
+  const tabWidth = Number($('paste-tabwidth').value) || 4;
   const convertEol = $('paste-eol').checked;
   const v = pasteText.value;
   if (pasteRaw !== null && v === pasteRaw.replace(/\r\n|\r/g, '\n')) {
@@ -3730,10 +3777,14 @@ async function openPasteDialog(initial, record, { quick = false } = {}) {
   pasteText.value = text;
   pasteErr('');
   pasteCount();
-  $('paste-target').textContent =
-    `→ ${t.nameSpan.textContent} (${describeEndpoint(t.request) || 'session'})`;
+  const pinned = `Pinned destination: ${t.nameSpan.textContent} (${describeEndpoint(t.request) || 'session'})`;
+  $('paste-target').textContent = pinned;
+  pasteDlg.title = pinned;
   pasteDlg.showModal();
-  pasteText.focus();
+  pasteText.scrollTop = 0;
+  pasteText.scrollLeft = 0;
+  pasteText.setSelectionRange(0, 0);
+  $('paste-send').focus();
 }
 
 // ---------- terminal mouse prefs ----------
@@ -3989,6 +4040,16 @@ function writePaste(target, out) {
   });
 }
 
+// CDP/browser Enter key events do not always produce native button activation;
+// handle only focused Paste-button Enter and suppress the native duplicate.
+$('paste-send').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey
+    || !e.isTrusted || e.isComposing) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (!e.repeat) e.currentTarget.click();
+});
+
 $('paste-send').addEventListener('click', () => {
   if (!pasteDlg.open || pasteBusy) return;
   const target = pasteTarget;
@@ -4044,19 +4105,25 @@ $('paste-lines').addEventListener('click', () => {
     return;
   }
   const targetId = target.id;
-  senderInput.value = staged;
+  cancelSenderReview();
+  senderEditor.setCurrentText(staged);
   stagedSender = {
     targetId,
     text: staged,
     normalized: senderInput.value, // DOM-normalized value of what we just set
+    dirty: false,
   };
-  senderFromPaste = true; // clipboard-origin draft
-  $('sender-escapes').checked = false;
-  $('sender-enter').checked = false;
-  $('sender-mode').value = 'line';
-  // Switch the bottom dock to the Sender view.
+  senderEditor.current().staged = stagedSender;
+  restoreSenderOptions({
+    format: 'text', unit: 'line', all: false, count: '1', interval: '1.00',
+    scope: 'current', selectedIds: [], afterOn: false, after: '5',
+    delay: '100', enter: false, escapes: false,
+  });
+  // Switch the bottom dock to the Sender view and reveal it even when hidden.
+  document.body.classList.remove('hide-bottom');
   $('dock-tab-sender').click();
   closePasteDialog();
+  updateSenderScopeState();
   updateSenderTarget();
   setStatus('Staged into Sender (pinned target) — review then Send.');
   senderInput.focus();
@@ -4160,7 +4227,7 @@ $('trigger-arm').addEventListener('click', () => {
   }
   if (t.localMode || t.readOnly) { err('Tab is read-only — leave Local Mode first.'); return; }
   if (t.sendTrigger) { err('A trigger is already armed on this tab.'); return; }
-  if (senderJob && senderJob.targetId === t.id) { err('A paced Sender job is running on this tab.'); return; }
+  if (senderJob && senderJob.targetIds?.has(t.id)) { err('A paced Sender job is running on this tab.'); return; }
   if (t.accountArm && !t.accountArm.done) { err('An Account OneKey is armed on this tab.'); return; }
   if (t.syncChannel) { err('Tab is in a Sync Input channel — leave it first.'); return; }
   let pattern;
@@ -4311,7 +4378,7 @@ async function applySyncDialog() {
       cancelSendTrigger(t, { silent: true }); // sync + trigger can conflict
       // Joining Sync stops a scheduled send on this tab — mirrored input
       // must never interleave with a timed write.
-      if (senderJob && senderJob.scheduled && senderJob.targetId === t.id) {
+      if (senderJob && senderJob.scheduled && senderJob.targetIds?.has(t.id)) {
         senderJob.abort.abort();
       }
     }
@@ -4434,7 +4501,7 @@ function duplicateTabRecord(t) {
   const base = t.duplicateBase || t.displayTitle || t.title;
   createTab({ ...t.request }, base, t.zone || 'center',
     { duplicateBase: base, allocateDuplicateTitle: true, color: t.color,
-      serialOneKeyId: t.serialOneKeyId });
+      serialOneKeyId: t.serialOneKeyId, group: t.group || null });
 }
 
 function duplicateActiveTab() {
@@ -4666,7 +4733,7 @@ async function closeTabsRight() {
   if (!anchor || anchor.disposed) { setStatus('No active center tab.', true); return; }
   const order = [...centerTabs.keys()];
   const idx = order.indexOf(anchorId);
-  // Snapshot the original right-of-active tabs in insertion order.
+  // Snapshot the original right-of-active tabs in the current Map/visual order.
   const victims = order.slice(idx + 1)
     .map((id) => ({ id, t: centerTabs.get(id) }))
     .filter(({ t }) => t && !t.disposed);
@@ -5234,6 +5301,14 @@ $('connect-form').addEventListener('submit', async (e) => {
     setStatus(error, true);
     return;
   }
+  let group = null;
+  try {
+    group = cleanGroup($('f-group').value) || null;
+  } catch (err) {
+    showConnectError(err.message);
+    setStatus(err.message, true);
+    return;
+  }
   hideConnectError();
   if (accountEntry) {
     // Collect per-connection replies BEFORE spawning; Cancel returns to
@@ -5246,11 +5321,12 @@ $('connect-form').addEventListener('submit', async (e) => {
       displayTitle,
       account: { entryId: accountEntry.id, rules: accountEntry.rules, responses },
       serialOneKeyId,
+      group,
     });
     return;
   }
   closeModal();
-  createTab(request, title, 'center', { displayTitle, serialOneKeyId });
+  createTab(request, title, 'center', { displayTitle, serialOneKeyId, group });
 });
 
 $('profile-select').addEventListener('change', () => { /* selection only; Load applies */ });
@@ -5315,7 +5391,7 @@ modalOverlay.addEventListener('click', (e) => { if (e.target === modalOverlay) c
 for (const b of document.querySelectorAll('.ns-navbtn')) {
   b.addEventListener('click', () => switchNsPage(b.dataset.nspage));
 }
-for (const id of ['btn-new-tab', 'btn-new-session-dock', 'btn-empty-new', 'btn-ctx-new']) {
+for (const id of ['btn-new-session-dock', 'btn-empty-new', 'btn-ctx-new']) {
   $(id).addEventListener('click', (e) => openModal(e.currentTarget));
 }
 
@@ -5548,7 +5624,7 @@ window.harbor.onAutoZ((m) => {
     // Same interlocks as a manual transfer: no armed trigger/arm/sender/sync.
     if (t.sendTrigger) cancelSendTrigger(t);
     if (t.accountArm && !t.accountArm.done) t.accountArm.stop();
-    if (senderJob && senderJob.targetId === t.id) cancelSenderJobFor(t.id);
+    if (senderJob && senderJob.targetIds?.has(t.id)) cancelSenderJobFor(t.id);
     if (t.syncChannel) { t.syncChannel = null; updateSyncBadge(t); }
     autoZState = { token: m.token, sessionId: m.sessionId, direction: m.direction, directDrop: m.directDrop };
     if (m.directDrop) return; // The Transfer dock owns direct-drop progress and cancellation.
@@ -5694,7 +5770,7 @@ async function modemStart() {
   // the codec owns the wire.
   if (t.sendTrigger) cancelSendTrigger(t);
   if (t.accountArm && !t.accountArm.done) t.accountArm.stop();
-  if (senderJob && senderJob.targetId === t.id) cancelSenderJobFor(t.id);
+  if (senderJob && senderJob.targetIds?.has(t.id)) cancelSenderJobFor(t.id);
   if (t.syncChannel) { t.syncChannel = null; updateSyncBadge(t); }
   modemErrShow('');
 
@@ -5776,6 +5852,19 @@ sessionFilter.addEventListener('input', renderSessionDock);
 outlineFilter.addEventListener('input', rebuildOutline);
 ctxChip.addEventListener('contextmenu', contextCopyMenu);
 ctxTarget.addEventListener('contextmenu', contextCopyMenu);
+ctxTarget.addEventListener('dblclick', (event) => {
+  if (!event.isTrusted) return;
+  event.preventDefault();
+  ctxTarget.focus({ preventScroll: true });
+  selectCtxTargetHost();
+});
+ctxTarget.addEventListener('keydown', (event) => {
+  if (!event.isTrusted || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey
+    || typeof event.key !== 'string' || event.key.toLowerCase() !== 'a') return;
+  event.preventDefault();
+  event.stopPropagation();
+  selectCtxTargetRange(0, ctxTarget.textContent.length);
+});
 document.addEventListener('keydown', copyContextSelectionOnKey, true);
 ctxTimeGutter.addEventListener('change', () => {
   const active = centerTabs.get(activeId);
@@ -5880,87 +5969,305 @@ $('dock-tab-sender').addEventListener('click', () => {
   $('dock-tab-shell').classList.remove('active');
   $('sender-view').hidden = false;
   $('bottom-shell-view').hidden = true;
+  $('sender-settings').hidden = false;
   layoutPanes();
   updateSenderTarget();
 });
 $('dock-tab-shell').addEventListener('click', () => {
+  cancelSenderReview();
   $('dock-tab-shell').classList.add('active');
   $('dock-tab-sender').classList.remove('active');
   $('sender-view').hidden = true;
   $('bottom-shell-view').hidden = false;
+  $('sender-settings').hidden = true;
+  $('sender-options').hidden = true;
   layoutPanes(); // sets .active on the visible bottom pane before fit
 });
 
 // sender
 
-$('sender-mode').addEventListener('change', () => {
-  const m = $('sender-mode').value;
-  $('sender-delay').value = m === 'char' ? '20' : '100';
+const senderScope = $('sender-scope');
+const senderCount = $('sender-count');
+const senderInterval = $('sender-interval');
+const senderAfterToggle = $('sender-after-toggle');
+const senderAfterWrap = $('sender-after-wrap');
+const senderAfter = $('sender-after');
+const senderAll = $('sender-all');
+const reviewEl = $('sched-review');
+
+function senderFormat() {
+  return document.querySelector('input[name="sender-format"]:checked')?.value === 'hex' ? 'hex' : 'text';
+}
+function senderUnit() {
+  return document.querySelector('input[name="sender-unit"]:checked')?.value === 'char' ? 'char' : 'line';
+}
+function updateSenderFormatState() {
+  $('sender-escapes').disabled = senderFormat() === 'hex';
+}
+function snapshotSenderOptions() {
+  return {
+    format: senderFormat(), unit: senderUnit(), all: senderAll.checked,
+    count: senderCount.value, interval: senderInterval.value,
+    scope: senderScope.value,
+    selectedIds: [...$('sender-selected').querySelectorAll('input:checked')].map((input) => input.value),
+    afterOn: senderAfterToggle.getAttribute('aria-pressed') === 'true',
+    after: senderAfter.value, delay: $('sender-delay').value,
+    enter: $('sender-enter').checked, escapes: $('sender-escapes').checked,
+  };
+}
+function restoreSenderOptions(saved = {}) {
+  document.querySelector(`input[name="sender-format"][value="${saved.format || 'text'}"]`).checked = true;
+  document.querySelector(`input[name="sender-unit"][value="${saved.unit || 'line'}"]`).checked = true;
+  senderAll.checked = saved.all === true;
+  senderCount.value = saved.count || '1';
+  senderInterval.value = saved.interval || '1.00';
+  senderScope.value = saved.scope || 'current';
+  senderAfterToggle.setAttribute('aria-pressed', saved.afterOn ? 'true' : 'false');
+  senderAfterWrap.hidden = !saved.afterOn;
+  senderAfter.value = saved.after || '5';
+  $('sender-delay').value = saved.delay || '100';
+  $('sender-delay').disabled = senderAll.checked;
+  $('sender-enter').checked = saved.enter === true;
+  $('sender-escapes').checked = saved.escapes === true;
+  const wantedIds = new Set(saved.selectedIds || []);
+  for (const input of $('sender-selected').querySelectorAll('input')) input.checked = wantedIds.has(input.value);
+  updateSenderFormatState();
+}
+
+function cancelSenderReview() {
+  if (!senderReview && reviewEl.hidden) return;
+  senderReview = null;
+  reviewEl.hidden = true;
+  $('sched-preview').value = '';
+  updateSenderTarget();
+}
+
+function updateSenderScopeState() {
+  if (stagedSender) senderScope.value = 'current';
+  senderScope.disabled = !!stagedSender;
+  renderSenderSelected();
+}
+
+const senderEditor = installSenderEditor({
+  input: senderInput,
+  gutter: $('sender-gutter'),
+  draftList: $('sender-drafts'),
+  onDeactivate: (draft) => {
+    draft.options = snapshotSenderOptions();
+  },
+  onActivate: (draft) => {
+    cancelSenderReview();
+    stagedSender = draft.staged || null;
+    restoreSenderOptions(draft.options);
+    updateSenderScopeState();
+    if (senderScope.value === 'selected') {
+      const wanted = new Set(draft.options?.selectedIds || []);
+      for (const input of $('sender-selected').querySelectorAll('input')) input.checked = wanted.has(input.value);
+    }
+    updateSenderTarget();
+  },
+  onInput: () => {
+    cancelSenderReview();
+    if (stagedSender && senderEditor.current().staged === stagedSender
+      && senderInput.value !== stagedSender.normalized) stagedSender.dirty = true;
+    if (senderInput.value === '') {
+      const draft = senderEditor.current();
+      const had = !!stagedSender && draft.staged === stagedSender;
+      if (had) stagedSender = null;
+      draft.staged = null;
+      if (had) updateSenderScopeState();
+      if (had) updateSenderTarget();
+    }
+  },
 });
+senderEditor.refresh();
 
 function senderInputs() {
-  // An unedited staged draft sends the canonical payload (exact EOLs) —
-  // the DOM-normalized editor value is only a preview of it.
   const text = (stagedSender && senderInput.value === stagedSender.normalized)
     ? stagedSender.text
     : senderInput.value;
+  const hex = senderFormat() === 'hex';
+  const mode = senderAll.checked ? 'all' : senderUnit();
   return {
     text,
-    mode: $('sender-mode').value,
+    mode,
     delay: Number($('sender-delay').value),
     appendEnter: $('sender-enter').checked,
-    escapes: $('sender-escapes').checked,
+    escapes: !hex && $('sender-escapes').checked,
+    hex,
+    count: Number(senderCount.value),
+    intervalSeconds: Number(senderInterval.value),
+    afterEnabled: senderAfterToggle.getAttribute('aria-pressed') === 'true',
+    afterSeconds: senderAfterToggle.getAttribute('aria-pressed') === 'true' ? Number(senderAfter.value) : 0,
+    scope: stagedSender ? 'current' : senderScope.value,
   };
 }
 
+function recordById(id) {
+  return centerTabs.get(id) ?? bottomTabs.get(id) ?? null;
+}
+function allSessionRecords() {
+  return [...centerTabs.values(), ...bottomTabs.values()];
+}
+function writableBasic(t) {
+  return t && !t.disposed && !t.exited && t.sessionReady
+    && t.kind !== 'tunnel' && !t.localMode && !t.readOnly;
+}
+
+// Arming eligibility: a live, writable terminal with no competing input
+// stream (trigger, Account OneKey arm, Sync channel, modem/autoZ
+// transfer), no unsupported tunnel, and no locked screen.
+function schedEligible(t, { allowTrigger = false } = {}) {
+  return writableBasic(t)
+    && (allowTrigger || !t.sendTrigger) && !t.syncChannel
+    && !(t.accountArm && !t.accountArm.done)
+    && !(modemRun && modemRun.target === t)
+    && !(autoZState && autoZState.sessionId === t.id)
+    && !document.body.classList.contains('screen-is-locked');
+}
+function hexCapable(t) {
+  return t && (t.kind === 'serial' || t.kind === 'tcp'
+    || (t.kind === 'ssh' && t.request?.sshClient === 'builtin'));
+}
+function senderPinnedTarget() {
+  return stagedSender ? recordById(stagedSender.targetId) : senderTargetRecord();
+}
+function targetLabel(t) {
+  const endpoint = ctxLabel(t.request, t.nameSpan.textContent);
+  return `${t.nameSpan.textContent} — ${endpoint} [${t.kind}]`;
+}
+function renderSenderSelected() {
+  const box = $('sender-selected');
+  box.hidden = $('sender-scope').value !== 'selected' || !!stagedSender;
+  if (box.hidden) return;
+  const rows = allSessionRecords().filter(writableBasic);
+  const roster = rows.map((t) => `${t.id}\n${t.nameSpan.textContent}`).join('\n');
+  if (box.dataset.roster === roster && box.childElementCount === rows.length) return;
+  const checked = new Set([...box.querySelectorAll('input:checked')].map((input) => input.value));
+  const frag = document.createDocumentFragment();
+  for (const t of rows) {
+    const label = document.createElement('label');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = t.id;
+    cb.checked = checked.has(t.id);
+    label.append(cb, document.createTextNode(t.nameSpan.textContent));
+    frag.appendChild(label);
+  }
+  box.dataset.roster = roster;
+  box.replaceChildren(frag);
+}
+function collectSenderTargets(opts, { allowTrigger = false } = {}) {
+  const ids = opts.scope === 'selected'
+    ? [...$('sender-selected').querySelectorAll('input:checked')].map((input) => input.value)
+    : [];
+  return resolveSenderTargets({
+    records: allSessionRecords(),
+    current: senderPinnedTarget(),
+    scope: opts.scope,
+    selectedIds: ids,
+    eligible: (t) => schedEligible(t, { allowTrigger }),
+    pinned: !!stagedSender,
+  });
+}
+
+function writeSenderUnit(target, unit, hex, scheduled = false) {
+  if (hex) return window.harbor.writeHex(target.id, unit);
+  return scheduled ? window.harbor.scheduledWrite(target.id, unit) : window.harbor.write(target.id, unit);
+}
+
+function unchangedStagedDraft(arm, opts) {
+  const now = senderInputs();
+  return arm.draft && !arm.draft.dirty && stagedSender === arm.draft
+    && senderInput.value === arm.draft.normalized
+    && Object.keys(opts).every((key) => opts[key] === now[key]);
+}
+function releaseUnchangedStagedDraft(arm, opts) {
+  if (!unchangedStagedDraft(arm, opts)) return;
+  stagedSender = null;
+  senderEditor.current().staged = null;
+  senderEditor.setCurrentText('');
+  updateSenderScopeState();
+}
+
 async function senderDoSend() {
-  // A staged paste draft pins its original target — focus changes since
-  // staging can never redirect it; the pin dies if that session isn't live.
-  const target = stagedSender
-    ? (centerTabs.get(stagedSender.targetId) ?? bottomTabs.get(stagedSender.targetId))
-    : senderTargetRecord();
-  if (!target || target.disposed || target.exited || !target.sessionReady
-    || target.localMode || target.readOnly) {
-    setStatus(stagedSender
-      ? 'Staged target is no longer live — clear the draft or re-stage.'
-      : 'No live target for Sender.', true);
+  if (senderJob) { setStatus('A paced send is already running.', true); return; }
+  if (senderReview) return; // review is explicit and immutable; never re-arm over it
+  if (anyDialogOpen()) { setStatus('Close the open dialog before sending.', true); return; }
+  const opts = senderInputs();
+  const directSingle = opts.scope === 'current' && opts.count === 1 && !opts.afterEnabled;
+  let plan;
+  let targets;
+  try {
+    if (!Number.isInteger(opts.count) || opts.count < 1 || opts.count > 100) {
+      throw new Error('Count must be a whole number (1–100)');
+    }
+    plan = planSend(opts);
+    targets = collectSenderTargets(opts, { allowTrigger: directSingle });
+    if (opts.hex) {
+      const bad = targets.find((t) => !hexCapable(t));
+      if (bad) throw new Error(`Hex writes are unsupported for ${targetLabel(bad)}.`);
+    }
+  } catch (err) { setStatus(err.message, true); return; }
+  const needsReview = !directSingle || targets.length !== 1;
+  if (needsReview) {
+    let schedule;
+    try {
+      schedule = planSchedule({
+        afterSeconds: opts.afterSeconds,
+        count: opts.count,
+        intervalSeconds: opts.intervalSeconds,
+      }, plan, { allowImmediate: !opts.afterEnabled, fractionalInterval: true });
+    } catch (err) { setStatus(err.message, true); return; }
+    senderReview = {
+      targets, plan, opts, schedule,
+      draft: stagedSender,
+    };
+    const targetBox = $('sched-target');
+    const frag = document.createDocumentFragment();
+    for (const target of targets) {
+      const row = document.createElement('div');
+      row.className = 'sched-target-row';
+      row.textContent = targetLabel(target);
+      frag.appendChild(row);
+    }
+    const count = document.createElement('div');
+    count.className = 'sched-target-count';
+    count.textContent = `${targets.length} pinned target${targets.length === 1 ? '' : 's'}`;
+    frag.appendChild(count);
+    targetBox.replaceChildren(frag);
+    $('sched-preview').value = previewPayload(plan);
+    $('sched-timing').textContent = `${opts.hex ? 'Hex' : 'Text'}, ${plan.mode} mode, ${plan.delay} ms pacing; `
+      + `${opts.afterEnabled ? `after ${opts.afterSeconds}s` : 'immediately'}; `
+      + `${schedule.count} round(s); interval ${schedule.intervalMs / 1000}s`;
+    reviewEl.hidden = false;
+    updateSenderTarget();
+    reviewEl.scrollIntoView({ block: 'nearest' });
     return;
   }
-  if (senderJob) { setStatus('A paced send is already running.', true); return; }
-  const draft = stagedSender;
-  const opts = senderInputs();
-  let plan;
-  try { plan = planSend(opts); }
-  catch (err) { setStatus(err.message, true); return; }
-  const id = target.id; // bound now; focus changes can never retarget a job
-  const label = target.nameSpan.textContent;
+  await runDirectSenderJob({ targets, plan, opts, draft: stagedSender });
+}
+
+async function runDirectSenderJob(arm) {
+  const [target] = arm.targets;
+  const label = targetLabel(target);
   const abort = new AbortController();
-  cancelSendTrigger(target, { silent: true }); // a paced job owns the tab while running
-  senderJob = { abort, targetId: id };
+  cancelSendTrigger(target, { silent: true });
+  senderJob = { abort, targetIds: new Set([target.id]) };
   senderSend.disabled = true;
-  senderScheduleBtn.disabled = true;
   $('sender-cancel').disabled = false;
   try {
-    const res = await runSend(plan, {
-      write: (unit) => window.harbor.write(id, unit),
+    const res = await runSend(arm.plan, {
+      write: (unit) => (recordById(target.id) === target && schedEligible(target) && !anyDialogOpen()
+        ? writeSenderUnit(target, unit, arm.opts.hex)
+        : false),
       signal: abort.signal,
     });
-    if (res.failed) {
-      setStatus(`Send to ${label} stopped — target no longer accepting input (${res.sent}/${plan.units.length} sent).`, true);
-    } else if (res.aborted) {
-      setStatus(`Send canceled after ${res.sent}/${plan.units.length} unit(s).`);
-    } else {
-      setStatus(`Sent ${plan.units.length} unit(s) to ${label}.`);
-      // Clear the pin only when it's still the same staged draft the send
-      // used — same record, unedited editor, unedited options. Anything
-      // else keeps the pin so no clipboard text floats around unpinned.
-      const now = senderInputs();
-      if (draft && stagedSender === draft && senderInput.value === draft.normalized
-        && Object.keys(opts).every((key) => opts[key] === now[key])) {
-        stagedSender = null;
-        senderFromPaste = false;
-        senderInput.value = '';
-      }
+    if (res.failed) setStatus(`Send to ${label} stopped — target no longer accepting input (${res.sent}/${arm.plan.units.length} sent).`, true);
+    else if (res.aborted) setStatus(`Send canceled after ${res.sent}/${arm.plan.units.length} unit(s).`);
+    else {
+      setStatus(`Sent ${arm.plan.units.length} unit(s) to ${label}.`);
+      releaseUnchangedStagedDraft(arm, arm.opts);
     }
   } catch (err) {
     setStatus(`Send failed: ${err.message || err}`, true);
@@ -5970,118 +6277,23 @@ async function senderDoSend() {
     $('sender-cancel').disabled = true;
   }
 }
-senderSend.addEventListener('click', () => { void senderDoSend(); });
-// Clearing the editor releases the staged-draft pin; edits keep it —
-// only a replace/other-source fill un-pins.
-senderInput.addEventListener('input', () => {
-  if (senderInput.value === '') {
-    const had = !!stagedSender;
-    stagedSender = null;
-    senderFromPaste = false;
-    if (had) updateSenderTarget();
-  }
-});
-senderInput.addEventListener('paste', () => {
-  // Text pasted straight into the editor is clipboard-origin too.
-  senderFromPaste = true;
-});
-$('sender-cancel').addEventListener('click', cancelSenderJob);
-
-// ---------- scheduled Sender job (dialog pins target + exact plan) ----------
-
-const schedDlg = $('sched-dialog');
-const schedErrorEl = $('sched-error');
-const schedAfter = $('sched-after');
-const schedCount = $('sched-count');
-const schedInterval = $('sched-interval');
-let schedArm = null; // { record, id, plan, opts, draft } — pinned at open
-
-function schedErr(msg) {
-  schedErrorEl.textContent = msg || '';
-  schedErrorEl.hidden = !msg;
-}
-
-// Arming eligibility: a live, writable terminal with no competing input
-// stream (trigger, Account OneKey arm, Sync channel, modem/autoZ
-// transfer), no unsupported tunnel, and no locked screen. Re-checked on
-// confirm; the same predicate is re-checked before every scheduled unit
-// for whatever can change while a job waits.
-function schedEligible(t) {
-  return t && !t.disposed && !t.exited && t.sessionReady
-    && t.kind !== 'tunnel' && !t.localMode && !t.readOnly
-    && !t.sendTrigger && !t.syncChannel
-    && !(t.accountArm && !t.accountArm.done)
-    && !(modemRun && modemRun.target === t)
-    && !(autoZState && autoZState.sessionId === t.id)
-    && !document.body.classList.contains('screen-is-locked');
-}
-
-function closeScheduleDialog() {
-  if (schedDlg.open) schedDlg.close();
-}
-
-schedCount.addEventListener('input', () => {
-  schedInterval.disabled = !(Number(schedCount.value) > 1);
-});
-
-senderScheduleBtn.addEventListener('click', (e) => {
-  if (!e.isTrusted || schedDlg.open) return;
-  const target = stagedSender
-    ? (centerTabs.get(stagedSender.targetId) ?? bottomTabs.get(stagedSender.targetId))
-    : senderTargetRecord();
-  if (!schedEligible(target)) {
-    setStatus('No eligible live writable target for a scheduled send.', true);
-    return;
-  }
-  if (senderJob) { setStatus('A send is already running.', true); return; }
-  const opts = senderInputs();
-  let plan;
-  try { plan = planSend(opts); }
-  catch (err) { setStatus(err.message, true); return; }
-  // Pin at open: the exact record object + id, the built plan, the draft
-  // and flags it came from. Focus or editor changes afterwards can
-  // never retarget or rebuild this job.
-  schedArm = {
-    record: target, id: target.id, plan, opts,
-    draft: stagedSender,
-  };
-  $('sched-target').textContent = `${target.nameSpan.textContent} [${target.kind}] — pinned`;
-  $('sched-preview').value = previewPayload(plan);
-  schedAfter.value = '5';
-  schedCount.value = '1';
-  schedInterval.value = '5';
-  schedInterval.disabled = true;
-  schedErr('');
-  schedDlg.showModal();
-});
 
 $('sched-confirm').addEventListener('click', (e) => {
-  if (!e.isTrusted || !schedDlg.open) return;
-  const arm = schedArm;
-  if (!arm || !schedEligible(arm.record)) {
-    schedErr('The pinned target is no longer available — close and reopen.');
+  if (!e.isTrusted || !senderReview) return;
+  const arm = senderReview;
+  if (senderJob || arm.targets.some((t) => recordById(t.id) !== t || !schedEligible(t))) {
+    cancelSenderReview();
+    setStatus('A pinned Sender target changed — review and start again.', true);
     return;
   }
-  if (senderJob) { schedErr('A send is already running.'); return; }
-  let schedule;
-  try {
-    schedule = planSchedule({
-      afterSeconds: schedAfter.value,
-      count: schedCount.value,
-      intervalSeconds: schedInterval.value,
-    }, arm.plan);
-  } catch (err) { schedErr(err.message); return; }
-  closeScheduleDialog(); // wipes schedArm; `arm` still holds the pinned data
-  setStatus(`Scheduled send armed for ${arm.record.nameSpan.textContent}; first round in ${Math.round(schedule.afterMs / 1000)}s.`);
-  void runScheduledJob(arm, schedule);
+  senderSend.scrollIntoView({ block: 'nearest' });
+  cancelSenderReview();
+  setStatus(`Sender started for ${arm.targets.length} pinned target(s).`);
+  void runScheduledJob(arm, arm.schedule);
 });
-$('sched-cancel').addEventListener('click', closeScheduleDialog);
-$('sched-close').addEventListener('click', closeScheduleDialog);
-schedDlg.addEventListener('cancel', (e) => { e.preventDefault(); closeScheduleDialog(); });
-schedDlg.addEventListener('close', () => {
-  schedArm = null; // closing without confirming (or on lock) wipes the pin
-  $('sched-preview').value = '';
-  schedErr('');
+$('sched-cancel').addEventListener('click', () => {
+  senderSend.scrollIntoView({ block: 'nearest' });
+  cancelSenderReview();
 });
 
 let scheduleCountdownTimer = null;
@@ -6089,25 +6301,20 @@ function clearScheduleCountdown() {
   if (scheduleCountdownTimer !== null) clearInterval(scheduleCountdownTimer);
   scheduleCountdownTimer = null;
 }
-
 function setSenderInlineStatus(text) {
   senderStatusEl.textContent = text || '';
   senderStatusEl.title = text || '';
 }
-
-// The schedule runner reports each wait once; this renderer-side countdown
-// makes that wait visible without changing the exact pinned payload, target,
-// or timing owned by runScheduledSend.
 function showScheduleProgress(label, p) {
   if (p.phase !== 'waiting') {
     clearScheduleCountdown();
-    setSenderInlineStatus(`Scheduled → ${label}: sending round ${p.round}/${p.count}`);
+    setSenderInlineStatus(`Sender → ${label}: sending round ${p.round}/${p.count}`);
     return;
   }
   const deadline = Date.now() + p.waitMs;
   const tick = () => {
     const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-    setSenderInlineStatus(`Scheduled → ${label}: round ${p.round}/${p.count} in ${remaining}s`);
+    setSenderInlineStatus(`Sender → ${label}: round ${p.round}/${p.count} in ${remaining}s`);
   };
   clearScheduleCountdown();
   tick();
@@ -6115,46 +6322,30 @@ function showScheduleProgress(label, p) {
 }
 
 async function runScheduledJob(arm, schedule) {
-  const { record: target, id, plan } = arm;
-  const label = target.nameSpan.textContent;
+  const ids = arm.targets.map((t) => t.id);
+  const label = arm.targets.length === 1 ? targetLabel(arm.targets[0]) : `${arm.targets.length} pinned targets`;
   const abort = new AbortController();
-  senderJob = { abort, targetId: id, scheduled: true };
+  senderJob = { abort, targetIds: new Set(ids), scheduled: true };
   senderSend.disabled = true;
-  senderScheduleBtn.disabled = true;
   $('sender-cancel').disabled = false;
   try {
-    const res = await runScheduledSend(plan, schedule, {
-      // The writer stays bound to the exact pinned session id — never
-      // re-resolved through focus or the workbench. Before every unit the
-      // same map record must still be there with full arming eligibility
-      // (incl. no competing stream), and no modal or locked screen may be
-      // up — anything else stops the job without retrying. A rejected IPC
-      // write is converted to a stopped round, not a thrown job.
-      write: async (unit) => {
-        const same = (centerTabs.get(target.id) ?? bottomTabs.get(target.id)) === target;
-        if (!same || !schedEligible(target) || anyDialogOpen()) return false;
-        try {
-          return (await window.harbor.scheduledWrite(id, unit)) === true;
-        } catch { return false; }
-      },
+    const res = await runScheduledSend(arm.plan, schedule, {
+      write: async (unit) => writeSenderTargetsSequential(arm.targets, unit, {
+        signal: abort.signal,
+        canWrite: (target) => !anyDialogOpen() && recordById(target.id) === target && schedEligible(target),
+        write: async (target) => {
+          try { return await writeSenderUnit(target, unit, arm.opts.hex, true); }
+          catch { return false; }
+        },
+      }),
       signal: abort.signal,
       onProgress: (p) => showScheduleProgress(label, p),
     });
-    if (res.failed) {
-      setStatus(`Scheduled send to ${label} stopped — target or window busy (${res.rounds}/${schedule.count} round(s), ${res.sent} unit(s) sent).`, true);
-    } else if (res.aborted) {
-      setStatus(`Scheduled send canceled after ${res.rounds}/${schedule.count} round(s), ${res.sent} unit(s).`);
-    } else {
+    if (res.failed) setStatus(`Scheduled send to ${label} stopped — target or window busy (${res.rounds}/${schedule.count} round(s), ${res.sent} unit(s) sent).`, true);
+    else if (res.aborted) setStatus(`Scheduled send canceled after ${res.rounds}/${schedule.count} round(s), ${res.sent} unit(s).`);
+    else {
       setStatus(`Scheduled send complete: ${res.rounds} round(s), ${res.sent} unit(s) to ${label}.`);
-      // Same unchanged-draft release as a direct send — a draft edited
-      // while the job waited is never silently cleared.
-      const now = senderInputs();
-      if (arm.draft && stagedSender === arm.draft && senderInput.value === arm.draft.normalized
-        && Object.keys(arm.opts).every((key) => arm.opts[key] === now[key])) {
-        stagedSender = null;
-        senderFromPaste = false;
-        senderInput.value = '';
-      }
+      releaseUnchangedStagedDraft(arm, arm.opts);
     }
   } catch (err) {
     setStatus(`Scheduled send failed: ${err.message || err}`, true);
@@ -6167,9 +6358,69 @@ async function runScheduledJob(arm, schedule) {
   }
 }
 
+senderSend.addEventListener('click', (e) => {
+  if (!e.isTrusted) return;
+  void senderDoSend();
+});
+$('sender-cancel').addEventListener('click', cancelSenderJob);
+$('sender-add').addEventListener('click', () => senderEditor.add());
+$('sender-remove').addEventListener('click', () => {
+  cancelSenderReview();
+  const draft = senderEditor.current();
+  if (draft.staged && draft.staged === stagedSender) stagedSender = null;
+  draft.staged = null;
+  senderEditor.remove();
+  updateSenderScopeState();
+  updateSenderTarget();
+});
+$('sender-clear').addEventListener('click', () => {
+  cancelSenderReview();
+  const draft = senderEditor.current();
+  if (draft.staged && draft.staged === stagedSender) stagedSender = null;
+  draft.staged = null;
+  senderEditor.clear();
+  updateSenderScopeState();
+  updateSenderTarget();
+});
+$('sender-settings').addEventListener('click', () => {
+  $('sender-options').hidden = !$('sender-options').hidden;
+});
+senderAfterToggle.addEventListener('click', () => {
+  markActiveStagedDirty();
+  const on = senderAfterToggle.getAttribute('aria-pressed') !== 'true';
+  senderAfterToggle.setAttribute('aria-pressed', String(on));
+  senderAfterWrap.hidden = !on;
+  cancelSenderReview();
+});
+senderScope.addEventListener('change', () => { markActiveStagedDirty(); cancelSenderReview(); renderSenderSelected(); updateSenderTarget(); });
+function markActiveStagedDirty() {
+  if (stagedSender && senderEditor.current().staged === stagedSender) stagedSender.dirty = true;
+}
+for (const el of [senderCount, senderInterval, senderAfter, $('sender-delay'), $('sender-enter'), $('sender-escapes'), senderAll]) {
+  el.addEventListener('input', () => { markActiveStagedDirty(); cancelSenderReview(); });
+  el.addEventListener('change', () => { markActiveStagedDirty(); cancelSenderReview(); });
+}
+for (const el of document.querySelectorAll('input[name="sender-format"],input[name="sender-unit"]')) {
+  el.addEventListener('change', () => { markActiveStagedDirty(); cancelSenderReview(); });
+}
+for (const el of document.querySelectorAll('input[name="sender-format"]')) {
+  el.addEventListener('change', updateSenderFormatState);
+}
+updateSenderFormatState();
+for (const el of document.querySelectorAll('input[name="sender-unit"]')) {
+  el.addEventListener('change', () => {
+    if (el.checked) $('sender-delay').value = el.value === 'char' ? '20' : '100';
+  });
+}
+$('sender-selected').addEventListener('change', () => { cancelSenderReview(); updateSenderTarget(); });
+senderAll.addEventListener('change', () => {
+  $('sender-delay').disabled = senderAll.checked;
+});
+$('sender-delay').disabled = false;
 // Ctrl/Cmd+Enter sends; a plain Enter inserts a newline in the editor.
 senderInput.addEventListener('keydown', (e) => {
-  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.shiftKey && !e.altKey
+    && e.isTrusted && !e.repeat && !e.isComposing) {
     e.preventDefault();
     if (!senderSend.disabled) void senderDoSend();
   }
@@ -6413,7 +6664,7 @@ const screenLockUI = initScreenLockUI({
     pasteGen += 1;
     closePasteDialog();
     closeTriggerDialog();
-    closeScheduleDialog(); // dropping the pin wipes an unconfirmed schedule
+    cancelSenderReview();
     if (searchDlg.open) closeSearchDialog();
     if ($('ssh-auth').open) $('ssh-auth').close(); // wipe + reply(null) via the close handler
     if ($('prompt-dialog').open) $('prompt-dialog').close(); // wipe via its close handler
@@ -6421,6 +6672,7 @@ const screenLockUI = initScreenLockUI({
     quickBar?.suspend();
     { const qbo = $('qb-options'); if (qbo) qbo.open = false; }
     dockResizers?.cancel();
+    cancelSessionTabDrag?.();
     transferDock.reset();
     dropHoverClear();
     clearAutoZBar();
@@ -6428,8 +6680,9 @@ const screenLockUI = initScreenLockUI({
     cancelSenderJob();
     agentDock?.reset(); // wipe pending view; disk audit stays
     stagedSender = null;
-    senderInput.value = '';
-    senderFromPaste = false;
+    senderEditor.reset();
+    $('sender-selected').replaceChildren();
+    delete $('sender-selected').dataset.roster;
     for (const rec of [...centerTabs.values(), ...bottomTabs.values()]) {
       rec.terminalHighlighter?.hideTooltip();
       rec.serialToken = null;
@@ -6444,6 +6697,7 @@ const screenLockUI = initScreenLockUI({
         delete rec.termHost.dataset.dropSession;
       }
     }
+    updateSenderScopeState();
     updateSenderTarget();
   },
   onUnlocked: () => {
@@ -6522,7 +6776,7 @@ agentDock = initAgentDock({
       }
       return false;
     },
-    senderJobFor: (id) => (senderJob && senderJob.targetId === id ? senderJob : null),
+    senderJobFor: (id) => (senderJob && senderJob.targetIds?.has(id) ? senderJob : null),
     modemBusy: (t) => Boolean(
       (modemRun && modemRun.target === t)
       || (autoZState && autoZState.sessionId === t.id)),
@@ -6535,10 +6789,18 @@ initDockTabs();
 quickBar.setVisible(
   (() => { try { return localStorage.getItem('harbor.quickbar.visible') !== '0'; } catch { return true; } })(),
   { announce: false });
+const chromeInputBlocked = () => document.body.classList.contains('screen-is-locked')
+  || document.body.classList.contains('lock-loading') || anyDialogOpen();
 dockResizers = installDockResizers({
   $,
-  blocked: () => document.body.classList.contains('screen-is-locked')
-    || document.body.classList.contains('lock-loading') || anyDialogOpen(),
+  blocked: chromeInputBlocked,
+});
+cancelSessionTabDrag = installSessionTabs({
+  list: tabsEl,
+  tabs: centerTabs,
+  organize: $('btn-organize-tabs'),
+  blocked: chromeInputBlocked,
+  onReorder: () => { rebuildExplorer(); syncAgentSessions(); },
 });
 $('acc-close').addEventListener('click', () => { if ($('account-dialog').open) $('account-dialog').close(); });
 buildMenus();

@@ -32,6 +32,17 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: at.x, y: at.y, button: 'left', clickCount: 1 });
     await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', clickCount: 1 });
   }
+  async function clickText(selector, wanted) {
+    const at = await evaluate(`(() => {
+      const el = [...document.querySelectorAll(${JSON.stringify(selector)})]
+        .find((node) => node.textContent.trim() === ${JSON.stringify(wanted)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      const x = Math.round(r.x + r.width / 2), y = Math.round(r.y + r.height / 2);
+      return el.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+    })()`);
+    await clickAt(at, `${selector} with text ${wanted}`);
+  }
   async function trustedRightClick(selector) {
     const at = await point(selector);
     assert.ok(at, `${selector} hit-testable`);
@@ -124,20 +135,100 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   // ---- two local sessions + split, font zoom ----
   const openLocal = async () => {
     await evaluate(`(() => {
-      document.getElementById('btn-new-tab').click();
+      document.getElementById('btn-ctx-new').click();
       document.querySelector('input[name="proto"][value="local"]').click();
       document.getElementById('connect-form').requestSubmit();
     })()`);
   };
-  await openLocal();
-  await waitFor('first local tab live', () => evaluate(
-    `document.querySelectorAll('#terminal-area .pane .xterm').length >= 1`));
-  await openLocal();
-  await waitFor('second local tab live', () => evaluate(
-    `document.querySelectorAll('#tabs .tab').length >= 2`));
+  const openLocalTab = async (index) => {
+    await openLocal();
+    await waitFor(`local tab ${index} active`, () => evaluate(`(() => {
+      const item = document.querySelectorAll('#tabs li[data-sid]')[${index} - 1];
+      const active = document.querySelector('#terminal-area .pane.active');
+      return item?.querySelector('.tab')?.getAttribute('aria-selected') === 'true'
+        && active?.dataset.sessionId === item.dataset.sid
+        && Boolean(active.querySelector('.xterm'));
+    })()`));
+  };
+  await openLocalTab(1);
+  await openLocalTab(2);
+  const localIds = await evaluate(
+    `[...document.querySelectorAll('#tabs li[data-sid]')].map((li) => li.dataset.sid)`);
+  assert.equal(localIds.length, 2, 'two live local center tabs');
   await evaluate(`${byId('btn-split')}.click()`);
-  await waitFor('split panes', () => evaluate(
-    `document.querySelectorAll('#terminal-area .pane .xterm').length >= 2`));
+  await waitFor('split panes for both local sessions', () => evaluate(`(() => {
+    const wanted = new Set(${JSON.stringify(localIds)});
+    const active = document.querySelector('#terminal-area .pane.active');
+    const split = document.querySelector('#terminal-area .pane.split-secondary');
+    return active?.querySelector('.xterm') && split?.querySelector('.xterm')
+      && wanted.has(active.dataset.sessionId) && wanted.has(split.dataset.sessionId)
+      && active.dataset.sessionId !== split.dataset.sessionId;
+  })()`));
+
+  {
+    // Center tabs are directly reorderable without changing either displayed
+    // pane. Drag the inactive tab beyond the other tab's midpoint, then back.
+    const tabSnapshot = () => evaluate(`(() => ({
+      order: [...document.querySelectorAll('#tabs li[data-sid]')].map((li) => li.dataset.sid),
+      active: document.querySelector('#terminal-area .pane.active')?.dataset.sessionId || null,
+      split: document.querySelector('#terminal-area .pane.split-secondary')?.dataset.sessionId || null,
+      bottom: [...document.querySelectorAll('#bottom-tabs li[data-sid]')].map((li) => li.dataset.sid),
+    }))()`);
+    const beforeReorder = await tabSnapshot();
+    assert.equal(beforeReorder.order.length, 2, 'two center tab ids available for reorder');
+    assert.notEqual(beforeReorder.order[0], beforeReorder.order[1]);
+    const inactiveSid = beforeReorder.order.find((sid) => sid !== beforeReorder.active);
+    assert.ok(inactiveSid, 'inactive center tab found');
+    const inactiveTab = `#tabs li[data-sid="${inactiveSid}"] .tab`;
+    const oppositeTabSelector = `#tabs li[data-sid="${beforeReorder.order.find((sid) => sid !== inactiveSid)}"] .tab`;
+    const firstIsInactive = beforeReorder.order[0] === inactiveSid;
+    const dragDelta = async (right) => evaluate(`(() => {
+      const source = document.querySelector(${JSON.stringify(inactiveTab)}).getBoundingClientRect();
+      const opposite = document.querySelector(${JSON.stringify(oppositeTabSelector)})
+        .closest('.tab-item').getBoundingClientRect();
+      const targetX = opposite.left + opposite.width * (${right} ? 0.75 : 0.25);
+      return Math.round(targetX - (source.left + source.width / 2));
+    })()`);
+    const reversedOrder = [...beforeReorder.order].reverse();
+    for (const [right, expectedOrder, label] of [
+      [firstIsInactive, reversedOrder, 'across'],
+      [!firstIsInactive, beforeReorder.order, 'back'],
+    ]) {
+      await drag(inactiveTab, await dragDelta(right), 0);
+      await waitFor(`center tab dragged ${label}`, async () => {
+        const now = await tabSnapshot();
+        return now.order.join(',') === expectedOrder.join(',');
+      });
+      const nowReorder = await tabSnapshot();
+      assert.equal(nowReorder.active, beforeReorder.active, `drag ${label} preserves active pane`);
+      assert.equal(nowReorder.split, beforeReorder.split, `drag ${label} preserves split pane`);
+      assert.deepEqual(nowReorder.bottom, beforeReorder.bottom, `drag ${label} leaves bottom shell untouched`);
+    }
+
+    // Escape cancels a real in-progress drag without committing it or letting
+    // the release activate another tab.
+    const cancelAt = await point(inactiveTab);
+    assert.ok(cancelAt, 'inactive tab hit-testable for cancel drag');
+    const cancelDx = await dragDelta(firstIsInactive);
+    const cancelEnd = { x: cancelAt.x + cancelDx, y: cancelAt.y };
+    await cdp('Input.dispatchMouseEvent', {
+      type: 'mousePressed', ...cancelAt, button: 'left', clickCount: 1 });
+    await cdp('Input.dispatchMouseEvent', {
+      type: 'mouseMoved', ...cancelEnd, button: 'left', buttons: 1 });
+    await waitFor('tab drag feedback before cancel', () => evaluate(
+      `Boolean(document.querySelector('#tabs .tab-dragging'))
+        && Boolean(document.querySelector('#tabs .tab-insert-before, #tabs .tab-insert-after'))`));
+    await cdp('Input.dispatchKeyEvent', {
+      type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape' });
+    await cdp('Input.dispatchMouseEvent', {
+      type: 'mouseReleased', ...cancelEnd, button: 'left', clickCount: 1 });
+    await waitFor('tab drag feedback removed after cancel', () => evaluate(
+      `!document.querySelector('#tabs .tab-dragging')
+        && !document.querySelector('#tabs .tab-insert-before, #tabs .tab-insert-after')`));
+    assert.deepEqual(await tabSnapshot(), beforeReorder, 'Escape-cancelled drag leaves all tab state unchanged');
+  }
+
   const fontSizes = () => evaluate(
     `[...document.querySelectorAll('.xterm-rows')].map(e => getComputedStyle(e).fontSize)`);
   const keyEv = async (k, code, mods) => {
@@ -449,14 +540,17 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   await waitFor('terminal properties closed', () => evaluate(`!document.getElementById('prompt-dialog').open`));
 
   // ---- scheduled Sender send: pinned target, delayed write, cancel ----
-  // Focus the first center tab so it becomes the Sender target, then open
-  // the Sender dock and arm a delayed send on it.
+  // Focus the first center tab so it becomes the Sender target, then use
+  // the inline After control and review inside the Sender dock.
   await evaluate(`document.querySelectorAll('#tabs .tab')[0].click()`);
   await waitFor('first center terminal focused for schedule', () => evaluate(
     `document.querySelector('#terminal-area .pane.active .xterm textarea') === document.activeElement`));
   await evaluate(`${byId('dock-tab-sender')}.click()`);
   await waitFor('sender dock visible', () => evaluate(
     `!document.getElementById('sender-view').hidden`));
+  assert.equal(await evaluate(`document.querySelectorAll('#sender-gutter div').length >= 1
+    && document.querySelector('#sender-drafts .sender-draft')?.textContent === '0'`), true,
+    'sender line-number gutter and numbered draft buttons are visible');
   // The marker is generated by the shell at runtime from split parts, so
   // only a real PTY write can produce the exact output line — the echoed
   // command text itself never matches it verbatim.
@@ -466,17 +560,20 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   await evaluate(`${byId('sender-input')}.value = ${JSON.stringify(schedCommand)};`
     + ` ${byId('sender-input')}.dispatchEvent(new Event('input'));`
     + ` ${byId('sender-enter')}.checked = true;`);
-  await trustedClick('#sender-schedule');
-  await waitFor('schedule dialog open', () => evaluate(
-    `Boolean(document.getElementById('sched-dialog').open)`));
+  await trustedClick('#sender-after-toggle');
+  await evaluate(`${byId('sender-after')}.value = '2'; ${byId('sender-after')}.dispatchEvent(new Event('input'))`);
+  await trustedClick('#sender-send');
+  await waitFor('inline sender review open', () => evaluate(
+    `!document.getElementById('sched-review').hidden`));
+  assert.equal(await evaluate(`document.getElementById('sched-dialog')`), null,
+    'Sender scheduling stays inline and never opens the removed dialog');
   assert.match(await evaluate(`document.getElementById('sched-target').textContent`), /pinned/);
   const previewValue = await evaluate(`document.getElementById('sched-preview').value`);
   assert.equal(previewValue, schedCommand.replaceAll('\\', '\\\\') + '\\r',
     'preview shows the exact payload and escaped Enter');
-  await evaluate(`${byId('sched-after')}.value = '2'; ${byId('sched-after')}.dispatchEvent(new Event('input'))`);
   await trustedClick('#sched-confirm');
-  await waitFor('schedule dialog closed after confirm', () => evaluate(
-    `!document.getElementById('sched-dialog').open`));
+  await waitFor('inline sender review closed after confirm', () => evaluate(
+    `document.getElementById('sched-review').hidden`));
   // Refocusing the second tab after arming must never retarget the job.
   await evaluate(`document.querySelectorAll('#tabs .tab')[1].click()`);
   await waitFor('second center terminal focused after arming', () => evaluate(
@@ -504,15 +601,15 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
     : `printf '%s%s\\n' '__harbor_' 'sched_no__'`;
   await evaluate(`${byId('sender-input')}.value = ${JSON.stringify(schedNever)};`
     + ` ${byId('sender-input')}.dispatchEvent(new Event('input'))`);
-  await trustedClick('#sender-schedule');
-  await waitFor('schedule dialog open for cancel case', () => evaluate(
-    `Boolean(document.getElementById('sched-dialog').open)`));
-  await evaluate(`${byId('sched-after')}.value = '3'; ${byId('sched-after')}.dispatchEvent(new Event('input'))`);
+  await evaluate(`${byId('sender-after')}.value = '3'; ${byId('sender-after')}.dispatchEvent(new Event('input'))`);
+  await trustedClick('#sender-send');
+  await waitFor('inline review open for cancel case', () => evaluate(
+    `!document.getElementById('sched-review').hidden`));
   await trustedClick('#sched-confirm');
-  await waitFor('schedule dialog closed for cancel case', () => evaluate(
-    `!document.getElementById('sched-dialog').open`));
+  await waitFor('inline review closed for cancel case', () => evaluate(
+    `document.getElementById('sched-review').hidden`));
   await waitFor('delayed job armed', () => evaluate(
-    `document.getElementById('sender-status').textContent.includes('Scheduled')`));
+    `document.getElementById('sender-status').textContent.includes('in ')`));
   await trustedClick('#sender-cancel');
   await sleep(4000); // beyond the 3s delay — a leaked write would have landed
   assert.equal(await evaluate(`${secondTabRows}.includes('sched_no__')`), false,
@@ -520,12 +617,152 @@ export async function smokeWorkbench({ cdp, evaluate, waitFor, capture, profile,
   assert.equal(await evaluate(`${firstTabRows}.includes('sched_no__')`), false,
     'canceled scheduled send typed its command on the pinned tab');
 
+  // ---- Paste dialog: trusted clipboard, focused default button, Enter send ----
+  // Seed clipboard text inside one real mouse gesture. The sender-add button
+  // is otherwise harmless here and its extra draft is exercised/removed below.
+  await evaluate(`(() => {
+    window.__pasteSeedResult = new Promise((resolve, reject) => {
+      document.getElementById('sender-add').addEventListener('click', () => {
+        window.harbor.copySelection('\\n\\n').then(resolve, reject);
+      }, { once: true });
+    });
+  })()`);
+  await trustedClick('#sender-add');
+  assert.equal(await evaluate(`window.__pasteSeedResult.then(() => true, () => false)`), true,
+    'trusted gesture seeds the clipboard through the supported copy bridge');
+  await evaluate(`delete window.__pasteSeedResult`);
+  await clickText('.menu-label', 'Edit');
+  await clickText('.menu-drop button', 'Paste…');
+  await waitFor('paste dialog open from Edit menu', () => evaluate(
+    `Boolean(document.getElementById('paste-dialog').open)`));
+  assert.equal(await evaluate(`document.activeElement.id`), 'paste-send',
+    'Paste button is focused instead of the textarea');
+  assert.equal(await evaluate(`document.getElementById('paste-tabs').checked === false
+    && document.getElementById('paste-tabwidth').value === '4'
+    && document.getElementById('paste-eol').checked === true`), true,
+    'Paste conversion defaults are preserved');
+  assert.equal(await evaluate(`document.getElementById('paste-text').scrollTop === 0
+    && document.getElementById('paste-text').scrollLeft === 0
+    && document.getElementById('paste-text').selectionStart === 0`), true,
+    'paste preview starts at the first line with no selection');
+  assert.equal(await evaluate(`(() => {
+    const v = document.getElementById('paste-text').value;
+    return v.length >= 2 && v.length <= 8 && /^[\\r\\n]+$/.test(v);
+  })()`), true,
+    'paste preview contains the bounded blank-line fixture');
+  assert.equal(await evaluate(`document.getElementById('status').textContent.includes('Pasted')`), false,
+    'opening Paste never sends clipboard text by itself');
+  await evaluate(`${byId('paste-text')}.value = '\\n'; ${byId('paste-text')}.dispatchEvent(new Event('input'))`);
+  await evaluate(`(() => {
+    window.__pasteSendClicks = 0;
+    window.__pasteSendClickCount = () => { window.__pasteSendClicks += 1; };
+    document.getElementById('paste-send').addEventListener('click', window.__pasteSendClickCount);
+  })()`);
+  try {
+    assert.equal(await evaluate(`document.activeElement.id`), 'paste-send',
+      'Paste button remains focused immediately before Enter');
+    await cdp('Input.dispatchKeyEvent', {
+      type: 'keyDown', key: 'Enter', code: 'Enter', nativeVirtualKeyCode: 13, windowsVirtualKeyCode: 13,
+    });
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter' });
+    await waitFor('paste Enter produces close or validation error', () => evaluate(
+      `!document.getElementById('paste-dialog').open || !document.getElementById('paste-error').hidden`));
+    const pasteFailure = await evaluate(`document.getElementById('paste-error').hidden
+      ? '' : document.getElementById('paste-error').textContent`);
+    assert.equal(pasteFailure, '', `Paste Enter validation error: ${pasteFailure}`);
+    assert.equal(await evaluate(`Boolean(document.getElementById('paste-dialog').open)`), false,
+      'paste dialog closes after Enter activation');
+    assert.equal(await evaluate(`window.__pasteSendClicks`), 1,
+      'Enter activates the Paste button exactly once');
+    await waitFor('single newline paste status', () => evaluate(
+      `document.getElementById('status').textContent.startsWith('Pasted 1 char(s)')`));
+  } finally {
+    await evaluate(`(() => {
+      document.getElementById('paste-send')?.removeEventListener('click', window.__pasteSendClickCount);
+      delete window.__pasteSendClickCount;
+      delete window.__pasteSendClicks;
+    })()`);
+  }
+
+  // ---- Sender drafts switch and restore without leaking options ----
+  assert.equal(await evaluate(`document.querySelectorAll('#sender-drafts .sender-draft').length === 2
+    && document.querySelector('#sender-drafts .sender-draft.active')?.textContent === '1'`), true,
+    'clipboard seeding click produced the expected second draft');
+  await evaluate(`${byId('sender-input')}.value = 'draft-one';`
+    + ` ${byId('sender-input')}.dispatchEvent(new Event('input'));`
+    + ` ${byId('sender-scope')}.value = 'window'; ${byId('sender-scope')}.dispatchEvent(new Event('change'));`
+    + ` ${byId('sender-count')}.value = '2'; ${byId('sender-count')}.dispatchEvent(new Event('input'));`
+    + ` ${byId('sender-interval')}.value = '2.50'; ${byId('sender-interval')}.dispatchEvent(new Event('input'));`);
+  await trustedClick('#sender-drafts .sender-draft:nth-child(1)');
+  assert.equal(await evaluate(`${byId('sender-input')}.value === ${JSON.stringify(schedNever)}
+    && ${byId('sender-count')}.value === '1'
+    && ${byId('sender-scope')}.value === 'current'`), true,
+    'switching back restores the first draft text and timing');
+  await trustedClick('#sender-drafts .sender-draft:nth-child(2)');
+  assert.equal(await evaluate(`${byId('sender-input')}.value === 'draft-one'
+    && ${byId('sender-count')}.value === '2'
+    && ${byId('sender-interval')}.value === '2.50'
+    && ${byId('sender-scope')}.value === 'window'`), true,
+    'switching forward restores the second draft text, scope, and timing');
+  await trustedClick('#sender-remove');
+  assert.equal(await evaluate(`document.querySelectorAll('#sender-drafts .sender-draft').length === 1
+    && document.querySelector('#sender-drafts .sender-draft.active')?.textContent === '0'`), true,
+    'removing the added draft returns to draft 0');
+  await evaluate(`${byId('sender-input')}.value = '';`
+    + ` ${byId('sender-input')}.dispatchEvent(new Event('input'));`
+    + ` ${byId('sender-scope')}.value = 'current'; ${byId('sender-scope')}.dispatchEvent(new Event('change'));`
+    + ` ${byId('sender-count')}.value = '1'; ${byId('sender-count')}.dispatchEvent(new Event('input'));`
+    + ` ${byId('sender-interval')}.value = '1.00'; ${byId('sender-interval')}.dispatchEvent(new Event('input'));`);
+  if (await evaluate(`${byId('sender-after-toggle')}.getAttribute('aria-pressed') === 'true'`)) {
+    await trustedClick('#sender-after-toggle');
+  }
+  assert.equal(await evaluate(`${byId('sender-input')}.value === ''
+    && ${byId('sender-scope')}.value === 'current'
+    && ${byId('sender-count')}.value === '1'
+    && ${byId('sender-interval')}.value === '1.00'
+    && ${byId('sender-after-toggle')}.getAttribute('aria-pressed') === 'false'`), true,
+    'draft smoke leaves no changed text, scope, timing, or active extra draft');
+
+  // Staging Paste Line By Line pins only the draft receiving it. A pin in
+  // the first draft must survive staging a separate second draft.
+  await clickText('.menu-label', 'Edit');
+  await clickText('.menu-drop button', 'Paste…');
+  await waitFor('paste dialog open for first staged draft', () => evaluate(
+    `Boolean(document.getElementById('paste-dialog').open)`));
+  await trustedClick('#paste-lines');
+  await waitFor('first staged paste dialog closed', () => evaluate(
+    `!document.getElementById('paste-dialog').open`));
+  assert.equal(await evaluate(`${byId('sender-scope')}.disabled`), true,
+    'first staged paste draft disables target scope');
+  await trustedClick('#sender-add');
+  assert.equal(await evaluate(`document.querySelectorAll('#sender-drafts .sender-draft').length === 2
+    && document.querySelector('#sender-drafts .sender-draft.active')?.textContent === '1'`), true,
+    'second draft added for independent paste staging');
+  await clickText('.menu-label', 'Edit');
+  await clickText('.menu-drop button', 'Paste…');
+  await waitFor('paste dialog open for second staged draft', () => evaluate(
+    `Boolean(document.getElementById('paste-dialog').open)`));
+  await trustedClick('#paste-lines');
+  await waitFor('second staged paste dialog closed', () => evaluate(
+    `!document.getElementById('paste-dialog').open`));
+  await trustedClick('#sender-drafts .sender-draft:nth-child(1)');
+  assert.equal(await evaluate(`${byId('sender-scope')}.disabled
+    && ${byId('sender-target')}.textContent.includes('(staged)')`), true,
+    'first draft keeps its staged pin after staging another draft');
+  await trustedClick('#sender-drafts .sender-draft:nth-child(2)');
+  await trustedClick('#sender-remove');
+  await trustedClick('#sender-clear');
+  assert.equal(await evaluate(`document.querySelectorAll('#sender-drafts .sender-draft').length === 1
+    && ${byId('sender-input')}.value === ''
+    && !${byId('sender-scope')}.disabled`), true,
+    'staged draft smoke removes the extra draft and clears the first pin');
+
   // ---- Serial New Session layout: device+baud on Session, tree leaves ----
   // The Serial page must match the reference chrome: device row with a
   // refresh icon on the Session page, a Serial tree with Protocol and
   // X/Y/Z Modem leaves, and a modem leaf gated by the framing fields.
   await evaluate(`(() => {
-    document.getElementById('btn-new-tab').click();
+    document.getElementById('btn-ctx-new').click();
     document.querySelector('input[name="proto"][value="serial"]').click();
   })()`);
   await waitFor('serial session page rendered', () => evaluate(`(() => {
