@@ -25,6 +25,7 @@ const { registerTransferIpc } = require('./ipc/transfer.ipc.cjs');
 const { registerOutlineExportIpc } = require('./ipc/outline-export.ipc.cjs');
 const { registerHighlightIpc } = require('./ipc/highlight.ipc.cjs');
 const { registerLogsIpc } = require('./ipc/logs.ipc.cjs');
+const { registerUpdateIpc } = require('./ipc/update.ipc.cjs');
 const { createLogSession, MAX_OFFLINE_BYTES } = require('../core/logs/session.cjs');
 const { sanitizeDefaultApp } = require('../core/logs/journal.cjs');
 const { createSudoLogRequest } = require('../core/logs/sudo.cjs');
@@ -188,12 +189,14 @@ function createWindow() {
 
   const wcId = wc.id;
   wc.on('render-process-gone', () => {
+    updateIpc.cancel();
     destroySessionsFor(wcId);
     killScpFor(wcId);
     cancelModem(wcId, null, 'renderer gone');
     void agentIpc.disable();
   });
   wc.on('destroyed', () => {
+    updateIpc.cancel();
     destroySessionsFor(wcId);
     killScpFor(wcId);
     cancelModem(wcId, null, 'window destroyed');
@@ -605,6 +608,10 @@ ipcMain.handle(IPC.LOCK_APPLY, (event, action, current, next) => {
 ipcMain.handle(IPC.APP_VERSION, (event) => {
   if (!isOwnFrame(event)) throw new Error('Rejected sender');
   return app.getVersion();
+});
+
+const updateIpc = registerUpdateIpc({
+  ipcMain, app, dialog, shell, isOwnFrame, getMainWindow: () => mainWindow,
 });
 
 
@@ -2111,6 +2118,7 @@ function lockIfConfigured() {
 function publishLockState(state) {
   if (state.locked) {
     lockEpoch += 1;
+    updateIpc.cancel();
     const wcId = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.id : null;
     if (wcId !== null) {
       const st = modemStates.get(wcId);
@@ -2183,6 +2191,7 @@ app.on('window-all-closed', () => {
 });
 
 const killAll = () => {
+  updateIpc.cancel();
   for (const wcId of [...scpStates.keys()]) killScpFor(wcId);
   for (const id of [...sessions.keys()]) destroySession(id);
   logsIpc?.close();

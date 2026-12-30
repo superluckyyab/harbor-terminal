@@ -43,6 +43,9 @@ module.exports = Object.freeze({
   OUTLINE_EXPORT: 'outline:export',
   WINDOW_OPACITY: 'window:opacity',
   APP_VERSION: 'app:version',
+  APP_CHECK_UPDATES: 'app:check-updates',
+  APP_CANCEL_UPDATE: 'app:cancel-update',
+  APP_UPDATE_PROGRESS: 'app:update-progress',
   SEARCH_ONLINE: 'search:online',
 
   LOCK_STATE: 'lock:state',
