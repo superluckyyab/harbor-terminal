@@ -44,7 +44,38 @@ async function installFixtureDialogs(inspector, { fingerprint, localDir, port, s
       const expected = ${JSON.stringify({ fingerprint, localDir, port, skillParent, remoteHome: REMOTE_HOME })};
       const message = dialog.showMessageBox;
       const open = dialog.showOpenDialog;
+      const updateSmoke = ${process.platform === 'win32' && process.arch === 'x64'};
+      const originalFetch = globalThis.fetch;
+      const latestUrl = 'https://api.github.com/repos/superluckyyab/harbor-terminal/releases/latest';
+      let updateFetch = null;
+      if (updateSmoke) {
+        updateFetch = function(url, opts) {
+          if (url !== latestUrl) {
+            if (/^(?:https?:)?\\/\\/(?:api\\.github\\.com\\/repos\\/superluckyyab\\/harbor-terminal(?:\\/|$)|github\\.com\\/superluckyyab\\/harbor-terminal(?:\\/|$)|(?:release-assets|objects)\\.githubusercontent\\.com\\/)/i.test(String(url))) {
+              throw Error('Unexpected update download');
+            }
+            return originalFetch.apply(this, arguments);
+          }
+          const name = 'Harbor-Terminal-999.0.0-windows-x64.zip';
+          return Promise.resolve(new Response(JSON.stringify({
+            tag_name: 'v999.0.0', draft: false, prerelease: false,
+            assets: [{ name, state: 'uploaded', size: 1234, digest: 'sha256:' + '0'.repeat(64),
+              browser_download_url: 'https://github.com/superluckyyab/harbor-terminal/releases/download/v999.0.0/' + name }],
+          }), { status: 200 }));
+        };
+        globalThis.fetch = updateFetch;
+      }
       dialog.showMessageBox = function(win, opts) {
+        if (opts.title === 'Check for Updates') {
+          if (globalThis.fetch === updateFetch) globalThis.fetch = originalFetch;
+          if (!updateSmoke || opts.defaultId !== 0 || opts.cancelId !== 0 || opts.noLink !== true
+            || opts.buttons.join('|') !== 'Cancel|Download Update'
+            || !opts.detail.includes('Current: ') || !opts.detail.includes('Latest stable: 999.0.0')
+            || !opts.detail.includes('SHA-256') || !opts.detail.includes('manually')) {
+            throw Error('Unexpected update confirmation');
+          }
+          return Promise.resolve({response:0});
+        }
         if (opts.title === 'SSH Host Key') {
           if (opts.defaultId !== 0 || !opts.detail.includes(expected.fingerprint)
             || !opts.message.includes('127.0.0.1:' + expected.port)) throw Error('Unexpected SSH trust prompt');
@@ -94,6 +125,7 @@ async function installFixtureDialogs(inspector, { fingerprint, localDir, port, s
     ws.close();
   }
 }
+
 
 export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, inspector, capture = async () => {}, profile, agentEnv }) {
   const out = path.join(scratch, 'outbound');
@@ -235,6 +267,13 @@ export async function smokeTransfers({ rz, sz, scratch, cdp, evaluate, waitFor, 
     const ws = await waitFor('loopback Node inspector', inspector);
     const fingerprint = `SHA256:${createHash('sha256').update(fixture.hostKey).digest('base64').replace(/=+$/, '')}`;
     await installFixtureDialogs(ws, { fingerprint, localDir: received, port: fixture.port, skillParent });
+
+    if (process.platform === 'win32' && process.arch === 'x64') {
+      await clickText('.menu-label', 'Help');
+      await clickText('.menu-drop button', 'Check for Updates…');
+      await waitFor('update check canceled', () => evaluate(
+        `document.getElementById('status').textContent === 'Update canceled.'`));
+    }
 
     // Download Skill… — the fixture dialog answers only the exact
     // directory picker; the exported folder holds the static SKILL.md and

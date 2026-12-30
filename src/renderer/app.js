@@ -4859,6 +4859,19 @@ function openScpDialog() {
   $('scp-path').focus();
 }
 
+let updateBusy = false;
+let updateGeneration = 0;
+const updateButton = $('st-update');
+window.harbor.onUpdateProgress((progress) => {
+  if (!updateBusy || document.body.classList.contains('screen-is-locked')) return;
+  updateButton.textContent = progress.phase === 'checking'
+    ? 'Checking updates… ×' : `Update ${progress.percent}% ×`;
+  updateButton.hidden = false;
+});
+updateButton.addEventListener('click', (event) => {
+  if (event.isTrusted && updateBusy) void window.harbor.cancelUpdate().catch(() => {});
+});
+
 const menuActions = {
   newSession: () => openModal(),
   newLocalTab: () => createTab({ type: 'local' }, 'local'),
@@ -5012,6 +5025,36 @@ const menuActions = {
   },
   scpTransfer: () => openScpDialog(),
   modeInfo: () => setStatus('Display modes are not configurable in Harbor Terminal.'),
+  checkUpdates: async (event) => {
+    if (!event?.isTrusted || updateBusy || chromeInputBlocked()) return;
+    updateBusy = true;
+    const generation = ++updateGeneration;
+    updateButton.textContent = 'Checking updates… ×';
+    updateButton.hidden = false;
+    try {
+      const result = await window.harbor.checkForUpdates();
+      if (generation !== updateGeneration) return;
+      const messages = {
+        current: 'Harbor Terminal is up to date.',
+        ahead: 'No newer stable version is available.',
+        none: 'No stable release has been published.',
+        unsupported: 'Update available for Windows x64 only.',
+        canceled: 'Update canceled.',
+        downloaded: `SHA-256 verified. Extract ${result?.name} from Downloads manually.`,
+        busy: 'An update check is already in progress.',
+        unavailable: 'Update unavailable. Please try again later.',
+      };
+      setStatus(messages[result?.status] || messages.unavailable, result?.status === 'unavailable');
+    } catch {
+      if (generation === updateGeneration) setStatus('Update unavailable. Please try again later.', true);
+    } finally {
+      if (generation === updateGeneration) {
+        updateBusy = false;
+        updateButton.hidden = true;
+        updateButton.textContent = '';
+      }
+    }
+  },
   about: async () => {
     let ver = '';
     try { ver = ` ${await window.harbor.appVersion()}`; } catch { /* pre-package */ }
@@ -5130,6 +5173,7 @@ const MENUS = [
     ['Close Window', 'quit'],
   ]],
   ['Help', [
+    ['Check for Updates…', 'checkUpdates'],
     ['About Harbor Terminal', 'about'],
   ]],
 ];
@@ -5250,9 +5294,9 @@ function buildMenus() {
         if (!action) {
           b.disabled = true;
         } else {
-          b.addEventListener('click', () => {
+          b.addEventListener('click', (event) => {
             closeMenus();
-            menuActions[action]();
+            menuActions[action](event);
           });
         }
         drop.appendChild(b);
@@ -6658,6 +6702,10 @@ const sshAuth = initSshAuth({ $, api: window.harbor, blocked: anyDialogOpen });
 const screenLockUI = initScreenLockUI({
   $, api: window.harbor, setStatus,
   onLocked: () => {
+    updateGeneration += 1;
+    updateBusy = false;
+    updateButton.hidden = true;
+    updateButton.textContent = '';
     mouseCopyRecord = null;
     closeMenus();
     closePopupMenu();

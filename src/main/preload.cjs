@@ -196,6 +196,21 @@ contextBridge.exposeInMainWorld('harbor', {
   onModemDone: (id, cb) => subscribe(IPC.MODEM_DONE, id, cb),
   setOpacity: (percent) => ipcRenderer.invoke(IPC.WINDOW_OPACITY, percent),
   appVersion: () => ipcRenderer.invoke(IPC.APP_VERSION),
+  checkForUpdates: () => navigator.userActivation?.isActive
+    ? ipcRenderer.invoke(IPC.APP_CHECK_UPDATES)
+    : Promise.reject(new Error('Checking updates requires a user gesture')),
+  cancelUpdate: () => navigator.userActivation?.isActive
+    ? ipcRenderer.invoke(IPC.APP_CANCEL_UPDATE)
+    : Promise.reject(new Error('Canceling updates requires a user gesture')),
+  onUpdateProgress: (cb) => {
+    if (typeof cb !== 'function') throw new Error('callback required');
+    const receive = (_event, progress) => {
+      if ((progress?.phase === 'checking' || progress?.phase === 'download')
+        && Number.isInteger(progress.percent) && progress.percent >= 0 && progress.percent <= 100) cb(progress);
+    };
+    ipcRenderer.on(IPC.APP_UPDATE_PROGRESS, receive);
+    return () => ipcRenderer.removeListener(IPC.APP_UPDATE_PROGRESS, receive);
+  },
   lockState: () => ipcRenderer.invoke(IPC.LOCK_STATE),
   applyLock: (action, current, next) => ipcRenderer.invoke(IPC.LOCK_APPLY, action, current, next),
   onLockState: (cb) => {

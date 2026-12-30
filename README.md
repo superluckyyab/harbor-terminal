@@ -44,6 +44,10 @@ An independent, tabbed terminal for **macOS** and **Windows** with:
   (app privacy only — not an OS lock, no encryption; Ctrl+Alt+L)
 - Search Online: send the query or terminal selection to a fixed provider
   in the default browser (gesture-gated, nothing stored)
+- Help > Check for Updates checks GitHub stable releases only when requested.
+  On Windows x64, a confirmed download is SHA-256 verified and revealed in
+  Downloads for manual extraction. It never installs, replaces files, restarts,
+  or closes sessions.
 - Terminal Mouse (opt-in, off by default): copy-on-select, Alt+right/middle
   click quick-paste (single-line only, no Enter, review dialog for
   controls/multi-line), hide pointer while typing. Normal right-click opens
